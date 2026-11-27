@@ -3,6 +3,33 @@
 Judgement calls made while building Overpass, newest first (DESIGN.md section 12: pick the
 simpler option, note it here, carry on).
 
+## 2026-11-27: Facts pack: Wikidata compiled in, rocket bodies by their launch
+- The facts behind a tapped satellite (DESIGN.md 5.6, 7.3) come from Wikidata only (CC0,
+  docs/LICENSES.md) and are compiled into the firmware (lib/facts, 32.6 KB) rather than a
+  sat_facts.json on LittleFS: they change little, and a table in flash needs no parsing. The
+  "verify" flags of 5.6 are replaced by provenance: every row names its Wikidata item (source).
+  tools/gen_facts.py rebuilds it from CelesTrak's visual CSV; rerun when the group changes.
+- An object's item is the one whose COSPAR ID (P247) or NORAD number (P377) is the object's.
+  A space-station module that is part of a station is described as the station (25544 = ISS,
+  Q25271, not its Zarya module; 48274 = Tiangong, not Tianhe), with the module's launch.
+- A rocket body ("R/B": 91 of the 156) almost never has an item of its own. It is described
+  from the payload of the same launch (the same COSPAR launch number, lowest letter that is not
+  a rocket body): "Upper stage of the Zenit-2 that launched Cosmos 1833 on 18 March 1987", the
+  vehicle being the payload's P375, else the rocket named in the R/B's name (STAGE_NAMES, general
+  knowledge). 82 have that line; 9 whose launch has no payload in Wikidata get "Upper stage of a
+  Long March 2C rocket". Country is left empty for them: a vehicle's country of origin (Zenit-2:
+  Soviet Union) is not the launching state of a 2004 launch.
+- storyLine is one statement turned into a line: named after (P138), out of service since
+  (P730/P582/P576, past), entered service on (P729), the station's tracked module, part of a
+  programme. Only 9 objects have one; nothing is composed from outside Wikidata.
+- Cross-section area for the size -> standard magnitude estimate, with a quality flag: from
+  dimensions (7: length x diameter, or the two largest of length/width/height, an envelope that
+  overestimates open structures: the ISS's 66.4 x 94.5 m is 6,275 m^2 of mostly truss and wings),
+  from mass alone (26: a sphere at 300 kg/m^3, rough: AST SpaceMobile's BlueBirds, a 64 m^2 flat
+  array, come out at 3.5 m^2), or none (123). Wikidata has no sizes for the upper stages, so the
+  rocket bodies have none; gen_facts.py --stage-sizes takes a table of checked stage sizes
+  (AreaStageTable), but none is shipped until the sizes are taken from a citable source.
+
 ## 2026-11-27: The sky (lib/sky): stars wait on a licence; lines carry their own stars; planets fitted to Horizons
 - **No star catalogue yet.** None of the brief's candidates is clearly fit for a commercial app
   (docs/LICENSES.md, "Sky"): Hipparcos and Tycho-2 are CC BY-NC (ESA licenses commercial use
