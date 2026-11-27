@@ -350,104 +350,135 @@ sky::DomeRenderer *g_renderer = nullptr;
 uint16_t *g_backPage = nullptr;  // the page being drawn into this frame (page mode), else null
 uint32_t g_prepUs = 0, g_skyUs = 0;  // this frame's renderer prepare() and draw()
 
-void drawDome() {
-    auto &c = *g_dc;
+// --- What's drawn, and when ---------------------------------------------------------------------
+// The sky's model (its turn, colours, star limit, the planets and Moon) changes only now and
+// then: when the sky has turned a third of a pixel at the rim, the Sun has changed its colour or
+// the bodies were worked out again. Each target (the canvas, or either page) is drawn whole once
+// after the model changes; between, only the satellite's marker moves, so a page has just the
+// marker it had two frames ago taken out (its square drawn again from the model, sky and static
+// overlays clipped to it) and the new one put in: a few thousand pixels instead of 360,000.
+struct Model {
+    double jd = 0, bodiesJd = -1;
+    sky::Mat3f m;
+    float sunAlt = 0, limit = 0;
+    uint16_t bg = 0, lineCol = 0;
+};
+Model g_model;
+bool g_modelOk = false;
+bool g_needFull[3] = {true, true, true};
+Label g_markWas[3] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};  // the marker's box in each target
+std::vector<Label> g_staticLabels;
+
+void newModel(double jd) {
     const astro::Observer o = observer();
-    const double jd = g->simJd;
-    g_labels.clear();
-
-    float sunAlt, sunAz;
-    sky::altAz(sky::sunHorizon(jd, o), sunAlt, sunAz);
-    const uint16_t bg = skyColour(sunAlt);
-    const int cx = (int)kDome.cx, cy = (int)kDome.cy, R = (int)kDome.radius;
-    const sky::Mat3f m = sky::j2000ToHorizon(jd, o);
+    float sunAz;
+    sky::altAz(sky::sunHorizon(jd, o), g_model.sunAlt, sunAz);
+    g_model.jd = jd;
+    g_model.bodiesJd = g->bodiesJd;
+    g_model.bg = skyColour(g_model.sunAlt);
+    g_model.m = sky::j2000ToHorizon(jd, o);
     const Settings st = AppState::settings();
-    const float limit = (float)astro::skyLimit(st.bortle, sunAlt, g->moon.altDeg, g->moon.illuminated);
-    const uint16_t lineCol = mix(bg, LINE_COL, sunAlt < -12 ? 1.0f : 0.5f);
-    c.setFont(&fonts::Font0);
-
-    if (g_backPage) {
-        if (!g_renderer) {
-            g_renderer = new sky::DomeRenderer(
-                kDome, DOME_X, DOME_Y, DOME_W, DOME_H, true,
-                [](size_t n) { return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }, heap_caps_free);
-        }
-    }
-    if (g_backPage && g_renderer && g_renderer->ok()) {
-        const sky::DomeColours col{theme::BG, bg, theme::BORDER, mix(bg, RING_COL, 0.7f), lineCol};
+    g_model.limit = (float)astro::skyLimit(st.bortle, g_model.sunAlt, g->moon.altDeg, g->moon.illuminated);
+    g_model.lineCol = mix(g_model.bg, LINE_COL, g_model.sunAlt < -12 ? 1.0f : 0.5f);
+    if (g_renderer && g_renderer->ok()) {
         const uint32_t k0 = micros();
-        g_renderer->prepare(m, limit, col);
-        const uint32_t k1 = micros();
+        const sky::DomeColours col{theme::BG, g_model.bg, theme::BORDER, mix(g_model.bg, RING_COL, 0.7f), g_model.lineCol};
+        g_renderer->prepare(g_model.m, g_model.limit, col);
+        g_prepUs = micros() - k0;
+    }
+    g_modelOk = true;
+    for (auto &f : g_needFull) f = true;
+}
+
+bool modelStale(double jd) {
+    if (!g_modelOk || g->bodiesJd != g_model.bodiesJd) return true;
+    const float turnPx = (float)(fabs(jd - g_model.jd) * 360.9856) * (kDome.radius / 90.0f);
+    if (turnPx > 0.35f) return true;
+    float sunAlt, sunAz;
+    sky::altAz(sky::sunHorizon(jd, observer()), sunAlt, sunAz);
+    return skyColour(sunAlt) != g_model.bg;
+}
+
+// The sky layer (square, disc, rings, lines, stars) inside a clip, from the model.
+void drawSky(int x0, int y0, int x1, int y1) {
+    auto &c = *g_dc;
+    const Model &md = g_model;
+    if (g_backPage && g_renderer && g_renderer->ok()) {
+        const uint32_t k0 = micros();
         uint16_t *base;
         int xs, ys;
         screen::pageLayout(g_backPage, base, xs, ys);
-        const sky::kernels::Target t{base, xs, ys, DOME_X, DOME_Y, DOME_X + DOME_W, DOME_Y + DOME_H};
-        g_renderer->draw(t);
-        g_prepUs = k1 - k0;
-        g_skyUs = micros() - k1;
-    } else {
-        // Through M5GFX into the canvas (no page mode).
-        c.fillRect(DOME_X, DOME_Y, DOME_W, DOME_H, theme::BG);
-        c.fillCircle(cx, cy, R, bg);
-        c.drawCircle(cx, cy, R, theme::BORDER);
-        c.drawCircle(cx, cy, R * 2 / 3, mix(bg, RING_COL, 0.7f));   // 30 degrees up
-        c.drawCircle(cx, cy, R / 3, mix(bg, RING_COL, 0.7f));       // 60 degrees up
-        // Constellation lines, bent along great circles and cut at the horizon.
-        const int nv = sky::lineVertexCount();
-        static std::vector<sky::Vec3f> v;
-        v.resize(nv);
-        sky::lineVerticesToFrame(m, v.data());
-        for (int s = 0; s < sky::lineSegmentCount(); ++s) {
-            int a, b;
-            sky::lineSegment(s, a, b);
-            const sky::Vec3f p = v[a], q = v[b];
-            if (p.z < 0 && q.z < 0) continue;
-            const float ang = acosf(std::max(-1.0f, std::min(1.0f, sky::dot(p, q))));
-            const int k = 1 + (int)(ang / (4.0f * (float)astro::kDeg));
-            float px = 0, py = 0;
-            bool prevOk = false;
-            for (int i = 0; i <= k; ++i) {
-                const float t = (float)i / k;
-                sky::Vec3f r{p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.z + (q.z - p.z) * t};
-                const float n = 1.0f / sqrtf(sky::dot(r, r));
-                r = {r.x * n, r.y * n, r.z * n};
-                float x, y;
-                const bool ok = project(r, x, y);
-                if (ok && prevOk) c.drawLine((int)px, (int)py, (int)x, (int)y, lineCol);
-                px = x;
-                py = y;
-                prevOk = ok;
-            }
+        g_renderer->draw({base, xs, ys, x0, y0, x1, y1});
+        g_skyUs += micros() - k0;
+        return;
+    }
+    // Through M5GFX into the canvas (no page mode): always whole.
+    const int cx = (int)kDome.cx, cy = (int)kDome.cy, R = (int)kDome.radius;
+    c.fillRect(DOME_X, DOME_Y, DOME_W, DOME_H, theme::BG);
+    c.fillCircle(cx, cy, R, md.bg);
+    c.drawCircle(cx, cy, R, theme::BORDER);
+    c.drawCircle(cx, cy, R * 2 / 3, mix(md.bg, RING_COL, 0.7f));   // 30 degrees up
+    c.drawCircle(cx, cy, R / 3, mix(md.bg, RING_COL, 0.7f));       // 60 degrees up
+    const int nv = sky::lineVertexCount();
+    static std::vector<sky::Vec3f> v;
+    v.resize(nv);
+    sky::lineVerticesToFrame(md.m, v.data());
+    for (int s = 0; s < sky::lineSegmentCount(); ++s) {
+        int a, b;
+        sky::lineSegment(s, a, b);
+        const sky::Vec3f p = v[a], q = v[b];
+        if (p.z < 0 && q.z < 0) continue;
+        const float ang = acosf(std::max(-1.0f, std::min(1.0f, sky::dot(p, q))));
+        const int k = 1 + (int)(ang / (4.0f * (float)astro::kDeg));
+        float px = 0, py = 0;
+        bool prevOk = false;
+        for (int i = 0; i <= k; ++i) {
+            const float t = (float)i / k;
+            sky::Vec3f r{p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.z + (q.z - p.z) * t};
+            const float n = 1.0f / sqrtf(sky::dot(r, r));
+            r = {r.x * n, r.y * n, r.z * n};
+            float x, y;
+            const bool ok = project(r, x, y);
+            if (ok && prevOk) c.drawLine((int)px, (int)py, (int)x, (int)y, md.lineCol);
+            px = x;
+            py = y;
+            prevOk = ok;
         }
-        // Stars: discs for the bright, crosses, then clear pixels down to the sky's limit.
-        const int ns = sky::starsBrighterThan(limit);
-        if (ns > 0) {
-            static std::vector<sky::Vec3f> sv;
-            sv.resize(ns);
-            sky::starsToFrame(m, ns, sv.data());
-            for (int i = 0; i < ns; ++i) {
-                float x, y;
-                if (!project(sv[i], x, y)) continue;
-                const float mag = sky::starMag(i);
-                const uint16_t col = sky::starColor565(i);
-                const int px = (int)x, py = (int)y;
-                if (mag < 2.5f) {
-                    c.fillCircle(px, py, mag < 0.5f ? 4 : (mag < 1.5f ? 3 : 2), col);
-                } else if (mag < limit - 1.2f) {
-                    const uint16_t edge = mix(bg, col, 0.5f);
-                    c.drawPixel(px, py, col);
-                    c.drawPixel(px - 1, py, edge);
-                    c.drawPixel(px + 1, py, edge);
-                    c.drawPixel(px, py - 1, edge);
-                    c.drawPixel(px, py + 1, edge);
-                } else {
-                    c.drawPixel(px, py, mix(bg, col, 0.7f + 0.3f * sky::starLevel(mag, limit)));
-                }
+    }
+    const int ns = sky::starsBrighterThan(md.limit);
+    if (ns > 0) {
+        static std::vector<sky::Vec3f> sv;
+        sv.resize(ns);
+        sky::starsToFrame(md.m, ns, sv.data());
+        for (int i = 0; i < ns; ++i) {
+            float x, y;
+            if (!project(sv[i], x, y)) continue;
+            const float mag = sky::starMag(i);
+            const uint16_t col = sky::starColor565(i);
+            const int px = (int)x, py = (int)y;
+            if (mag < 2.5f) {
+                c.fillCircle(px, py, mag < 0.5f ? 4 : (mag < 1.5f ? 3 : 2), col);
+            } else if (mag < md.limit - 1.2f) {
+                const uint16_t edge = mix(md.bg, col, 0.5f);
+                c.drawPixel(px, py, col);
+                c.drawPixel(px - 1, py, edge);
+                c.drawPixel(px + 1, py, edge);
+                c.drawPixel(px, py - 1, edge);
+                c.drawPixel(px, py + 1, edge);
+            } else {
+                c.drawPixel(px, py, mix(md.bg, col, 0.7f + 0.3f * sky::starLevel(mag, md.limit)));
             }
         }
     }
-    // The pass: bright where it can be seen, grey where it's lit but can't (too low, daylight),
-    // dashed where it's in the Earth's shadow; rings where it rises into view and vanishes.
+}
+
+// What stays put while the model does: the pass's track and its appear/vanish rings, the
+// planets, the Moon, the constellation names, and their labels (placed the same way every time,
+// so drawing them again clipped gives the same pixels).
+void drawStatic() {
+    auto &c = *g_dc;
+    const Model &md = g_model;
+    g_labels.clear();
     const int n = (int)g->track.size();
     float lx = 0, ly = 0;
     bool lok = false;
@@ -476,12 +507,9 @@ void drawDome() {
     };
     if (g->row.visible) ringAt(g->row.visStartJd, theme::ON, "appears");
     if (g->row.visibleEnds == (uint8_t)astro::Pass::End::Shadow) ringAt(g->row.visEndJd, theme::AMBER, "vanishes");
-
-    // The planets and the Moon (worked out once a simulated minute): their discs kept clear
-    // of every label first.
     for (const auto &p : g->planets) {
         float x, y;
-        if (project(m.apply(p.dir), x, y)) keepClear(x, y, 7);
+        if (project(md.m.apply(p.dir), x, y)) keepClear(x, y, 7);
     }
     {
         float x, y;
@@ -489,7 +517,7 @@ void drawDome() {
     }
     for (const auto &p : g->planets) {
         float x, y;
-        if (!project(m.apply(p.dir), x, y)) continue;
+        if (!project(md.m.apply(p.dir), x, y)) continue;
         const int r = std::max(2, std::min(6, (int)lroundf(4.0f - (float)p.mag * 0.7f)));
         const uint16_t col = theme::rgb((p.rgb >> 16) & 255, (p.rgb >> 8) & 255, p.rgb & 255);
         c.fillCircle((int)x, (int)y, r, col);
@@ -497,34 +525,79 @@ void drawDome() {
         snprintf(t, sizeof t, "%s %.1f", p.name, p.mag);
         placeLabel(t, (int)x + 2, (int)y, theme::AMBER);
     }
-    drawMoon(g->moon, bg);
-    // The satellite.
-    float az, el, mag;
-    bool lit;
-    g->markerX = g->markerY = -1;
-    if (satAt(jd, az, el, lit, mag) && el >= 0) {
-        float x, y;
-        if (project(sky::fromAltAz(el, az), x, y)) {
-            if (lit) {
-                c.fillCircle((int)x, (int)y, 8, inVisible(jd) ? theme::WHITE : theme::GREY);
-                c.drawCircle((int)x, (int)y, 11, theme::KNOB);
-            } else {
-                c.drawCircle((int)x, (int)y, 8, theme::DIM);
-            }
-            g->markerX = x;
-            g->markerY = y;
-            placeLabel(g->row.name, (int)x + 6, (int)y, theme::WHITE);
-        }
-    }
-    // Constellation names, the well-known ones, last: the bodies' labels come first.
+    drawMoon(g->moon, md.bg);
     c.setTextSize(1);
     for (int k = 0; k < sky::constellationCount(); ++k) {
         if (sky::constellationRank(k) != 1) continue;
         float x, y;
-        if (!project(m.apply(sky::constellationLabelJ2000(k)), x, y)) continue;
-        placeLabel(sky::constellationName(k), (int)x - 10, (int)y, mix(bg, LABEL_COL, 0.9f), 1);
+        if (!project(md.m.apply(sky::constellationLabelJ2000(k)), x, y)) continue;
+        placeLabel(sky::constellationName(k), (int)x - 10, (int)y, mix(md.bg, LABEL_COL, 0.9f), 1);
     }
+    g_staticLabels = g_labels;
+}
 
+// The satellite where it is at jd, and its name beside it (kept off the static labels): the box
+// it covers, to take it out again.
+Label drawMarker(double jd) {
+    auto &c = *g_dc;
+    Label box{0, 0, 0, 0};
+    float az, el, mag;
+    bool lit;
+    g->markerX = g->markerY = -1;
+    if (!satAt(jd, az, el, lit, mag) || el < 0) return box;
+    float x, y;
+    if (!project(sky::fromAltAz(el, az), x, y)) return box;
+    if (lit) {
+        c.fillCircle((int)x, (int)y, 8, inVisible(jd) ? theme::WHITE : theme::GREY);
+        c.drawCircle((int)x, (int)y, 11, theme::KNOB);
+    } else {
+        c.drawCircle((int)x, (int)y, 8, theme::DIM);
+    }
+    g->markerX = x;
+    g->markerY = y;
+    int x0 = (int)x - 13, y0 = (int)y - 13, x1 = (int)x + 14, y1 = (int)y + 14;
+    g_labels = g_staticLabels;
+    const size_t before = g_labels.size();
+    placeLabel(g->row.name, (int)x + 6, (int)y, theme::WHITE);
+    if (g_labels.size() > before) {
+        const Label &l = g_labels.back();
+        x0 = std::min(x0, l.x - 1), y0 = std::min(y0, l.y - 1);
+        x1 = std::max(x1, l.x + l.w + 1), y1 = std::max(y1, l.y + l.h + 1);
+    }
+    box = {x0, y0, x1 - x0, y1 - y0};
+    return box;
+}
+
+void drawDome() {
+    auto &c = *g_dc;
+    const double jd = g->simJd;
+    c.setFont(&fonts::Font0);
+    g_prepUs = g_skyUs = 0;
+    if (g_backPage && !g_renderer) {
+        g_renderer = new sky::DomeRenderer(
+            kDome, DOME_X, DOME_Y, DOME_W, DOME_H, true,
+            [](size_t n) { return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }, heap_caps_free);
+    }
+    const bool pages = g_backPage && g_renderer && g_renderer->ok();
+    if (!pages || modelStale(jd)) newModel(jd);
+    const int t = g_pt;
+    if (!pages || g_needFull[t]) {
+        drawSky(DOME_X, DOME_Y, DOME_X + DOME_W, DOME_Y + DOME_H);
+        drawStatic();
+        g_needFull[t] = false;
+    } else if (g_markWas[t].w > 0) {
+        // The marker this page had: its box drawn again from the model.
+        const Label &w = g_markWas[t];
+        const int x0 = std::max(DOME_X, w.x), y0 = std::max(DOME_Y, w.y);
+        const int x1 = std::min(DOME_X + DOME_W, w.x + w.w), y1 = std::min(DOME_Y + DOME_H, w.y + w.h);
+        if (x1 > x0 && y1 > y0) {
+            drawSky(x0, y0, x1, y1);
+            c.setClipRect(x0, y0, x1 - x0, y1 - y0);
+            drawStatic();
+            c.setClipRect(DOME_X, DOME_Y, DOME_W, DOME_H);
+        }
+    }
+    g_markWas[t] = drawMarker(jd);
     if (!screen::pagesActive()) {
         screen::markDirty(DOME_X, DOME_Y, DOME_W, DOME_H);
         screen::keepApart();  // the dome and the panel's parts pushed separately, not as one box
@@ -749,6 +822,8 @@ bool skyDomeEnter(uint32_t norad, double aosJd) {
         if (r.norad == norad && fabs(r.aosJd - aosJd) < 2.0 / 86400) row = &r;
     if (!row) return false;
     g.reset(new State);
+    g_modelOk = false;  // a new pass: every target drawn whole first
+    for (auto &w : g_markWas) w = {0, 0, 0, 0};
     g->norad = norad;
     g->row = *row;
     for (const auto &t : table->tracks)
