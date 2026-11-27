@@ -64,7 +64,11 @@ void run(const String &csv, time_t fetchedAt) {
     table->locationVersion = AppState::locationVersion();
     int total = 0, visible = 0, stale = 0, nakedEye = 0;
     uint32_t slowest = 0, slowestNorad = 0;
+    int done = 0;
     for (const auto &s : sats) {
+        // A tick off every 20 satellites, so core 0's idle task (and its watchdog) still runs
+        // under this task's priority 1.
+        if (++done % 20 == 0) vTaskDelay(1);
         // Elements more than 14 days old are left out (DESIGN.md 6.6).
         if (j0 - s->epochJd() > 14.0) {
             ++stale;
@@ -240,7 +244,10 @@ void requestRun() { g_runAsked = true; }
 
 void start() {
     // Below the net task (1) and the UI; SGP4 in soft double precision wants a generous stack.
-    xTaskCreatePinnedToCore(predictorTask, "predict", 16384, nullptr, 0, nullptr, 0);
+    // Priority 1, not 0: at the idle task's priority it shared core 0 with it round robin
+    // (ESP-IDF's idle task doesn't yield, configIDLE_SHOULD_YIELD 0), which took 1.56 s for
+    // what ##A does in 0.64 s.
+    xTaskCreatePinnedToCore(predictorTask, "predict", 16384, nullptr, 1, nullptr, 0);
 }
 
 }  // namespace predictor

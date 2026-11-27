@@ -197,12 +197,36 @@ void asmSearchCheck() {
         astro::useAsm = k == 1;
         const uint32_t t0 = millis();
         for (const auto &s : sats) {
+            // As the predictor does, so the brightness and naked-eye path is timed and compared too.
+            set.stdMag = s->norad() == 25544 ? -1.8 : TYPICAL_STD_MAG;
             auto ps = astro::findPasses(*s, o, j0, j0 + 2.0, set);
             runs[k].insert(runs[k].end(), ps.begin(), ps.end());
         }
         ms[k] = millis() - t0;
     }
+    // The 50 naked-eye passes' tracks, as the predictor caches them.
+    uint32_t trackMs[2] = {0, 0};
+    size_t trackPts[2] = {0, 0};
+    for (int k = 0; k < 2; ++k) {
+        astro::useAsm = k == 1;
+        const uint32_t t0 = millis();
+        int done = 0;
+        for (const auto &p : runs[1]) {
+            if (!p.nakedEye) continue;
+            for (const auto &s : sats) {
+                if (s->norad() != p.norad) continue;
+                astro::PassSettings ts = set;
+                ts.stdMag = p.norad == 25544 ? -1.8 : TYPICAL_STD_MAG;
+                trackPts[k] += astro::passTrack(*s, o, p.aosJd, p.losJd, ts).size();
+                break;
+            }
+            if (++done == 50) break;
+        }
+        trackMs[k] = millis() - t0;
+    }
     astro::useAsm = true;
+    Serial.printf("[asm] 50 tracks: C %u points in %u ms, assembly %u points in %u ms\n", (unsigned)trackPts[0],
+                  (unsigned)trackMs[0], (unsigned)trackPts[1], (unsigned)trackMs[1]);
     auto same = [](const void *a, const void *b, size_t n) { return memcmp(a, b, n) == 0; };
     int differ = 0;
     const size_t n = std::min(runs[0].size(), runs[1].size());
