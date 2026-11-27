@@ -14,6 +14,8 @@ class SGP4;
 
 namespace astro {
 
+class FastOrbit;
+
 class Satellite {
 public:
     // From one data line of CelesTrak's OMM CSV (17 fields, the header line excluded).
@@ -36,6 +38,7 @@ public:
     bool at(double jd, Vec3& r, Vec3& v) const;
 
 private:
+    friend class FastOrbit;
     Satellite() = default;
     std::unique_ptr<libsgp4::SGP4> model_;
     uint32_t norad_ = 0;

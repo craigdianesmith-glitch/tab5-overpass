@@ -1626,4 +1626,52 @@ void SGP4::Reset()
     mIntegratorParams = {};
 }
 
+
+// Overpass addition (27 Nov 2026; not in dnwrnr/sgp4): see SGP4.h.
+bool SGP4::GetNearEarthModel(NearEarthModel& m) const
+{
+    if (mUseDeepSpace)
+    {
+        return false;
+    }
+    m.meanAnomaly0 = mElements.MeanAnomaly();
+    m.argPerigee0 = mElements.ArgumentPerigee();
+    m.raan0 = mElements.AscendingNode();
+    m.inclination = mElements.Inclination();
+    m.eccentricity0 = mElements.Eccentricity();
+    m.bstar = mElements.BStar();
+    m.recoveredSemiMajorAxis = mElements.RecoveredSemiMajorAxis();
+    m.recoveredMeanMotion = mElements.RecoveredMeanMotion();
+    m.simpleModel = mUseSimpleModel;
+    const CommonConstants& c = mCommonConsts;
+    m.cosInclination0 = c.cosInclination0;
+    m.sinInclination0 = c.sinInclination0;
+    m.eta = c.eta;
+    m.t2Coeff = c.t2Coeff;
+    m.sinSqInc = c.sinSqInc;
+    m.threeCosSqIncMinus1 = c.threeCosSqIncMinus1;
+    m.sevenCosSqIncMinus1 = c.sevenCosSqIncMinus1;
+    m.ayCoeff = c.ayCoeff;
+    m.xlCoeff = c.xlCoeff;
+    m.raanDragCoeff = c.raanDragCoeff;
+    m.dragCoeff = c.dragCoeff;
+    m.dragCoeff4 = c.dragCoeff4;
+    m.argPerigeeDot = c.argPerigeeDot;
+    m.raanDot = c.raanDot;
+    m.meanAnomalyDot = c.meanAnomalyDot;
+    const NearSpaceConstants& n = mNearspaceConsts;
+    m.dragCoeff5 = n.dragCoeff5;
+    m.argPerigeeDragCoeff = n.argPerigeeDragCoeff;
+    m.meanAnomalyDragCoeff = n.meanAnomalyDragCoeff;
+    m.deltaMeanAnomaly0 = n.deltaMeanAnomaly0;
+    m.sinMeanAnomaly0 = n.sinMeanAnomaly0;
+    m.d2Coeff = n.d2Coeff;
+    m.d3Coeff = n.d3Coeff;
+    m.d4Coeff = n.d4Coeff;
+    m.t3Coeff = n.t3Coeff;
+    m.t4Coeff = n.t4Coeff;
+    m.t5Coeff = n.t5Coeff;
+    return true;
+}
+
 } // namespace libsgp4

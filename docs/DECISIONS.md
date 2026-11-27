@@ -3,6 +3,29 @@
 Judgement calls made while building Overpass, newest first (DESIGN.md section 12: pick the
 simpler option, note it here, carry on).
 
+## 2026-11-27: The pass search runs in float on the Tab5 (7.5 s, was 693 s)
+- Measured on the Tab5 (ESP32-P4 at 360 MHz): its FPU is single precision, so double is done
+  in software: a double SGP4 step 407 us, a double look 240 us, sin() 19.5 us, sinf() 1.1 us.
+  The double search took 693 s for the visual group's 48 hours (budget: 10 s).
+- lib/astro/src/fast_orbit: SGP4's near-Earth model copied into float (FastOrbit), started
+  from the double model's own constants (lib/sgp4 gained GetNearEarthModel, marked as an
+  Overpass addition), and the observer's frame in float (FastSky). After startAt(), every
+  call is float: 20.5 us a step and 6.6 us an elevation on the Tab5. Against the double
+  model over 3 days: 0.38 km at worst (0.05 s along the orbit), elevations within 0.004
+  degrees. Deep-space orbits (none in the visual group) keep the double search.
+- The search (findPasses) reports passes that reach the minimum elevation only ("all passes"
+  means all those, lit or not): lower ones can't be visible by the definition in 6.4, and
+  skipping them lets it step a third of the shortest such pass near the horizon (the ISS's
+  at 5 degrees lasts 6.7 minutes). Rises, sets and the visible part's edges by regula falsi,
+  the peak by golden section within a step of the highest sample, visibility checked every
+  10 s between the minimum-elevation crossings (a sliver under 10 s can be missed), and a
+  daytime pass is never checked (the Sun moves under 4 degrees in a pass). The 5-second
+  track is made only when asked for (a pass the user opens).
+- The double search stays as findPassesReference, for the host's checks: against it over
+  the visual group, every one of 1,684 passes reaching 10 degrees is found, rises and sets
+  within 0.5 s, the peak within 1.1 s and 0.065 degrees, the visible part within 1.9 s.
+- On the Tab5: 7.5 s for 156 satellites, 48 hours, 1,697 passes (577 visible).
+
 ## 2026-11-27: Weather from MET Norway, for the planner (the user's idea)
 - The user asked for a free weather lookup. Open-Meteo (overhead's geocoder) is free for
   non-commercial use only, and Overpass may be sold, so the forecast comes from MET Norway's

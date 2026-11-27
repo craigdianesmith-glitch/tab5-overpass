@@ -4,11 +4,14 @@
 // the magnitude formula and the pass search against Skyfield for an invented orbit.
 #include <unity.h>
 
+#include <algorithm>
 #include <cmath>
 #include <string>
+#include <vector>
 
 #include "../support/vallado.h"
 #include "astro.h"
+#include "fast_orbit.h"
 #include "passes.h"
 #include "satellite.h"
 
@@ -138,6 +141,20 @@ static const Expect kSkyfield[] = {
     {1795947062.97, 1795947226.24, 1795947390.11, 2.944},  {1795952675.09, 1795952963.03, 1795953251.97, 16.952},
 };
 
+static void check_against_skyfield(const std::vector<Pass>& passes, bool onlyHigh) {
+    int k = 0;
+    for (const Expect& e : kSkyfield) {
+        if (onlyHigh && e.maxEl < 10.0) continue;
+        TEST_ASSERT_TRUE_MESSAGE(k < static_cast<int>(passes.size()), "a pass is missing");
+        const Pass& p = passes[k++];
+        TEST_ASSERT_DOUBLE_WITHIN(1.0, e.rise, unixFromJd(p.aosJd));
+        TEST_ASSERT_DOUBLE_WITHIN(1.0, e.set, unixFromJd(p.losJd));
+        TEST_ASSERT_DOUBLE_WITHIN(2.0, e.max, unixFromJd(p.maxJd));
+        TEST_ASSERT_DOUBLE_WITHIN(0.1, e.maxEl, p.maxEl);
+    }
+    TEST_ASSERT_EQUAL_INT(k, static_cast<int>(passes.size()));
+}
+
 static void passes_match_skyfield() {
     std::string why;
     auto sat = Satellite::fromCsv(kTestStation, &why);
@@ -146,24 +163,56 @@ static void passes_match_skyfield() {
     const double j0 = jdFromUnix(1795780800.0);
     PassSettings set;
     set.stdMag = -1.8;
+    // The reference search (double, every pass above the horizon): all 12.
+    const auto all = findPassesReference(*sat, o, j0, j0 + 2.0, set);
+    check_against_skyfield(all, false);
+    // The fast search (float, for the Tab5): the 8 reaching the minimum elevation, 10 degrees.
     const auto passes = findPasses(*sat, o, j0, j0 + 2.0, set);
-    const int n = sizeof kSkyfield / sizeof kSkyfield[0];
-    TEST_ASSERT_EQUAL_INT(n, static_cast<int>(passes.size()));
-    for (int i = 0; i < n; ++i) {
-        TEST_ASSERT_DOUBLE_WITHIN(1.0, kSkyfield[i].rise, unixFromJd(passes[i].aosJd));
-        TEST_ASSERT_DOUBLE_WITHIN(1.0, kSkyfield[i].set, unixFromJd(passes[i].losJd));
-        TEST_ASSERT_DOUBLE_WITHIN(2.0, kSkyfield[i].max, unixFromJd(passes[i].maxJd));
-        TEST_ASSERT_DOUBLE_WITHIN(0.05, kSkyfield[i].maxEl, passes[i].maxEl);
-    }
+    check_against_skyfield(passes, true);
     // Twilight: the 16:33 pass is seen from 16:37:10, when the sky is dark enough, to 16:41:18
     // (down to 10 degrees), the next evening's 17:21 pass from 17:24:39 to 17:27:50; no
-    // daytime pass is.
-    int seen = 0;
-    for (const auto& p : passes) seen += p.visible;
-    TEST_ASSERT_EQUAL_INT(2, seen);
-    TEST_ASSERT_TRUE(passes[2].visible && passes[8].visible);
-    // Each a track every 5 s, rise to set.
+    // daytime pass is. Both searches agree.
+    for (const auto* list : {&all, &passes}) {
+        int seen = 0;
+        for (const auto& p : *list) {
+            seen += p.visible;
+            if (p.visible && std::fabs(unixFromJd(p.aosJd) - 1795797199.6) < 5) {
+                TEST_ASSERT_DOUBLE_WITHIN(3.0, 1795797430.0, unixFromJd(p.visStartJd));
+                TEST_ASSERT_DOUBLE_WITHIN(3.0, 1795797678.0, unixFromJd(p.visEndJd));
+            }
+        }
+        TEST_ASSERT_EQUAL_INT(2, seen);
+    }
+    // A track every 5 s, rise to set, when asked for.
     TEST_ASSERT_GREATER_THAN_INT(100, static_cast<int>(passes[1].track.size()));
+}
+
+static void fast_orbit_matches_sgp4() {
+    // The float model, float throughout after startAt (as the search uses it), against the
+    // double one, every 7 minutes for 3 days: within 0.5 km (0.38 km measured: 0.05 s along
+    // the orbit, the float sum of the mean anomaly's growth), and the elevation seen from the
+    // test point within 0.01 degrees (0.004 measured).
+    auto sat = Satellite::fromCsv(kTestStation);
+    FastOrbit f;
+    TEST_ASSERT_TRUE(f.init(*sat));
+    const Observer o{55.8642, -4.2518, 40};
+    const double j0 = jdFromUnix(1795780800.0);
+    f.startAt((j0 - sat->epochJd()) * 1440.0);
+    const FastSky sky(o, j0);
+    double worstKm = 0, worstEl = 0;
+    for (double dt = 0; dt <= 3.0; dt += 0.005) {
+        Vec3 r, v;
+        Vec3f q;
+        TEST_ASSERT_TRUE(sat->at(j0 + dt, r, v));
+        TEST_ASSERT_TRUE(f.positionFrom(static_cast<float>(dt * 1440.0), q));
+        worstKm = std::max(worstKm, norm(r - Vec3{q.x, q.y, q.z}));
+        const double el = look(o, j0 + dt, r).elDeg;
+        if (el > -5) worstEl = std::max(worstEl, std::fabs(sky.elevation(q, static_cast<float>(dt * 86400.0)) - el));
+    }
+    char msg[80];
+    std::snprintf(msg, sizeof msg, "worst %.3f km, %.4f deg", worstKm, worstEl);
+    TEST_ASSERT_TRUE_MESSAGE(worstKm < 0.5, msg);
+    TEST_ASSERT_TRUE_MESSAGE(worstEl < 0.01, msg);
 }
 
 static void bad_csv_is_refused() {
@@ -183,6 +232,7 @@ int main(int, char**) {
     RUN_TEST(earth_shadow);
     RUN_TEST(magnitude_formula);
     RUN_TEST(passes_match_skyfield);
+    RUN_TEST(fast_orbit_matches_sgp4);
     RUN_TEST(bad_csv_is_refused);
     return UNITY_END();
 }

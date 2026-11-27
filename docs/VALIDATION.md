@@ -28,8 +28,14 @@ the window's edges (already up at its start, or setting after its end), which ou
 on purpose. Four passes visible to Skyfield for 1 to 5 seconds are not visible in ours (its
 visibility is sampled every 5 s): too brief to see.
 
-Speed on the host (laptop, x86-64): the visual group's 48 hours in 0.28 s of CPU. On the
-Tab5 (soft double precision on the P4) still to be measured; budget < 10 s (DESIGN.md 9).
+Speed: on the host 0.28 s of CPU for the visual group's 48 hours. On the Tab5, the double
+search took 693 s; the float search (docs/DECISIONS.md) 7.5 s, within the 10 s budget
+(DESIGN.md 9), with the same ISS passes to the second (27 Nov 2026, Glasgow test point).
+
+**The float search against the double reference** (tools/compare_search.cpp, the visual
+group, 48 hours): all 1,684 passes reaching 10 degrees found; rise and set within 0.46 s,
+peak within 1.14 s and 0.065 degrees, visible start and end within 1.9 s, peak magnitude
+within 0.18; visibility differs only on six slivers of 4 to 6 s at a shadow's edge.
 
 ## M2: host unit tests
 

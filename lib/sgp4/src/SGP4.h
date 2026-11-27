@@ -31,6 +31,10 @@ namespace libsgp4
  * This documents the SGP4 tracking library.
  */
 
+/*
+ * Modified for Overpass (27 Nov 2026): GetNearEarthModel() added; nothing else changed.
+ */
+
 /**
  * @brief The simplified perturbations model 4 propagater.
  */
@@ -46,6 +50,25 @@ public:
     void SetTle(const Tle& tle);
     Eci FindPosition(double tsince) const;
     Eci FindPosition(const DateTime& date) const;
+
+    /*
+     * Overpass addition (27 Nov 2026; not in dnwrnr/sgp4): the near-Earth model's elements and
+     * constants, for a single-precision copy of FindPositionSGP4 on processors with no
+     * double-precision hardware (lib/astro/src/fast_orbit.cpp). False, and nothing filled
+     * in, for a deep-space orbit (period 225 minutes or more).
+     */
+    struct NearEarthModel
+    {
+        double meanAnomaly0, argPerigee0, raan0, inclination, eccentricity0, bstar;
+        double recoveredSemiMajorAxis, recoveredMeanMotion;
+        bool simpleModel;
+        double cosInclination0, sinInclination0, eta, t2Coeff, sinSqInc, threeCosSqIncMinus1,
+            sevenCosSqIncMinus1, ayCoeff, xlCoeff, raanDragCoeff, dragCoeff, dragCoeff4, argPerigeeDot,
+            raanDot, meanAnomalyDot;
+        double dragCoeff5, argPerigeeDragCoeff, meanAnomalyDragCoeff, deltaMeanAnomaly0, sinMeanAnomaly0,
+            d2Coeff, d3Coeff, d4Coeff, t3Coeff, t4Coeff, t5Coeff;
+    };
+    bool GetNearEarthModel(NearEarthModel& m) const;
 
 private:
     struct CommonConstants

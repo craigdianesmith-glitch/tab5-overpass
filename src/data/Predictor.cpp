@@ -9,6 +9,7 @@
 
 #include "app/AppState.h"
 #include "data/Catalogue.h"
+#include "fast_orbit.h"
 #include "passes.h"
 #include "satellite.h"
 
@@ -96,6 +97,61 @@ void run(const String &csv, time_t fetchedAt) {
                   (unsigned)parseMs, (unsigned)slowest, (unsigned)slowestNorad);
 }
 
+// What one step of each kind costs on this processor (logged once at the first run): the
+// predictor's budget depends on it (the P4 does double precision in software).
+void benchmark(const String &csv) {
+    const int nl = csv.indexOf('\n');
+    const int nl2 = csv.indexOf('\n', nl + 1);
+    String line = csv.substring(nl + 1, nl2 < 0 ? csv.length() : nl2);
+    line.trim();
+    auto s = astro::Satellite::fromCsv(line.c_str());
+    if (!s) return;
+    const Location loc = AppState::location();
+    const astro::Observer o{loc.lat, loc.lon, loc.altM};
+    const double j0 = astro::jdFromUnix((double)time(nullptr));
+    constexpr int N = 500;
+    astro::Vec3 r, v;
+    volatile double sink = 0;
+    uint32_t t0 = micros();
+    for (int i = 0; i < N; ++i) { s->at(j0 + i * 0.001, r, v); sink = sink + r.x; }
+    const uint32_t sgp4 = micros() - t0;
+    t0 = micros();
+    for (int i = 0; i < N; ++i) sink = sink + astro::look(o, j0 + i * 0.001, r, v).elDeg;
+    const uint32_t look = micros() - t0;
+    t0 = micros();
+    for (int i = 0; i < N; ++i) sink = sink + std::sin(1.0 + i * 0.37);
+    const uint32_t sinD = micros() - t0;
+    t0 = micros();
+    for (int i = 0; i < N; ++i) sink = sink + sinf(1.0f + i * 0.37f);
+    const uint32_t sinF = micros() - t0;
+    t0 = micros();
+    for (int i = 0; i < N; ++i) sink = sink + std::sin(1e5 + i * 0.37);
+    const uint32_t sinBig = micros() - t0;
+    t0 = micros();
+    double m = 1.0001;
+    for (int i = 0; i < N; ++i) m = m * 1.0000001 + 1e-9;
+    sink = sink + m;
+    const uint32_t mul = micros() - t0;
+    astro::FastOrbit fo;
+    float fast = -1, fastEl = -1;
+    if (fo.init(*s)) {
+        fo.startAt((j0 - s->epochJd()) * 1440.0);
+        const astro::FastSky sky(o, j0);
+        astro::Vec3f q;
+        t0 = micros();
+        for (int i = 0; i < N; ++i) { fo.positionFrom(i * 1.44f, q); sink = sink + q.x; }
+        fast = (micros() - t0) / (float)N;
+        t0 = micros();
+        for (int i = 0; i < N; ++i) sink = sink + sky.elevation(q, i * 86.4f);
+        fastEl = (micros() - t0) / (float)N;
+    }
+    Serial.printf("[bench] float SGP4 %.1f us, float elevation %.1f us\n", fast, fastEl);
+    Serial.printf("[bench] per call, us: SGP4 %.1f, look %.1f, sin(double) %.2f, sin(double, 1e5 rad) %.2f, sinf %.2f, "
+                  "double mul+add %.3f (core %d, %u MHz)\n",
+                  sgp4 / (float)N, look / (float)N, sinD / (float)N, sinBig / (float)N, sinF / (float)N, mul / (float)N,
+                  xPortGetCoreID(), (unsigned)getCpuFrequencyMhz());
+}
+
 void predictorTask(void *) {
     uint32_t doneCatalogue = UINT32_MAX, doneLocation = UINT32_MAX;
     time_t doneAt = 0;
@@ -112,6 +168,8 @@ void predictorTask(void *) {
         doneCatalogue = catalogue::version();
         doneLocation = AppState::locationVersion();
         doneAt = now;
+        static bool benched = false;
+        if (!benched) { benchmark(csv); benched = true; }
         run(csv, fetchedAt);
     }
 }

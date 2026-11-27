@@ -28,6 +28,13 @@ struct Pass {
     std::vector<PassPoint> track;              // every 5 s from rise to set
 };
 
+// How much work the search did (counted across calls; reset by the caller), for profiling.
+struct PassStats {
+    uint32_t elCalls = 0;     // elevation only: the scan, edges and highest point
+    uint32_t pointCalls = 0;  // full points: the track, visibility and its edges
+};
+extern PassStats g_passStats;
+
 struct PassSettings {
     double minElevationDeg = 10.0;
     double sunMaxElevationDeg = -6.0;  // civil twilight; -9 and -12 for darker skies
@@ -35,9 +42,17 @@ struct PassSettings {
     bool keepTrack = true;
 };
 
-// Every pass that rises between jdStart and jdEnd (a pass already up at jdStart is included,
-// from jdStart). Times are found to about a second.
+// Every pass that rises between jdStart and jdEnd and reaches the minimum elevation (a pass
+// already up at jdStart is included, from jdStart). Times are found to about a second; the
+// visible part by its edges (a sliver under 10 s can be missed). Float SGP4 (fast_orbit.h),
+// for the Tab5; deep-space orbits use the reference search.
 std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdStart, double jdEnd,
                              const PassSettings& settings = {});
+
+// The reference search: double precision throughout, every pass above the horizon, the
+// visible part from a track sampled every 5 s. Slow on the Tab5 (11 minutes for the visual
+// group); the host's check of the fast search.
+std::vector<Pass> findPassesReference(const Satellite& sat, const Observer& o, double jdStart, double jdEnd,
+                                      const PassSettings& settings = {});
 
 }  // namespace astro

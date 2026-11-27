@@ -73,6 +73,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-    std::fprintf(stderr, "%d satellites, %d passes, %.2f s of CPU\n", sats, count, double(std::clock() - c0) / CLOCKS_PER_SEC);
+    std::fprintf(stderr, "%d satellites, %d passes, %.2f s of CPU; %u elevation calls, %u full points\n", sats, count, double(std::clock() - c0) / CLOCKS_PER_SEC, g_passStats.elCalls, g_passStats.pointCalls);
     return 0;
 }
