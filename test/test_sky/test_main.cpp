@@ -6,13 +6,17 @@
 // positions, magnitudes, names, colours) and the flash budget.
 #include <unity.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 #include "astro.h"
 #include "sky.h"
+#include "sky_kernels.h"
 
 void setUp() {}
 void tearDown() {}
@@ -396,6 +400,114 @@ void data_within_budget() {
     TEST_ASSERT_EQUAL(8, static_cast<int>(sizeof(sky::StarRecord)));
 }
 
+// --- The dome's drawing kernels (sky_kernels.h) ------------------------------------------------------
+// Their projection (a polynomial in the altitude's sine) against domeProject's (an arctangent of
+// the unit vector's own parts): within 0.03 px everywhere above the horizon, both ways round.
+void dome_kernels_project_like_domeProject() {
+    if (sky::starCount() == 0) TEST_IGNORE_MESSAGE("empty star table");
+    float worst = 0;
+    for (int k = 0; k < 6; ++k) {
+        const sky::Dome d{380.0f + 40 * k, 392.0f - 10 * k, 296.0f - 30 * k, (k & 1) == 0};
+        const astro::Observer o{-60.0 + 25 * k, 30.0 * k - 100, 0};
+        const sky::Mat3f m = sky::j2000ToHorizon(2461373.25 + 0.37 * k, o);
+        const sky::kernels::ProjParams p = sky::kernels::projParams(m, d);
+        const int n = sky::starCount();
+        static std::vector<sky::Vec3f> e;
+        e.resize(n);
+        sky::starsToFrame(m, n, e.data());
+        const sky::StarRecord* s = sky::starTable();
+        for (int i = 0; i < n; ++i) {
+            float X, Y, up, x, y;
+            sky::kernels::projectOne(p, s[i].x, s[i].y, s[i].z, X, Y, up);
+            const bool ok = sky::domeProject(d, e[i], x, y);
+            if (std::fabs(e[i].z) < 1e-4f) continue;  // on the horizon: either may say up
+            TEST_ASSERT_EQUAL(ok, up >= 0);
+            if (!ok) continue;
+            worst = std::max(worst, std::max(std::fabs(X / 16 - x), std::fabs(Y / 16 - y)));
+        }
+    }
+    char msg[64];
+    std::snprintf(msg, sizeof msg, "worst %.4f px", worst);
+    TEST_MESSAGE(msg);
+    TEST_ASSERT_TRUE(worst < 0.03f);
+}
+
+// A segment: its two end pixels, one pixel a column (or row) between, the same either way round.
+void dome_segments_are_whole_and_symmetric() {
+    constexpr int W = 64, H = 48;
+    static uint16_t a[W * H], b[W * H];
+    sky::kernels::Target t;
+    t.xStride = 1, t.yStride = W, t.x0 = 0, t.y0 = 0, t.x1 = W, t.y1 = H;
+    uint32_t seed = 12345;
+    auto rnd = [&]() { return seed = seed * 1664525u + 1013904223u, (int)(seed >> 8); };
+    for (int k = 0; k < 400; ++k) {
+        const sky::kernels::Segment s{(int16_t)(rnd() % (W * 16)), (int16_t)(rnd() % (H * 16)), (int16_t)(rnd() % (W * 16)),
+                                      (int16_t)(rnd() % (H * 16))};
+        const sky::kernels::Segment r{s.x1, s.y1, s.x0, s.y0};
+        std::memset(a, 0, sizeof a), std::memset(b, 0, sizeof b);
+        t.base = a;
+        sky::kernels::drawSegmentsC(t, &s, 1, 1);
+        t.base = b;
+        sky::kernels::drawSegmentsC(t, &r, 1, 1);
+        TEST_ASSERT_EQUAL_MEMORY(a, b, sizeof a);
+        const int i0 = s.x0 >> 4, j0 = s.y0 >> 4, i1 = s.x1 >> 4, j1 = s.y1 >> 4;
+        TEST_ASSERT_EQUAL(1, a[j0 * W + i0]);
+        TEST_ASSERT_EQUAL(1, a[j1 * W + i1]);
+        int count = 0;
+        for (uint16_t v : a) count += v;
+        const int along = std::max(std::abs(i1 - i0), std::abs(j1 - j0)) + 1;
+        TEST_ASSERT_TRUE(count >= along - 1 && count <= along + 1);  // a corner pixel either side at most
+    }
+}
+
+// The renderer: the same picture in the panel's page either way up and in a plain canvas, the
+// same drawn whole or in slices; the square's corners, the disc and its rim where they should be.
+void dome_renderer_draws_the_same_everywhere() {
+    const sky::Dome d{380.0f, 392.0f, 296.0f, true};
+    sky::DomeRenderer r(d, 80, 92, 600, 600);
+    TEST_ASSERT_TRUE(r.ok());
+    sky::DomeColours c;
+    c.outside = 0x1111, c.sky = 0x0843, c.border = 0x4208, c.rings = 0x2945, c.lines = 0x2a4e;
+    r.prepare(sky::j2000ToHorizon(2461373.25, kGlasgow), 5.2f, c);
+    TEST_ASSERT_TRUE(r.starsShown() > 500 && r.segmentsShown() > 400);
+    static std::vector<uint16_t> canvas, page3, page1, slices;
+    canvas.assign(1280 * 720, 0xdead), page3.assign(1280 * 720, 0xdead), page1.assign(1280 * 720, 0xdead);
+    slices.assign(1280 * 720, 0xdead);
+    sky::kernels::Target t;
+    t.x0 = 0, t.y0 = 0, t.x1 = 1280, t.y1 = 720;
+    t.base = canvas.data(), t.xStride = 1, t.yStride = 1280;
+    r.draw(t);
+    t.base = page3.data() + 1279 * 720, t.xStride = -720, t.yStride = 1;
+    r.draw(t);
+    t.base = page1.data() + 719, t.xStride = 720, t.yStride = -1;
+    r.draw(t);
+    sky::kernels::Target s = t;
+    s.base = slices.data() + 719;
+    for (int x = 0; x < 1280; x += 97)
+        for (int y = 0; y < 720; y += 131) {
+            s.x0 = x, s.y0 = y, s.x1 = x + 97, s.y1 = y + 131;
+            r.draw(s);
+        }
+    TEST_ASSERT_EQUAL_MEMORY(page1.data(), slices.data(), page1.size() * 2);
+    int sky = 0;
+    for (int y = 0; y < 720; ++y)
+        for (int x = 0; x < 1280; ++x) {
+            const uint16_t v = canvas[y * 1280 + x];
+            TEST_ASSERT_EQUAL_HEX16(v, page3[(1279 - x) * 720 + y]);
+            TEST_ASSERT_EQUAL_HEX16(v, page1[x * 720 + (719 - y)]);
+            const bool inSquare = x >= 80 && x < 680 && y >= 92 && y < 692;
+            if (!inSquare) TEST_ASSERT_EQUAL_HEX16(0xdead, v);
+            sky += v == c.sky;
+        }
+    TEST_ASSERT_EQUAL_HEX16(c.outside, canvas[92 * 1280 + 80]);       // the square's corners
+    TEST_ASSERT_EQUAL_HEX16(c.outside, canvas[691 * 1280 + 679]);
+    TEST_ASSERT_EQUAL_HEX16(c.border, canvas[96 * 1280 + 380]);       // the rim, due north
+    TEST_ASSERT_EQUAL_HEX16(c.outside, canvas[95 * 1280 + 380]);      // and just outside it
+    TEST_ASSERT_EQUAL_HEX16(c.border, canvas[392 * 1280 + 84]);       // due east (on the left)
+    // Most of the disc (pi 296^2 = 275,254 pixels) is sky; lines, rings and stars take the rest.
+    TEST_ASSERT_TRUE(sky > 240000 && sky < 275254);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(precession_matches_meeus_21b);
@@ -415,5 +527,8 @@ int main(int, char**) {
     RUN_TEST(stars_to_frame_matches_one_by_one);
     RUN_TEST(colours_and_sizes);
     RUN_TEST(data_within_budget);
+    RUN_TEST(dome_kernels_project_like_domeProject);
+    RUN_TEST(dome_segments_are_whole_and_symmetric);
+    RUN_TEST(dome_renderer_draws_the_same_everywhere);
     return UNITY_END();
 }
