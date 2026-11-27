@@ -15,7 +15,9 @@ namespace {
 
 // Top bar: the place on the left, the local time right of centre, the cog.
 constexpr int BAR_H = 64;
-constexpr int CLOCK_RIGHT = ui::COG_X - 28, CLOCK_W = 420;
+// The search button (a lens), left of the cog.
+constexpr int FIND_X = ui::COG_X - ui::ICON_SIZE - 24;
+constexpr int CLOCK_RIGHT = FIND_X - 28, CLOCK_W = 420;
 constexpr int TITLE_Y = 250;
 constexpr int SYNC_Y = 340, SYNC_H = 30;
 constexpr int PLACE_Y = 392, PLACE_H = 24;
@@ -121,6 +123,12 @@ void passListEnter() {
     c.drawString(loc.label, 16, 12);
     ui::drawGear(ui::COG_X + ui::ICON_SIZE / 2, ui::ICON_Y + ui::ICON_SIZE / 2, ui::ICON_SIZE / 2 - 6, theme::GREY,
                  theme::BG);
+    // The lens: a ring and its handle.
+    {
+        const int cx = FIND_X + ui::ICON_SIZE / 2 - 4, cy = ui::ICON_Y + ui::ICON_SIZE / 2 - 4, r = 15;
+        for (int k = 0; k < 4; ++k) c.drawCircle(cx, cy, r - k, theme::GREY);
+        for (int k = -2; k <= 2; ++k) c.drawLine(cx + 11 + k, cy + 11 - k, cx + 22 + k, cy + 22 - k, theme::GREY);
+    }
 
     c.setFont(&fonts::FreeSansBold24pt7b);
     c.setTextSize(2);
@@ -165,6 +173,9 @@ PassListAction passListHandleTouch(int x, int y) {
     // A little larger than the cog itself, for a finger.
     if (ui::inside(x, y, ui::COG_X - 12, 0, ui::ICON_SIZE + 24, ui::ICON_SIZE + 18)) {
         return PassListAction::OPEN_SETTINGS;
+    }
+    if (ui::inside(x, y, FIND_X - 12, 0, ui::ICON_SIZE + 24, ui::ICON_SIZE + 18)) {
+        return PassListAction::OPEN_SEARCH;
     }
     return PassListAction::NONE;
 }

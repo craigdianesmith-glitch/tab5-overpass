@@ -9,4 +9,7 @@ namespace predictor {
 // Once, in setup(), after AppState::begin() and LittleFS.
 void start();
 
+// Runs the prediction again at the next chance (development builds' ##P, for soak tests).
+void requestRun();
+
 }  // namespace predictor

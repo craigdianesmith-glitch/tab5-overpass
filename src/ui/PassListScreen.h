@@ -3,7 +3,7 @@
 // search refuses to run until it has (DESIGN.md 6.1).
 #pragma once
 
-enum class PassListAction { NONE, OPEN_SETTINGS };
+enum class PassListAction { NONE, OPEN_SETTINGS, OPEN_SEARCH };
 
 void passListEnter();  // full redraw
 // Every loop while the screen is up: redraws the clock and the status lines

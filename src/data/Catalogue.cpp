@@ -70,6 +70,52 @@ bool loadCache(String &csv, time_t &fetchedAt) {
 
 uint32_t version() { return g_version; }
 
+time_t fetchedAt() { return cachedAt(); }
+
+namespace {
+// Each data line of the cached copy, with its name (field 0) and catalogue number (field 11).
+template <class F>
+bool eachLine(F f) {
+    File file = LittleFS.open(kCsvPath, "r");
+    if (!file) return false;
+    file.readStringUntil('\n');  // the header
+    while (file.available()) {
+        String line = file.readStringUntil('\n');
+        line.trim();
+        if (line.length() == 0) continue;
+        const int c1 = line.indexOf(',');
+        int c = c1, field = 0;
+        while (c >= 0 && field < 10) {
+            c = line.indexOf(',', c + 1);
+            ++field;
+        }
+        if (c1 < 0 || c < 0) continue;
+        const uint32_t norad = (uint32_t)line.substring(c + 1, line.indexOf(',', c + 1)).toInt();
+        if (!f(norad, line.substring(0, c1), line)) break;
+    }
+    file.close();
+    return true;
+}
+}  // namespace
+
+bool entries(std::vector<Entry> &out) {
+    out.clear();
+    return eachLine([&](uint32_t norad, const String &name, const String &) {
+        out.push_back({norad, name});
+        return true;
+    });
+}
+
+std::unique_ptr<astro::Satellite> satellite(uint32_t norad) {
+    std::unique_ptr<astro::Satellite> found;
+    eachLine([&](uint32_t n, const String &, const String &line) {
+        if (n != norad) return true;
+        found = astro::Satellite::fromCsv(line.c_str());
+        return false;
+    });
+    return found;
+}
+
 bool fetchIfDue() {
     if (WiFi.status() != WL_CONNECTED) return false;
     const time_t now = time(nullptr);

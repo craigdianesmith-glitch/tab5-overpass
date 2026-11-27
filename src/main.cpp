@@ -21,7 +21,11 @@
 #include "overhead_shared_config.h"
 #include "overpass_config.h"
 #include "screen.h"
+#include "ui/DetailScreen.h"
 #include "ui/PassListScreen.h"
+#include "ui/SearchScreen.h"
+#include "ui/Theme.h"
+#include "ui/Widgets.h"
 #include "ui/SettingsScreen.h"
 #include "ui/Splash.h"
 #include "wifi_link.h"
@@ -42,7 +46,7 @@
 
 namespace {
 
-enum class Screen { HOME, SETTINGS, WIFI, LOCATION };
+enum class Screen { HOME, SETTINGS, WIFI, LOCATION, SEARCH, DETAIL, VIEW };
 Screen g_screen = Screen::HOME;
 // Where the WiFi screen's Back goes: Settings, or home when it was put up at
 // boot for want of a network.
@@ -98,6 +102,35 @@ void leaveWifi() {
     }
 }
 
+void openSearch() {
+    g_screen = Screen::SEARCH;
+    searchEnter();
+}
+
+void openDetail(uint32_t norad) {
+    if (detailEnter(norad)) {
+        g_screen = Screen::DETAIL;
+    } else {
+        openSearch();
+    }
+}
+
+// The satellite's view (the globe, DESIGN.md 7.4): a holding screen until the renderer is in.
+void openView() {
+    g_screen = Screen::VIEW;
+    auto &c = screen::canvas();
+    screen::clear(theme::BG);
+    ui::drawTitle("Satellite's view");
+    ui::drawBackButton();
+    c.setFont(&fonts::Font0);
+    c.setTextSize(3);
+    c.setTextDatum(MC_DATUM);
+    c.setTextColor(theme::DIM);
+    c.drawString("The view from the satellite is being built.", 640, 360);
+    screen::markAllDirty();
+    screen::flush();
+}
+
 void openLocation() {
     g_screen = Screen::LOCATION;
     locationScreenReset();
@@ -128,6 +161,7 @@ void checkRotation() {
 // "##" then a letter, as overhead: a bare letter would be set off by a host
 // echoing log lines back as the port opens.
 //   ##S  screenshot for tools/screenshot.py (refused with a password shown)
+//   ##P  run the pass prediction again (development builds only: soak tests)
 void serialCommands() {
     static int hashes = 0;
     while (Serial.available()) {
@@ -141,6 +175,12 @@ void serialCommands() {
         if (!armed) {
             continue;
         }
+#ifndef RELEASE_BUILD
+        if (c == 'P') {
+            Serial.println("[predict] run asked for (##P)");
+            predictor::requestRun();
+        }
+#endif
         if (c == 'S') {
             if (wifiScreenShowsPassword()) {
                 Serial.println("[screenshot] refused: a WiFi password is on the screen");
@@ -265,11 +305,50 @@ void loop() {
 
     switch (g_screen) {
     case Screen::HOME:
-        if (clicked && passListHandleTouch(tx, ty) == PassListAction::OPEN_SETTINGS) {
-            goSettings();
-            break;
+        if (clicked) {
+            const PassListAction a = passListHandleTouch(tx, ty);
+            if (a == PassListAction::OPEN_SETTINGS) {
+                goSettings();
+                break;
+            }
+            if (a == PassListAction::OPEN_SEARCH) {
+                openSearch();
+                break;
+            }
         }
         passListTick();
+        break;
+
+    case Screen::SEARCH:
+        if (clicked) {
+            const SearchAction a = searchHandleTouch(tx, ty);
+            if (a == SearchAction::BACK) {
+                goHome();
+            } else if (a == SearchAction::OPEN) {
+                openDetail(searchChosen());
+            }
+        }
+        break;
+
+    case Screen::DETAIL:
+        if (clicked) {
+            const DetailAction a = detailHandleTouch(tx, ty);
+            if (a == DetailAction::BACK) {
+                openSearch();
+                break;
+            }
+            if (a == DetailAction::OPEN_VIEW) {
+                openView();
+                break;
+            }
+        }
+        detailTick();
+        break;
+
+    case Screen::VIEW:
+        if (clicked && ui::hitBack(tx, ty)) {
+            openDetail(detailNorad());
+        }
         break;
 
     case Screen::SETTINGS:

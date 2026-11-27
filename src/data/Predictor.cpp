@@ -1,6 +1,7 @@
 #include "data/Predictor.h"
 
 #include <freertos/FreeRTOS.h>
+#include <esp_heap_caps.h>
 #include <freertos/task.h>
 #include <time.h>
 
@@ -17,6 +18,7 @@ namespace predictor {
 namespace {
 
 constexpr uint32_t kEverySeconds = 6 * 3600;
+volatile bool g_runAsked = false;
 constexpr double kWindowDays = 2.0;
 
 // The ISS's standard magnitude until the facts file (M6) gives each its own.
@@ -95,6 +97,12 @@ void run(const String &csv, time_t fetchedAt) {
                   "in %u ms (+%u ms reading), slowest %u ms (%u)\n",
                   (unsigned)sats.size(), skipped, stale, (long)((now - fetchedAt) / 3600), total, visible, (unsigned)predictMs,
                   (unsigned)parseMs, (unsigned)slowest, (unsigned)slowestNorad);
+    // Memory after each run, for soak tests: what's free now, the largest block, the least
+    // ever free.
+    Serial.printf("[heap] internal %u free (largest %u, least ever %u), PSRAM %u free (largest %u, least ever %u)\n",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
 }
 
 // What one step of each kind costs on this processor (logged once at the first run): the
@@ -160,7 +168,8 @@ void predictorTask(void *) {
         if (!AppState::timeSynced()) continue;
         const time_t now = time(nullptr);
         const bool due = catalogue::version() != doneCatalogue || AppState::locationVersion() != doneLocation ||
-                         now - doneAt >= (time_t)kEverySeconds;
+                         now - doneAt >= (time_t)kEverySeconds || g_runAsked;
+        g_runAsked = false;
         if (!due) continue;
         String csv;
         time_t fetchedAt = 0;
@@ -175,6 +184,8 @@ void predictorTask(void *) {
 }
 
 }  // namespace
+
+void requestRun() { g_runAsked = true; }
 
 void start() {
     // Below the net task (1) and the UI; SGP4 in soft double precision wants a generous stack.

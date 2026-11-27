@@ -7,6 +7,11 @@
 #include <Arduino.h>
 #include <time.h>
 
+#include <memory>
+#include <vector>
+
+#include "satellite.h"
+
 namespace catalogue {
 
 // The cached CSV (header line first) and the UTC time it was fetched; false if there is none.
@@ -19,5 +24,17 @@ bool fetchIfDue();
 
 // Bumped each time a new copy is saved, for the predictor.
 uint32_t version();
+
+// One satellite's name and catalogue number, for the search.
+struct Entry {
+    uint32_t norad;
+    String name;
+};
+// Every satellite in the cached copy, in its order; false with none cached.
+bool entries(std::vector<Entry> &out);
+// One satellite from the cached copy, ready to propagate; null if it isn't there.
+std::unique_ptr<astro::Satellite> satellite(uint32_t norad);
+// The cached copy's fetch time (UTC), 0 for none.
+time_t fetchedAt();
 
 }  // namespace catalogue
