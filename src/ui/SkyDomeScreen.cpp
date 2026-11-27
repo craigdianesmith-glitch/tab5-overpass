@@ -249,7 +249,7 @@ void placeLabel(const char *text, int x, int y, uint16_t colour, int size = 2) {
     auto &c = screen::canvas();
     c.setTextSize(size);
     const int w = c.textWidth(text), h = 8 * size;
-    const int tries[3][2] = {{x + 10, y - h / 2}, {x - 10 - w, y - h / 2}, {x - w / 2, y + 10}};
+    const int tries[4][2] = {{x + 10, y - h / 2}, {x - 10 - w, y - h / 2}, {x - w / 2, y + 10}, {x - w / 2, y - 10 - h}};
     for (auto &t : tries) {
         const Label r{t[0], t[1], w, h};
         // Inside the dome's area, never across the edge of the screen or the panel.
@@ -362,30 +362,22 @@ void drawDome() {
             // Every star the eye could see gets at least a clear pixel; brighter ones a cross,
             // then a disc (the Tab5's pixels are fine: a lone dim pixel is lost).
             const float mag = sky::starMag(i);
-            const float r = sky::starRadius(mag, limit, 0.8f, 4.5f);
             const uint16_t col = sky::starColor565(i);
             const int px = (int)x, py = (int)y;
-            if (r < 1.3f) {
-                c.drawPixel(px, py, mix(bg, col, 0.55f + 0.45f * sky::starLevel(mag, limit)));
-            } else if (r < 2.0f) {
-                const uint16_t edge = mix(bg, col, 0.45f);
+            if (mag < 2.5f) {
+                // The bright ones, the ones people find the way by: discs.
+                c.fillCircle(px, py, mag < 0.5f ? 4 : (mag < 1.5f ? 3 : 2), col);
+            } else if (mag < limit - 1.2f) {
+                const uint16_t edge = mix(bg, col, 0.5f);
                 c.drawPixel(px, py, col);
                 c.drawPixel(px - 1, py, edge);
                 c.drawPixel(px + 1, py, edge);
                 c.drawPixel(px, py - 1, edge);
                 c.drawPixel(px, py + 1, edge);
             } else {
-                c.fillCircle(px, py, (int)(r + 0.5f), col);
+                c.drawPixel(px, py, mix(bg, col, 0.7f + 0.3f * sky::starLevel(mag, limit)));
             }
         }
-    }
-    // Constellation names: the well-known ones.
-    c.setTextSize(1);
-    for (int k = 0; k < sky::constellationCount(); ++k) {
-        if (sky::constellationRank(k) != 1) continue;
-        float x, y;
-        if (!project(m.apply(sky::constellationLabelJ2000(k)), x, y)) continue;
-        placeLabel(sky::constellationName(k), (int)x - 10, (int)y, mix(bg, LABEL_COL, 0.9f), 1);
     }
     // The pass: bright where it can be seen, grey where it's lit but can't (too low, daylight),
     // dashed where it's in the Earth's shadow; rings where it rises into view and vanishes.
@@ -439,7 +431,6 @@ void drawDome() {
         placeLabel(t, (int)x + 2, (int)y, theme::AMBER);
     }
     drawMoon(g->moon, bg);
-
     // The satellite.
     float az, el, mag;
     bool lit;
@@ -458,6 +449,15 @@ void drawDome() {
             placeLabel(g->row.name, (int)x + 6, (int)y, theme::WHITE);
         }
     }
+    // Constellation names, the well-known ones, last: the bodies' labels come first.
+    c.setTextSize(1);
+    for (int k = 0; k < sky::constellationCount(); ++k) {
+        if (sky::constellationRank(k) != 1) continue;
+        float x, y;
+        if (!project(m.apply(sky::constellationLabelJ2000(k)), x, y)) continue;
+        placeLabel(sky::constellationName(k), (int)x - 10, (int)y, mix(bg, LABEL_COL, 0.9f), 1);
+    }
+
     screen::markDirty(DOME_X, DOME_Y, DOME_W, DOME_H);
     g->drawnJd = jd;
 }

@@ -149,7 +149,7 @@ void drawPasses() {
 
 // What it is (DESIGN.md 7.3, the offline facts pack from Wikidata, lib/facts): like overhead's
 // aircraft details. Only what Wikidata holds; nothing when it holds nothing.
-constexpr int FACTS_Y = PASS_Y + 150, FACTS_W = 800, FACTS_LINE = 28;
+constexpr int FACTS_Y = PASS_Y + 140, FACTS_W = 800, FACTS_LINE = 24;
 
 String longDate(const char *iso) {
     static const char *const months[] = {"January", "February", "March", "April", "May", "June", "July",
@@ -195,7 +195,7 @@ void drawFacts() {
     c.setTextSize(2);
     c.setTextColor(theme::DIM);
     c.drawString("ABOUT IT", LIVE_X, y);
-    y += 24;
+    y += 22;
     String what = f->description;
     if (what.length()) what[0] = toupper(what[0]);
     line(what, theme::WHITE, 2);
@@ -205,7 +205,8 @@ void drawFacts() {
     if (f->launchDate[0] && strcmp(f->kind, "rocket body") != 0) {
         String l = "Launched " + longDate(f->launchDate);
         if (f->launchVehicle[0]) l += " on a " + String(f->launchVehicle);
-        if (f->launchSite[0]) l += " from " + String(f->launchSite);
+        // The site only when the line has room for it.
+        if (f->launchSite[0] && (int)(l.length() + 6 + strlen(f->launchSite)) <= FACTS_W / 12) l += " from " + String(f->launchSite);
         line(l, theme::GREY, 2);
     }
     line(sizeWords(*f), theme::GREY, 2);
