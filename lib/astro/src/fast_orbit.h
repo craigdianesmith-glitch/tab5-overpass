@@ -8,9 +8,9 @@
 // starts where SGP4 does. Deep-space orbits (225 minutes or more) aren't covered: they keep
 // the double model.
 //
-// On the Tab5 (-DASTRO_ASM) positionFrom() and FastSky::elevation() run as RV32 assembly
-// (fast_orbit_p4.S) that does the C's operations exactly, so its results are the C's bit for
-// bit (tools/astro_asm_check); astro::useAsm = false switches to the C at run time.
+// On the Tab5 (-DASTRO_ASM) positionFrom(), FastSky::elevation() and FastSky::seen() run as
+// RV32 assembly (fast_orbit_p4.S) that does the C's operations exactly, so its results are the
+// C's bit for bit (tools/astro_asm_check); astro::useAsm = false switches to the C at run time.
 #pragma once
 
 #include <cstdint>
@@ -154,6 +154,20 @@ private:
     float cosEps_, sinEps_;
 };
 
+// A pass's path (passes.cpp's PassPath): positions every h seconds from t0 (knots 0..n),
+// cubic (Lagrange) interpolation through the four around x. Shared with the assembly (FH_*
+// offsets).
+struct FastPathConsts {
+    float t0, h;
+    int32_t n;
+    const uint8_t* ready;  // ready[i]: knots i..i+3 placed, i in 0..n-3
+    const Vec3f* r;        // the knots
+};
+
+// The position at x: 1, or 0 (out untouched) if the four knots it needs aren't ready yet.
+int pathAtC(const FastPathConsts& p, float x, Vec3f& out);
+inline int pathAt(const FastPathConsts& p, float x, Vec3f& out);
+
 // The magnitude (astro::magnitude: a diffuse sphere) from the standard magnitude, the range
 // and the cosine of the phase angle, in float: NAN when stdMag is or on the unlit side.
 float magnitudeFromCos(float stdMag, float rangeKm, float cosPhase);
@@ -164,8 +178,20 @@ bool sunlitF(const Vec3f& r, const Vec3f& sunDir);
 
 }  // namespace astro
 
-// The assembly (fast_orbit_p4.S), built with -DASTRO_ASM on RV32: positionFrom() and
-// elevation() exactly. astro_propagate_f returns 1 with out[] set, or 0 with out[] untouched;
+// The assembly (fast_orbit_p4.S), built with -DASTRO_ASM on RV32: positionFrom(),
+// elevation(), seen() and pathAtC() exactly. astro_propagate_f returns 1 with out[] set, or 0 with out[] untouched;
 // `range` may be null.
 extern "C" int astro_propagate_f(const astro::FastOrbitConsts* k, float dt, float out[3]);
 extern "C" float astro_elevation_f(const astro::FastSkyConsts* k, const float r[3], float seconds, float* range);
+// FastSky::seen exactly.
+extern "C" int astro_seen_f(const astro::FastSkyConsts* k, const astro::FastPassConsts* v, const float r[3], float seconds,
+                            int level, float out[2]);
+// pathAtC exactly.
+extern "C" int astro_path_f(const astro::FastPathConsts* p, float x, float out[3]);
+
+inline int astro::pathAt(const FastPathConsts& p, float x, Vec3f& out) {
+#ifdef ASTRO_ASM
+    if (useAsm) return astro_path_f(&p, x, &out.x);
+#endif
+    return pathAtC(p, x, out);
+}

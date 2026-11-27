@@ -277,8 +277,8 @@ static void fast_math_accuracy() {
 static void fast_sun_moon_matches_double() {
     // The Sun and the Moon in float (FastSunMoon: the search's) against the double series
     // they copy, every half hour for 3 days from 27 starts over 27 years: within 1e-4
-    // degrees and 1e-5 of the distance (5e-5 and 3e-7 measured), the Moon's lit fraction
-    // within 1e-5.
+    // degrees and 1e-5 of the distance (4.5e-5 and 7.4e-5 degrees, 3.9e-7 measured), the
+    // Moon's lit fraction within 1e-5 (7.7e-7).
     double worstSun = 0, worstMoon = 0, worstR = 0, worstLit = 0;
     for (double jd0 = 2460000.5; jd0 < 2470000; jd0 += 371.3) {
         const FastSunMoon b(jd0);
@@ -309,7 +309,8 @@ static void brightness_matches_double() {
     // A visibility sample's magnitude and naked-eye margin (FastSky::seen, in float) against
     // astro.cpp's double magnitude(), skyLimit() and extinction() of the same satellite, Sun
     // and Moon: the test orbit through 3 days from Glasgow, every lit moment above 0.5
-    // degrees, Bortle 1 to 9, under twilight and the Moon: within 0.003 magnitudes. (Phase
+    // degrees, Bortle 1 to 9, under twilight and the Moon: within 0.003 magnitudes (0.0008
+    // measured, 1,167 samples). (Phase
     // angles past 170 degrees are left out: backlit, magnitude 10 or fainter, where the phase
     // from a float dot product has a few millionths of a radian left and the magnitude grows
     // as its cube: 0.03 apart at 179.7 degrees, as it was with acosf.)

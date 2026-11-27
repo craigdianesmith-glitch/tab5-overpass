@@ -1,13 +1,19 @@
 // The pass search's assembly (lib/astro/src/fast_orbit_p4.S) against its C twins
-// (FastOrbit::positionFromC, FastSky::elevationC), bit for bit, under qemu (see run.sh).
+// (FastOrbit::positionFromC, FastSky::elevationC and seenC, pathAtC), bit for bit, under qemu
+// (see run.sh).
 // Built for RV32 with -DASTRO_ASM, so positionFrom() and elevation() are the device's
 // dispatch and astro::useAsm picks the assembly or the C.
 //
 //   check orbits SEED SATS STARTS STEPS   invented elements (SATS of them): STARTS starts each,
 //                                         STEPS positions from each over 0..3 days, every
 //                                         position and its elevation from a random observer,
-//                                         plus the Sun, the Moon and points near the observer
+//                                         plus the Sun, the Moon and points near the observer;
+//                                         and each position, those near the observer and one in
+//                                         line with the Sun through FastSky::seen at levels 0-2
+//                                         with a random pass's settings
 //   check csv STARTS STEPS                the same for the OMM CSV lines on stdin (header first)
+//   check paths SEED N                    the path's interpolation (pathAtC) against its assembly
+//                                         over N random paths
 //   check passes SEED SATS                findPasses, assembly against C, invented elements, a
 //                                         random observer and settings each: identical lists
 //   check passescsv SEED                  the same for the OMM CSV on stdin
@@ -19,11 +25,11 @@
 //   check bench WHAT N ASM                for instruction counts (run.sh COUNT=1): WHAT is pos
 //                                         (positionFrom), el (elevation), search (48 hours of
 //                                         findPasses for an ISS-like orbit, N times), searchcsv
-//                                         (48 hours for N satellites on stdin, 0 all), predict (the
-//                                         device's whole prediction for the satellites on stdin: their
-//                                         brightness, the naked eye at Bortle 5, the first 50
-//                                         naked-eye passes' tracks), parse (only reading them, to
-//                                         take off predict's count); ASM 0 or 1
+//                                         (48 hours for N satellites on stdin, 0 all), predict
+//                                         (the device's whole prediction for the satellites on
+//                                         stdin: their brightness, the naked eye at Bortle 5, the
+//                                         first 50 naked-eye passes' tracks), parse (only reading
+//                                         them, to take off predict's count); ASM 0 or 1
 //
 // Exits 0 only if nothing differs.
 #include <algorithm>
@@ -37,6 +43,7 @@
 #include <string>
 #include <vector>
 
+#include "fast_math.h"
 #include "fast_orbit.h"
 #include "passes.h"
 #include "satellite.h"
@@ -105,6 +112,7 @@ Observer randomObserver() { return {range(-89.9, 89.9), range(-180, 180), range(
 
 struct Tally {
     long positions = 0, refused = 0, elevations = 0, bad = 0;
+    long looks = 0, seen = 0, mags = 0, margins = 0;  // FastSky::seen: calls, seen, with a magnitude, with a margin
 };
 
 void report(const char* what, const char* name, double a, double b) {
@@ -125,6 +133,60 @@ void checkElevation(const FastSky& sky, const Vec3f& r, float seconds, Tally& t,
             report("elevation", name, ec, ea);
             report("range", name, rc, ra);
             std::printf("    r = %a %a %a, seconds %a\n", r.x, r.y, r.z, seconds);
+        }
+    }
+}
+
+// A random pass's settings for FastSky::seen: the Sun and the Moon anywhere (so every
+// elevation, twilight and phase comes up), the limits anywhere or off, a standard magnitude
+// or none, the Moon's share or none, the naked eye judged or not.
+FastPassConsts randomPass() {
+    FastPassConsts v{};
+    auto direction = [](float dist, float& x, float& y, float& z) {
+        const double th = range(0, kTwoPi), ph = std::acos(range(-1, 1));
+        x = static_cast<float>(dist * std::sin(ph) * std::cos(th));
+        y = static_cast<float>(dist * std::sin(ph) * std::sin(th));
+        z = static_cast<float>(dist * std::cos(ph));
+    };
+    direction(static_cast<float>(range(1.47e8, 1.52e8)), v.sunX, v.sunY, v.sunZ);
+    const float sn = 1.0f / std::sqrt(v.sunX * v.sunX + v.sunY * v.sunY + v.sunZ * v.sunZ);
+    v.sunDirX = v.sunX * sn, v.sunDirY = v.sunY * sn, v.sunDirZ = v.sunZ * sn;
+    direction(static_cast<float>(range(3.56e5, 4.07e5)), v.moonX, v.moonY, v.moonZ);
+    v.minEl = (rnd() % 3) ? static_cast<float>(range(-5, 40)) : -90.0f;
+    v.sunMax = (rnd() % 3) ? static_cast<float>(range(-20, 5)) : 90.0f;
+    v.stdMag = (rnd() % 8) ? static_cast<float>(range(-2, 8)) : NAN;
+    v.dark = static_cast<float>(bortleLimit(1 + static_cast<int>(rnd() % 9)));
+    v.moonK = (rnd() % 4) ? static_cast<float>(range(0, 1.5)) : 0.0f;
+    v.judge = (rnd() % 4) ? 1 : 0;
+    return v;
+}
+
+// FastSky::seen, C against assembly, at each level, out[] holding sentinels it mustn't touch
+// unless the C does.
+// alongSun: r moved onto the line from the observer through the Sun, either side (phase angles
+// near 0 and pi).
+void checkSeen(const FastSky& sky, Vec3f r, float seconds, Tally& t, const char* name, bool alongSun = false) {
+    const FastPassConsts v = randomPass();
+    if (alongSun) {
+        const Vec3f ob = sky.observerTeme(seconds);
+        const float k = static_cast<float>(range(200, 3000)) * ((rnd() & 1) ? 1.0f : -1.0f);
+        r = {ob.x + k * v.sunDirX, ob.y + k * v.sunDirY, ob.z + k * v.sunDirZ};
+    }
+    for (int level = 0; level <= 2; ++level) {
+        float oc[2] = {-123.0f, -456.0f}, oa[2] = {-123.0f, -456.0f};
+        const int sc = sky.seenC(r, v, seconds, level, oc);
+        useAsm = true;
+        const int sa = sky.seen(r, v, seconds, level, oa);
+        ++t.looks;
+        t.seen += sc;
+        t.mags += oc[0] != -123.0f;
+        t.margins += oc[1] != -456.0f;
+        if (sc != sa || bits(oc[0]) != bits(oa[0]) || bits(oc[1]) != bits(oa[1])) {
+            if (t.bad++ < 20) {
+                std::printf("  DIFFERS seen (%s) level %d: C %d %.9g %.9g (%08x %08x), asm %d %.9g %.9g (%08x %08x)\n", name, level, sc, oc[0],
+                            oc[1], bits(oc[0]), bits(oc[1]), sa, oa[0], oa[1], bits(oa[0]), bits(oa[1]));
+                std::printf("    r = %a %a %a, seconds %a\n", r.x, r.y, r.z, seconds);
+            }
         }
     }
 }
@@ -163,6 +225,7 @@ void checkSatellite(const std::string& line, int starts, int steps, Tally& t) {
             if (!okC) continue;
             const float seconds = dt * 60.0f;
             checkElevation(sky, c, seconds, t, sat->name().c_str());
+            checkSeen(sky, c, seconds, t, sat->name().c_str());
             // Far (the Sun, the Moon) and near (just off the observer: the zenith and the
             // horizon, tiny ranges, both of fastAsin's branches and its ends).
             if (i % 4 == 0) {
@@ -176,17 +239,56 @@ void checkSatellite(const std::string& line, int starts, int steps, Tally& t) {
                 const Vec3f nearby{ob.x + d * static_cast<float>(range(-1, 1)), ob.y + d * static_cast<float>(range(-1, 1)),
                                    ob.z + d * static_cast<float>(range(-1, 1))};
                 checkElevation(sky, nearby, seconds, t, "near");
+                checkSeen(sky, nearby, seconds, t, "near");
                 const float up = static_cast<float>(range(0.5, 2000));
                 const float nrm = std::sqrt(ob.x * ob.x + ob.y * ob.y + ob.z * ob.z);
                 const Vec3f zenith{ob.x * (1 + up / nrm), ob.y * (1 + up / nrm), ob.z * (1 + up / nrm)};
                 checkElevation(sky, zenith, seconds, t, "zenith");
+                checkSeen(sky, zenith, seconds, t, "zenith");
+                checkSeen(sky, c, seconds, t, "in line with the Sun", true);
             }
         }
     }
 }
 
+// pathAtC against astro_path_f: random knots (some not ready), spacings, starts and x (on the
+// knots, between, at the ends and past them).
+int checkPaths(int paths) {
+    long looks = 0, placed = 0, bad = 0;
+    for (int k = 0; k < paths; ++k) {
+        const int n = 3 + static_cast<int>(rnd() % 60);
+        std::vector<Vec3f> r(n + 1);
+        std::vector<uint8_t> ready(n - 2);
+        for (auto& q : r) q = {static_cast<float>(range(-8000, 8000)), static_cast<float>(range(-8000, 8000)), static_cast<float>(range(-8000, 8000))};
+        for (auto& b : ready) b = (rnd() % 5) != 0;
+        const FastPathConsts p{static_cast<float>(range(0, 250000)), static_cast<float>(range(1, 60)), n, ready.data(), r.data()};
+        for (int j = 0; j < 200; ++j) {
+            float x;
+            const uint32_t kind = rnd() % 8;
+            if (kind == 0) x = fmaF(static_cast<float>(rnd() % (n + 1)), p.h, p.t0);  // a knot
+            else if (kind == 1) x = p.t0 + static_cast<float>(range(-2, 0)) * p.h;      // before
+            else if (kind == 2) x = p.t0 + static_cast<float>(range(n, n + 2)) * p.h;   // after
+            else x = p.t0 + static_cast<float>(range(0, n)) * p.h;
+            Vec3f c{1.5f, 2.5f, 3.5f}, a{1.5f, 2.5f, 3.5f};
+            const int okC = pathAtC(p, x, c);
+            useAsm = true;
+            const int okA = pathAt(p, x, a);
+            ++looks;
+            placed += okC;
+            if (okC != okA || bits(c.x) != bits(a.x) || bits(c.y) != bits(a.y) || bits(c.z) != bits(a.z)) {
+                if (bad++ < 20)
+                    std::printf("  DIFFERS path: n %d t0 %a h %a x %a: C %d %08x %08x %08x, asm %d %08x %08x %08x\n", n, p.t0, p.h, x, okC, bits(c.x),
+                                bits(c.y), bits(c.z), okA, bits(a.x), bits(a.y), bits(a.z));
+            }
+        }
+    }
+    std::printf("paths: %d, %ld looks (%ld placed): %ld differ\n", paths, looks, placed, bad);
+    return bad ? 1 : 0;
+}
+
 int finish(const Tally& t, const char* what) {
-    std::printf("%s: %ld positions (%ld refused by both), %ld elevations: %ld differ\n", what, t.positions, t.refused, t.elevations, t.bad);
+    std::printf("%s: %ld positions (%ld refused by both), %ld elevations, %ld looks (%ld seen, %ld magnitudes, %ld margins): %ld differ\n",
+                what, t.positions, t.refused, t.elevations, t.looks, t.seen, t.mags, t.margins, t.bad);
     return t.bad ? 1 : 0;
 }
 
@@ -269,6 +371,10 @@ int main(int argc, char** argv) {
         Tally t;
         for (const std::string& line : stdinLines()) checkSatellite(line, starts, steps, t);
         return finish(t, "orbits from stdin");
+    }
+    if (mode == "paths") {
+        g_seed = static_cast<uint32_t>(arg(2, 1));
+        return checkPaths(static_cast<int>(arg(3, 2000)));
     }
     if (mode == "passes") {
         g_seed = static_cast<uint32_t>(arg(2, 1));

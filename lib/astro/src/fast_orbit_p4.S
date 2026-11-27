@@ -641,4 +641,640 @@ astro_elevation_f:
     ret
     .size   astro_elevation_f, .-astro_elevation_f
 
+// ---------------------------------------------------------------------------------------------
+// int astro_seen_f(const FastSkyConsts* k, const FastPassConsts* v, const float r[3],
+//                  float seconds, int level, float out[2])
+//
+// FastSky::seen(r, v, seconds, level, out) (fast_orbit.cpp: seenC, magnitudeFromCos, sunlitF,
+// and fast_math.h's fastAsin, fastAcos, fastLn, fastExp), its operations in its order. The
+// satellite's and the Sun's east, north and up are worked side by side from the one turn of
+// the Earth (their chains of 3-4 cycle multiply-adds interleaved), then each elevation; the
+// rest only as far as the C goes: below the minimum, the Sun too high or in shadow, 0; level
+// 0, 1; then the magnitude; level 2 with the naked eye judged, the margin.
+// a0 = k, a1 = v, a2 = r, fa0 = seconds, a3 = level, a4 = out. a5 = level (a3 is SINCOS's
+// sign mask), a6 = astro_kc, a7 = astro_kv. Kept through: fs0/fs1 = sin/cos of the Earth's
+// turn, ft11 = range, fs3 = sin el, fs4 = el, fs5 = the Sun's el, fs6 = magnitude, fs7 = the
+// sky's limit.
+
+// FastPassConsts (fast_orbit.h; fast_orbit.cpp static_asserts the offsets).
+.equ FP_SUNX,    0
+.equ FP_SUNY,    4
+.equ FP_SUNZ,    8
+.equ FP_SUNDX,   12
+.equ FP_SUNDY,   16
+.equ FP_SUNDZ,   20
+.equ FP_MOONX,   24
+.equ FP_MOONY,   28
+.equ FP_MOONZ,   32
+.equ FP_MINEL,   36
+.equ FP_SUNMAX,  40
+.equ FP_STDMAG,  44
+.equ FP_DARK,    48
+.equ FP_MOONK,   52
+.equ FP_JUDGE,   56
+
+.equ KC_HALF, 4
+.equ KC_ONE,  44
+
+.equ KV_1E9,     0
+.equ KV_MAG,     4
+.equ KV_1E6,     8
+.equ KV_PI,      12
+.equ KV_LN0,     16
+.equ KV_LN2LO,   52
+.equ KV_LN2HI,   56
+.equ KV_LOG2E,   60
+.equ KV_EXP0,    64
+.equ KV_M16364,  88
+.equ KV_6P08,    92
+.equ KV_050572,  96
+.equ KV_025,     100
+.equ KV_M025,    104
+.equ KV_SINHALF, 108
+.equ KV_M18,     112
+.equ KV_M12,     116
+.equ KV_M6,      120
+.equ KV_46,      124
+.equ KV_266,     128
+.equ KV_5,       132
+.equ KV_M1,      136
+.equ KV_RE2,     140
+.equ KV_TWO,     144
+.equ KV_M16,     148
+.equ KV_MHALF,   152
+.equ KV_P16,     156
+
+// FastPathConsts (pointers 4 bytes on RV32).
+.equ FH_T0,    0
+.equ FH_H,     4
+.equ FH_N,     8
+.equ FH_READY, 12
+.equ FH_R,     16
+
+    .section .rodata.astro_kv, "a"
+    .align  4
+astro_kv:
+    .word   0x3089705f      // 1e-9            the unlit side's limit
+    .word   0xbf8af967      // -2.5 / ln 10    magnitudes from fastLn
+    .word   0x49742400      // 1e6             (1000 km)^2
+    .word   0x40490fdb      // pi              fastAcos
+    .word   0x3d9021bb      // 7.0376836292e-2 fastLn's polynomial, highest first
+    .word   0xbdebd1b8      // -1.1514610310e-1
+    .word   0x3def251a      // 1.1676998740e-1
+    .word   0xbdfe5d4f      // -1.2420140846e-1
+    .word   0x3e11e9bf      // 1.4249322787e-1
+    .word   0xbe2aae50      // -1.6668057665e-1
+    .word   0x3e4cceac      // 2.0000714765e-1
+    .word   0xbe7ffffc      // -2.4999993993e-1
+    .word   0x3eaaaaaa      // 3.3333331174e-1
+    .word   0xb95e8083      // -2.12194440e-4  ln 2, its small part
+    .word   0x3f318000      // 0.693359375     and its large
+    .word   0x3fb8aa3b      // log2 e          fastExp
+    .word   0x39506967      // 1.9875691500e-4 fastExp's polynomial, highest first
+    .word   0x3ab743ce      // 1.3981999507e-3
+    .word   0x3c088908      // 8.3334519073e-3
+    .word   0x3d2aa9c1      // 4.1665795894e-2
+    .word   0x3e2aaaaa      // 1.6666665459e-1
+    .word   0x3f000000      // 5.0000001201e-1
+    .word   0xbfd1758e      // -1.6364         Kasten and Young's airmass
+    .word   0x40c28ef3      // 6.07995
+    .word   0x3f0176de      // 0.50572
+    .word   0x3e800000      // 0.25            magnitudes an airmass
+    .word   0xbe800000      // -0.25
+    .word   0x3c0ef9be      // sin 0.5 deg     the extinction's floor
+    .word   0xc1900000      // -18             twilight
+    .word   0xc1400000      // -12
+    .word   0xc0c00000      // -6
+    .word   0x3f2aaaab      // 4 / 6
+    .word   0x3edddddd      // 2.6 / 6
+    .word   0x40a00000      // 5
+    .word   0xbf800000      // -1              the phase's clamp
+    .word   0x4c1b2f2e      // Re^2            (float) (kEarthRadiusKm^2), the shadow
+    .word   0x40000000      // 2               pathAtC's weights
+    .word   0xbe2aaaab      // -1 / 6
+    .word   0xbf000000      // -0.5
+    .word   0x3e2aaaab      // 1 / 6
+
+    .text
+
+// fastAsin(x) in degrees -> y: needs ft0 = 0.5, ft1-ft5 its polynomial (KC_AS0-4), ft6 =
+// pi/2, ft7 = 2, ft8 = 180/pi (as astro_elevation_f). Scratch a z t p zt; flag (int).
+.macro ASIN_DEG x, y, a, z, t, p, zt, flag
+    fabs.s    \a, \x
+    flt.s     \flag, ft0, \a            // a > 0.5
+    bnez      \flag, 1f
+    fmul.s    \z, \a, \a                // z = a^2, t = a
+    fmv.s     \t, \a
+    j         2f
+1:  fnmsub.s  \z, ft0, \a, ft0          // z = 0.5 - 0.5 a, at least 0
+    fmv.w.x   \t, zero
+    fmax.s    \z, \z, \t
+    fsqrt.s   \t, \z
+2:  fmadd.s   \p, ft1, \z, ft2
+    fmul.s    \zt, \z, \t
+    fmadd.s   \p, \p, \z, ft3
+    fmadd.s   \p, \p, \z, ft4
+    fmadd.s   \p, \p, \z, ft5
+    fmadd.s   \p, \p, \zt, \t           // y = t + p (z t)
+    beqz      \flag, 3f
+    fnmsub.s  \p, ft7, \p, ft6          // pi/2 - 2 y
+3:  fsgnj.s   \p, \p, \x
+    fmul.s    \y, \p, ft8
+.endm
+
+// fastLn(x) -> y, x positive and normal. FP scratch f z p fe c; integer t3-t6.
+//   e = exponent, m = mantissa in [1, 2), halved (e + 1) above sqrt(2); f = m - 1;
+//   y = (P(f) f) z - 2.12e-4 e - z / 2; ln = 0.693359375 e + (f + y).
+.macro LN x, y, f, z, p, fe, c
+    fmv.x.w   t3, \x
+    srli      t4, t3, 23
+    slli      t3, t3, 9
+    addi      t4, t4, -127              // e
+    srli      t3, t3, 9
+    lui       t5, 0x3f800
+    or        t3, t3, t5                // m
+    li        t5, 0x3fb504f3
+    sltu      t6, t5, t3                // m > sqrt(2)
+    add       t4, t4, t6
+    slli      t6, t6, 23
+    sub       t3, t3, t6                // m / 2 there
+    fmv.w.x   \f, t3
+    flw       \c, KC_ONE(a6)
+    fcvt.s.w  \fe, t4
+    fsub.s    \f, \f, \c                // f = m - 1 (exact)
+    flw       \p, KV_LN0(a7)
+    flw       \c, KV_LN0+4(a7)
+    fmul.s    \z, \f, \f
+    fmadd.s   \p, \p, \f, \c
+    flw       \c, KV_LN0+8(a7)
+    fmadd.s   \p, \p, \f, \c
+    flw       \c, KV_LN0+12(a7)
+    fmadd.s   \p, \p, \f, \c
+    flw       \c, KV_LN0+16(a7)
+    fmadd.s   \p, \p, \f, \c
+    flw       \c, KV_LN0+20(a7)
+    fmadd.s   \p, \p, \f, \c
+    flw       \c, KV_LN0+24(a7)
+    fmadd.s   \p, \p, \f, \c
+    flw       \c, KV_LN0+28(a7)
+    fmadd.s   \p, \p, \f, \c
+    flw       \c, KV_LN0+32(a7)
+    fmadd.s   \p, \p, \f, \c
+    fmul.s    \p, \p, \f                // p f
+    flw       \c, KV_LN2LO(a7)
+    fmul.s    \p, \p, \z                // y = (p f) z
+    fmadd.s   \p, \fe, \c, \p           // + e (-2.12e-4)
+    flw       \c, KC_HALF(a6)
+    fnmsub.s  \p, \c, \z, \p            // - z / 2
+    flw       \c, KV_LN2HI(a7)
+    fadd.s    \f, \f, \p                // f + y
+    fmadd.s   \y, \fe, \c, \f           // + e 0.693359375
+.endm
+
+// fastExp(x) -> y, x within [-87, 88]. FP scratch n r z p c; integer t3, t4.
+//   n = floor(x log2 e + 1/2), r = x - n ln 2 (two parts), y = (P(r) r^2 + r) + 1,
+//   then n added to y's exponent.
+.macro EXP x, y, n, r, z, p, c
+    flw       \c, KV_LOG2E(a7)
+    flw       \p, KC_HALF(a6)
+    fmadd.s   \n, \x, \c, \p
+    flw       \c, KV_LN2HI(a7)
+    fcvt.w.s  t3, \n, rdn               // floorF
+    fcvt.s.w  \n, t3
+    fnmsub.s  \r, \n, \c, \x            // x - n 0.693359375
+    flw       \c, KV_LN2LO(a7)
+    fnmsub.s  \r, \n, \c, \r            // - n (-2.12e-4)
+    flw       \p, KV_EXP0(a7)
+    flw       \c, KV_EXP0+4(a7)
+    fmul.s    \z, \r, \r
+    fmadd.s   \p, \p, \r, \c
+    flw       \c, KV_EXP0+8(a7)
+    fmadd.s   \p, \p, \r, \c
+    flw       \c, KV_EXP0+12(a7)
+    fmadd.s   \p, \p, \r, \c
+    flw       \c, KV_EXP0+16(a7)
+    fmadd.s   \p, \p, \r, \c
+    flw       \c, KV_EXP0+20(a7)
+    fmadd.s   \p, \p, \r, \c
+    flw       \c, KC_ONE(a6)
+    fmadd.s   \p, \p, \z, \r            // p r^2 + r
+    slli      t3, t3, 23
+    fadd.s    \p, \p, \c                // + 1
+    fmv.x.w   t4, \p
+    add       t4, t4, t3                // times 2^n
+    fmv.w.x   \y, t4
+.endm
+
+    .align  2
+    .globl  astro_seen_f
+    .type   astro_seen_f, @function
+astro_seen_f:
+    addi    sp, sp, -32
+    fsw     fs0, 0(sp)
+    fsw     fs1, 4(sp)
+    fsw     fs2, 8(sp)
+    fsw     fs3, 12(sp)
+    fsw     fs4, 16(sp)
+    fsw     fs5, 20(sp)
+    fsw     fs6, 24(sp)
+    fsw     fs7, 28(sp)
+    mv      a5, a3
+    lla     a6, astro_kc
+    lla     a7, astro_kv
+    lui     a3, 0x80000
+
+    // The Earth's turn (astro_elevation_f's): fs0 = sin, fs1 = cos.
+    flw     fa1, FS_ROT(a0)
+    flw     fa2, FS_GMST0(a0)
+    flw     fa3, KC_INV2PI(a6)
+    flw     fa4, KC_TWOPI(a6)
+    flw     ft0, 0(a6)
+    flw     ft1, 4(a6)
+    fmadd.s fa1, fa1, fa0, fa2          // rot seconds + gmst0
+    flw     ft2, 8(a6)
+    flw     ft3, 12(a6)
+    fmul.s  fa2, fa1, fa3
+    flw     ft5, 20(a6)
+    flw     ft6, 24(a6)
+    flw     ft7, 28(a6)
+    fcvt.w.s t0, fa2, rdn
+    flw     ft8, 32(a6)
+    flw     ft9, 36(a6)
+    fcvt.s.w fa2, t0
+    flw     ft10, 40(a6)
+    flw     ft11, 44(a6)
+    fnmsub.s fa1, fa2, fa4, fa1         // wrapped
+    SINCOS  fa1, fs0, fs1, fa0, fa2, fa3, fa4, fa5, fa6, fa7, t0, t1, t2, t3, t4, t5
+
+    // The satellite (fa1, fa3, fa4 = r) and the Sun (fa5-fa7) less the observer, in ECEF,
+    // then east, north, up: the two side by side.
+    flw     fa1, 0(a2)
+    flw     fa3, 4(a2)
+    flw     fa4, 8(a2)
+    flw     fa5, FP_SUNX(a1)
+    flw     fa6, FP_SUNY(a1)
+    flw     fa7, FP_SUNZ(a1)
+    flw     ft0, FS_NOBSX(a0)
+    flw     ft1, FS_NOBSY(a0)
+    flw     ft2, FS_NOBSZ(a0)
+    flw     ft3, FS_E0(a0)
+    flw     ft4, FS_E1(a0)
+    fmadd.s ft11, fs0, fa3, ft0         // s ry + nObsX
+    fmadd.s fs2, fs0, fa6, ft0          // (the Sun's)
+    fnmsub.s fs3, fs0, fa1, ft1         // nObsY - s rx
+    fnmsub.s fs4, fs0, fa5, ft1
+    flw     ft5, FS_N0(a0)
+    flw     ft6, FS_N1(a0)
+    fadd.s  fs5, fa4, ft2               // z = rz + nObsZ
+    fadd.s  fs6, fa7, ft2
+    flw     ft7, FS_N2(a0)
+    flw     ft8, FS_U0(a0)
+    fmadd.s ft11, fs1, fa1, ft11        // x = c rx + ...
+    fmadd.s fs2, fs1, fa5, fs2
+    flw     ft9, FS_U1(a0)
+    flw     ft10, FS_U2(a0)
+    fmadd.s fs3, fs1, fa3, fs3          // y = c ry + ...
+    fmadd.s fs4, fs1, fa6, fs4
+    fmul.s  fa1, ft3, ft11              // e0 x
+    fmul.s  fa5, ft3, fs2
+    fmul.s  fa3, ft5, ft11              // n0 x
+    fmul.s  fa6, ft5, fs2
+    fmul.s  fa4, ft8, ft11              // u0 x
+    fmul.s  fa7, ft8, fs2
+    fmadd.s fa1, ft4, fs3, fa1          // east = e1 y + e0 x
+    fmadd.s fa5, ft4, fs4, fa5
+    fmadd.s fa3, ft6, fs3, fa3          // n1 y + n0 x
+    fmadd.s fa6, ft6, fs4, fa6
+    fmadd.s fa4, ft9, fs3, fa4          // u1 y + u0 x
+    fmadd.s fa7, ft9, fs4, fa7
+    fmadd.s fa3, ft7, fs5, fa3          // north = n2 z + ...
+    fmadd.s fa6, ft7, fs6, fa6
+    fmadd.s fa4, ft10, fs5, fa4         // up = u2 z + ...
+    fmadd.s fa7, ft10, fs6, fa7
+    flw     ft0, KC_HALF(a6)            // fastAsin's constants, as astro_elevation_f
+    flw     ft1, KC_AS0(a6)
+    fmul.s  ft11, fa4, fa4              // u^2
+    fmul.s  fs2, fa7, fa7
+    flw     ft2, KC_AS1(a6)
+    flw     ft3, KC_AS2(a6)
+    fmadd.s ft11, fa3, fa3, ft11        // + n^2
+    fmadd.s fs2, fa6, fa6, fs2
+    flw     ft4, KC_AS3(a6)
+    flw     ft5, KC_AS4(a6)
+    fmadd.s ft11, fa1, fa1, ft11        // + e^2
+    fmadd.s fs2, fa5, fa5, fs2
+    flw     ft6, KC_PIO2(a6)
+    flw     ft7, KC_TWO(a6)
+    fsqrt.s ft11, ft11                  // range
+    fsqrt.s fs2, fs2                    // the Sun's
+    flw     ft8, KC_RAD2DEG(a6)
+    fdiv.s  fs3, fa4, ft11              // sin el = up / range
+    fdiv.s  fa7, fa7, fs2               // the Sun's
+
+    // Seen: at or above the minimum, the Sun at or below its highest, in sunlight.
+    ASIN_DEG fs3, fs4, fa0, fa1, fa2, fa3, fa4, t0
+    flw     fa5, FP_MINEL(a1)
+    flt.s   t0, fs4, fa5                // el < minEl
+    bnez    t0, .Lseen0
+    ASIN_DEG fa7, fs5, fa0, fa1, fa2, fa3, fa4, t0
+    flw     fa5, FP_SUNMAX(a1)
+    flt.s   t0, fa5, fs5                // sunEl > sunMax
+    bnez    t0, .Lseen0
+    // sunlitF: fa1, fa3, fa4 = r, fa5-fa7 = the Sun's direction (kept for the phase).
+    flw     fa1, 0(a2)
+    flw     fa3, 4(a2)
+    flw     fa4, 8(a2)
+    flw     fa5, FP_SUNDX(a1)
+    flw     fa6, FP_SUNDY(a1)
+    flw     fa7, FP_SUNDZ(a1)
+    fmul.s  fa0, fa4, fa7               // rz sz
+    fmadd.s fa0, fa3, fa6, fa0          // + ry sy
+    fmadd.s fa0, fa1, fa5, fa0          // along = + rx sx
+    fmv.w.x ft9, zero
+    flt.s   t0, ft9, fa0                // along > 0: the Sun's side
+    bnez    t0, 1f
+    fnmsub.s ft9, fa5, fa0, fa1         // r - s along
+    fnmsub.s ft10, fa6, fa0, fa3
+    fnmsub.s fs2, fa7, fa0, fa4
+    flw     fs7, KV_RE2(a7)
+    fmul.s  fs6, fs2, fs2
+    fmadd.s fs6, ft10, ft10, fs6
+    fmadd.s fs6, ft9, ft9, fs6
+    flt.s   t0, fs7, fs6                // outside the shadow's cylinder
+    beqz    t0, .Lseen0
+1:  blez    a5, .Lseen1                 // level 0: seen, nothing more
+
+    // The phase angle's cosine: the observer's TEME position less r, on the Sun's direction.
+    flw     ft9, FS_NOBSX(a0)
+    flw     ft10, FS_NOBSY(a0)
+    flw     fs2, FS_NOBSZ(a0)
+    fmul.s  fa0, fs0, ft10              // s nObsY
+    fmul.s  fa2, fs1, ft10              // c nObsY
+    fneg.s  fs6, fs2                    // -nObsZ
+    fnmsub.s fa0, fs1, ft9, fa0         // -c nObsX + s nObsY
+    fnmadd.s fa2, fs0, ft9, fa2         // -s nObsX - c nObsY
+    fsub.s  fs6, fs6, fa4               // tz
+    fsub.s  fa0, fa0, fa1               // tx
+    fsub.s  fa2, fa2, fa3               // ty
+    fmul.s  fs7, fs6, fa7               // tz sz
+    fmadd.s fs7, fa2, fa6, fs7          // + ty sy
+    flw     fs6, FP_STDMAG(a1)
+    fmadd.s fs7, fa0, fa5, fs7          // + tx sx
+    feq.s   t0, fs6, fs6
+    fdiv.s  fs7, fs7, ft11              // cos phase = ... / range
+    beqz    t0, .Lmagnan                // no standard magnitude: NAN
+
+    // magnitudeFromCos: c clamped to [-1, 1]; F = acos(-c) c + sqrt(1 - c^2).
+    flw     fa0, KV_M1(a7)
+    flw     fa1, KC_ONE(a6)
+    fmax.s  fs7, fs7, fa0
+    fmin.s  fs7, fs7, fa1               // c
+    fneg.s  fa2, fs7                    // x = -c
+    fabs.s  fa3, fs7                    // |x|
+    fnmsub.s fs2, fs7, fs7, fa1         // 1 - c^2
+    flt.s   t1, ft0, fa3                // |x| > 0.5
+    fsqrt.s fs2, fs2                    // sqrt(1 - c^2) (the acos in its shadow)
+    bnez    t1, 1f
+    fmul.s  fa4, fa2, fa2               // z = x^2, t = x
+    fmv.s   fa5, fa2
+    j       2f
+1:  fnmsub.s fa4, ft0, fa3, ft0         // z = 0.5 - 0.5 |x|, at least 0
+    fmv.w.x fa5, zero
+    fmax.s  fa4, fa4, fa5
+    fsqrt.s fa5, fa4                    // t = sqrt(z)
+2:  fmadd.s fa6, ft1, fa4, ft2
+    fmul.s  fa7, fa4, fa5               // z t
+    fmadd.s fa6, fa6, fa4, ft3
+    fmadd.s fa6, fa6, fa4, ft4
+    fmadd.s fa6, fa6, fa4, ft5
+    fmadd.s fa6, fa6, fa7, fa5          // y = t + p (z t)
+    bnez    t1, 3f
+    fsub.s  fa6, ft6, fa6               // acos = pi/2 - y
+    j       4f
+3:  fmv.w.x fa3, zero
+    flt.s   t2, fa3, fa2                // x > 0
+    beqz    t2, 5f
+    fadd.s  fa6, fa6, fa6               // acos = 2 y
+    j       4f
+5:  flw     fa3, KV_PI(a7)
+    fnmsub.s fa6, ft7, fa6, fa3         // acos = pi - 2 y
+4:  flw     fa1, KV_1E9(a7)
+    fmadd.s fa6, fa6, fs7, fs2          // F = acos(-c) c + sqrt(1 - c^2)
+    flw     fa2, KV_1E6(a7)
+    fmul.s  fa3, ft11, ft11             // range^2
+    flt.s   t0, fa1, fa6                // F > 1e-9
+    beqz    t0, .Lmagnan                // the unlit side: NAN
+    fmul.s  fa1, fa6, fa2               // F 1e6
+    fdiv.s  fa1, fa1, fa3               // / range^2
+    LN      fa1, fa0, fa2, fa3, fa4, fa5, fa6
+    flw     fa1, KV_MAG(a7)
+    fmadd.s fs6, fa1, fa0, fs6          // mag = stdMag - 2.5 log10(..)
+    fsw     fs6, 0(a4)
+    li      t0, 2
+    blt     a5, t0, .Lseen1             // level 1: the magnitude only
+    lw      t0, FP_JUDGE(a1)
+    feq.s   t1, fs6, fs6
+    beqz    t0, .Lseen1
+    beqz    t1, .Lseen1                 // (a NAN magnitude: no margin)
+
+    // The sky's limit: the class's, twilight's if brighter, less the Moon's share.
+    flw     fs7, FP_DARK(a1)
+    flw     fa0, KV_M18(a7)
+    flt.s   t0, fa0, fs5                // sunEl > -18
+    beqz    t0, .Ltwilit
+    flw     fa1, KV_M6(a7)
+    flw     fa2, KC_ONE(a6)             // twilight 1 from -6 up
+    fle.s   t1, fa1, fs5
+    bnez    t1, 2f
+    flw     fa3, KV_M12(a7)
+    fle.s   t1, fa3, fs5                // sunEl >= -12
+    beqz    t1, 1f
+    fsub.s  fa4, fa1, fs5               // -6 - sunEl
+    flw     fa5, KV_46(a7)
+    fmadd.s fa2, fa4, fa5, fa2          // 1 + (..) 4/6
+    j       2f
+1:  fsub.s  fa4, fa3, fs5               // -12 - sunEl
+    flw     fa5, KV_266(a7)
+    flw     fa6, KV_5(a7)
+    fmadd.s fa2, fa4, fa5, fa6          // 5 + (..) 2.6/6
+2:  fmin.s  fs7, fs7, fa2
+.Ltwilit:
+    flw     fa0, FP_MOONK(a1)
+    fmv.w.x fa1, zero
+    flt.s   t0, fa1, fa0                // moonK > 0
+    beqz    t0, .Lmoonless
+    // The Moon's east, north, up (fa2, fa3, fa4 = its position).
+    flw     fa2, FP_MOONX(a1)
+    flw     fa3, FP_MOONY(a1)
+    flw     fa4, FP_MOONZ(a1)
+    flw     ft0, FS_NOBSX(a0)
+    flw     ft1, FS_NOBSY(a0)
+    flw     ft2, FS_NOBSZ(a0)
+    flw     ft6, FS_E0(a0)
+    flw     ft7, FS_N0(a0)
+    fmadd.s ft3, fs0, fa3, ft0          // s my + nObsX
+    fnmsub.s ft4, fs0, fa2, ft1         // nObsY - s mx
+    flw     ft8, FS_U0(a0)
+    flw     ft9, FS_E1(a0)
+    fadd.s  ft5, fa4, ft2               // z
+    flw     ft10, FS_N1(a0)
+    fmadd.s ft3, fs1, fa2, ft3          // x
+    fmadd.s ft4, fs1, fa3, ft4          // y
+    flw     fa5, FS_U1(a0)
+    flw     fa6, FS_N2(a0)
+    flw     fa7, FS_U2(a0)
+    fmul.s  fa2, ft6, ft3               // e0 x
+    fmul.s  fa3, ft7, ft3               // n0 x
+    fmul.s  fa4, ft8, ft3               // u0 x
+    fmadd.s fa2, ft9, ft4, fa2          // east
+    fmadd.s fa3, ft10, ft4, fa3
+    fmadd.s fa4, fa5, ft4, fa4
+    fmadd.s fa3, fa6, ft5, fa3          // north
+    fmadd.s fa4, fa7, ft5, fa4          // up
+    flt.s   t0, fa1, fa4                // up > 0: above the horizon
+    beqz    t0, .Lmoonless
+    fmul.s  fa5, fa4, fa4
+    fmadd.s fa5, fa3, fa3, fa5
+    fmadd.s fa5, fa2, fa2, fa5
+    fsqrt.s fa5, fa5                    // its range
+    fdiv.s  fa5, fa4, fa5               // sin of its elevation
+    fnmsub.s fs7, fa0, fa5, fs7         // limit - moonK sin
+.Lmoonless:
+    // Extinction: 0.25 (airmass - 1), airmass = 1 / (sin el + 0.50572 exp(-1.6364 ln(el + 6.07995))),
+    // el at least 0.5 degrees.
+    flw     fa0, KC_HALF(a6)
+    fmv.s   fa1, fs4                    // el
+    fmv.s   fa2, fs3                    // sin el
+    flt.s   t0, fs4, fa0                // el < 0.5
+    beqz    t0, 1f
+    fmv.s   fa1, fa0
+    flw     fa2, KV_SINHALF(a7)
+1:  flw     fa3, KV_6P08(a7)
+    fadd.s  fa1, fa1, fa3
+    LN      fa1, fa4, fa3, fa5, fa6, fa7, ft0
+    flw     fa3, KV_M16364(a7)
+    fmul.s  fa4, fa3, fa4               // -1.6364 ln(..)
+    EXP     fa4, fa5, fa3, fa6, fa7, ft0, ft1
+    flw     fa3, KV_050572(a7)
+    flw     fa4, KC_ONE(a6)
+    fmadd.s fa5, fa3, fa5, fa2          // sin el + 0.50572 (..)
+    flw     fa3, KV_025(a7)
+    flw     fa6, KV_M025(a7)
+    fdiv.s  fa5, fa4, fa5               // airmass
+    fmadd.s fa5, fa3, fa5, fa6          // 0.25 airmass - 0.25
+    fadd.s  fa5, fs6, fa5               // mag + extinction
+    fsub.s  fa5, fs7, fa5               // margin
+    fsw     fa5, 4(a4)
+    j       .Lseen1
+
+.Lmagnan:
+    lui     t0, 0x7fc00                 // NAN
+    sw      t0, 0(a4)
+.Lseen1:
+    li      a0, 1
+    j       .Lseenret
+.Lseen0:
+    li      a0, 0
+.Lseenret:
+    flw     fs0, 0(sp)
+    flw     fs1, 4(sp)
+    flw     fs2, 8(sp)
+    flw     fs3, 12(sp)
+    flw     fs4, 16(sp)
+    flw     fs5, 20(sp)
+    flw     fs6, 24(sp)
+    flw     fs7, 28(sp)
+    addi    sp, sp, 32
+    ret
+    .size   astro_seen_f, .-astro_seen_f
+
+// ---------------------------------------------------------------------------------------------
+// int astro_path_f(const FastPathConsts* p, float x, float out[3])
+//
+// pathAtC(p, x, out): 1 with out the position at x, cubic through the four knots around it;
+// 0 (out untouched) if they aren't ready. a0 = p, fa0 = x, a1 = out. Only scratch registers.
+// floorF is fcvt.w.s round-down, as in astro_propagate_f; the clamp of the knot's index is
+// two branches.
+    .align  2
+    .globl  astro_path_f
+    .type   astro_path_f, @function
+astro_path_f:
+    flw     fa1, FH_T0(a0)
+    flw     fa2, FH_H(a0)
+    lw      t1, FH_N(a0)
+    lw      t2, FH_READY(a0)
+    fsub.s  fa1, fa0, fa1               // x - t0
+    lw      t3, FH_R(a0)
+    lla     t4, astro_kv
+    lla     t5, astro_kc
+    fdiv.s  fa1, fa1, fa2               // u = (x - t0) / h
+    addi    t1, t1, -3                  // n - 3
+    flw     ft8, KC_ONE(t5)
+    flw     ft9, KV_TWO(t4)
+    flw     ft10, KV_M16(t4)
+    flw     ft11, KC_HALF(t5)
+    fcvt.w.s t0, fa1, rdn               // floor(u)
+    addi    t0, t0, -1                  // i, at least 0, at most n - 3
+    bgez    t0, 1f
+    li      t0, 0
+1:  ble     t0, t1, 2f
+    mv      t0, t1
+2:  add     t6, t2, t0
+    lbu     t6, 0(t6)
+    beqz    t6, 3f                      // knots i..i+3 not ready
+    slli    t6, t0, 1
+    add     t6, t6, t0
+    slli    t6, t6, 2
+    add     t3, t3, t6                  // the knots i.. (12 bytes each)
+    addi    t0, t0, 1
+    fcvt.s.w fa2, t0                    // i + 1
+    flw     fa0, KV_MHALF(t4)
+    flw     ft7, KV_P16(t4)
+    fsub.s  fa1, fa1, fa2               // s = u - (i + 1)
+    flw     ft0, 0(t3)                  // knot i
+    flw     ft1, 4(t3)
+    fadd.s  fa3, fa1, ft8               // a = s + 1
+    fsub.s  fa4, fa1, ft8               // c = s - 1
+    fsub.s  fa5, fa1, ft9               // d = s - 2
+    flw     ft2, 8(t3)
+    flw     ft3, 12(t3)                 // knot i + 1
+    fmul.s  fa6, fa1, fa4               // sc = s c
+    fmul.s  fa7, fa3, fa5               // ad = a d
+    flw     ft4, 16(t3)
+    flw     ft5, 20(t3)
+    flw     ft6, 24(t3)                 // knot i + 2 (x)
+    fmul.s  fa2, fa6, fa5               // sc d
+    fmul.s  fa5, fa7, fa4               // ad c
+    fmul.s  fa4, fa7, fa1               // ad s
+    fmul.s  fa3, fa6, fa3               // sc a
+    flw     fa6, 28(t3)
+    flw     fa7, 32(t3)
+    fmul.s  fa2, fa2, ft10              // w0 = sc d (-1/6)
+    fmul.s  fa5, fa5, ft11              // w1 = ad c 0.5
+    fmul.s  fa4, fa4, fa0               // w2 = ad s (-0.5)
+    fmul.s  fa3, fa3, ft7               // w3 = sc a (1/6)
+    fmul.s  ft0, fa2, ft0               // w0 p0
+    fmul.s  ft1, fa2, ft1
+    fmul.s  ft2, fa2, ft2
+    flw     ft8, 36(t3)                 // knot i + 3
+    flw     ft9, 40(t3)
+    flw     ft10, 44(t3)
+    fmadd.s ft0, fa5, ft3, ft0          // + w1 p1
+    fmadd.s ft1, fa5, ft4, ft1
+    fmadd.s ft2, fa5, ft5, ft2
+    fmadd.s ft0, fa4, ft6, ft0          // + w2 p2
+    fmadd.s ft1, fa4, fa6, ft1
+    fmadd.s ft2, fa4, fa7, ft2
+    fmadd.s ft0, fa3, ft8, ft0          // + w3 p3
+    fmadd.s ft1, fa3, ft9, ft1
+    fmadd.s ft2, fa3, ft10, ft2
+    li      a0, 1
+    fsw     ft0, 0(a1)
+    fsw     ft1, 4(a1)
+    fsw     ft2, 8(a1)
+    ret
+3:  li      a0, 0
+    ret
+    .size   astro_path_f, .-astro_path_f
+
 #endif

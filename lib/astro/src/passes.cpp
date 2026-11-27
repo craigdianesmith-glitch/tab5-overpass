@@ -232,8 +232,8 @@ float crossS(G g, float target, float a, float b, float ga, float gb) {
 
 // The satellite's path through one pass: positions from the float model every h seconds
 // (h at most 60; each knot worked out when first wanted) and between them by cubic
-// interpolation through the nearest four. Against double SGP4 over the visual group's 48
-// hours it is as close as each position worked out outright (0.21 km at worst, 0.042 km
+// interpolation through the nearest four (pathAt). Against double SGP4 over the visual group's
+// 48 hours it is as close as each position worked out outright (0.21 km at worst, 0.042 km
 // rms, both: the float model's own error), for a fraction of the work: everything the search
 // asks about a pass it has found - its edges, peak, visibility, shadow - comes from it.
 class PassPath {
@@ -243,51 +243,34 @@ public:
     // Knots from `from` to `to` (seconds), at least four.
     void reset(float from, float to) {
         const float span = to - from;
-        n_ = std::max(3, static_cast<int>(span / 60.0f) + 1);
-        h_ = span / static_cast<float>(n_);
-        t0_ = from;
-        r_.resize(n_ + 1);
-        state_.assign(n_ + 1, 0);
-        ready_.assign(n_ - 2, 0);
+        k_.n = std::max(3, static_cast<int>(span / 60.0f) + 1);
+        k_.h = span / static_cast<float>(k_.n);
+        k_.t0 = from;
+        r_.resize(k_.n + 1);
+        state_.assign(k_.n + 1, 0);
+        ready_.assign(k_.n - 2, 0);
+        k_.r = r_.data();
+        k_.ready = ready_.data();
     }
 
     // The position at x (within the knots); where the model refuses a knot it needs (an
     // orbit decaying, or nonsense elements), the model's own position there instead.
-    bool at(float x, Vec3f& r) {
-        // The four knots i..i+3 around x, x between i+1 and i+2 bar the ends; s from knot i+1.
-        const float u = (x - t0_) / h_;
-        const int i = std::min(std::max(static_cast<int>(floorF(u)) - 1, 0), n_ - 3);
-        if (!ready_[i]) return fillThenAt(i, x, r);  // (a tail call: the rest needs no frame)
-        const Vec3f* p = &r_[i];
-        const float s = u - static_cast<float>(i + 1);
-        // Lagrange's weights for knots at s = -1, 0, 1, 2.
-        const float a = s + 1.0f, c = s - 1.0f, d = s - 2.0f;
-        const float sc = s * c, ad = a * d;
-        const float w0 = (sc * d) * (-1.0f / 6.0f), w1 = (ad * c) * 0.5f, w2 = (ad * s) * -0.5f, w3 = (sc * a) * (1.0f / 6.0f);
-        r.x = fmaF(w3, p[3].x, fmaF(w2, p[2].x, fmaF(w1, p[1].x, w0 * p[0].x)));
-        r.y = fmaF(w3, p[3].y, fmaF(w2, p[2].y, fmaF(w1, p[1].y, w0 * p[0].y)));
-        r.z = fmaF(w3, p[3].z, fmaF(w2, p[2].z, fmaF(w1, p[1].z, w0 * p[0].z)));
-        return true;
-    }
+    bool at(float x, Vec3f& r) { return pathAt(k_, x, r) || fillThenAt(x, r); }
 
 private:
-    // Works out knots i..i+3 not yet worked out: false if the model refuses any. Each run of
-    // four placed knots marks its start ready.
-    __attribute__((noinline)) bool fill(int i) {
+    // Works out the knots x needs not yet worked out, then looks again.
+    __attribute__((noinline)) bool fillThenAt(float x, Vec3f& r) {
+        const int i = std::min(std::max(static_cast<int>(floorF((x - k_.t0) / k_.h)) - 1, 0), static_cast<int>(k_.n) - 3);
         for (int j = i; j < i + 4; ++j) {
-            if (state_[j] == 0) state_[j] = orbit_.positionFrom(fmaF(static_cast<float>(j), h_, t0_) / 60.0f, r_[j]) ? 1 : 2;
-            if (state_[j] != 1) return false;
+            if (state_[j] == 0) state_[j] = orbit_.positionFrom(fmaF(static_cast<float>(j), k_.h, k_.t0) / 60.0f, r_[j]) ? 1 : 2;
+            if (state_[j] != 1) return orbit_.positionFrom(x / 60.0f, r);
         }
         ready_[i] = 1;
-        return true;
-    }
-    __attribute__((noinline)) bool fillThenAt(int i, float x, Vec3f& r) {
-        return fill(i) ? at(x, r) : orbit_.positionFrom(x / 60.0f, r);
+        return pathAt(k_, x, r);
     }
 
     const FastOrbit& orbit_;
-    float t0_ = 0, h_ = 60;
-    int n_ = 3;
+    FastPathConsts k_{0, 60, 3, nullptr, nullptr};
     std::vector<Vec3f> r_;
     std::vector<uint8_t> state_;  // each knot's: 0 not worked out yet, 1 placed, 2 refused
     std::vector<uint8_t> ready_;  // 1 where knots i..i+3 are all placed

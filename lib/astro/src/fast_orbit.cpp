@@ -3,6 +3,7 @@
 #include <Globals.h>
 #include <SGP4.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 
@@ -55,6 +56,11 @@ ASTRO_AT(FastPassConsts, stdMag, 44);
 ASTRO_AT(FastPassConsts, moonK, 52);
 ASTRO_AT(FastPassConsts, judge, 56);
 static_assert(sizeof(FastPassConsts) == 60, "FastPassConsts changed: fix fast_orbit_p4.S");
+#if UINTPTR_MAX == 0xffffffffu
+ASTRO_AT(FastPathConsts, n, 8);
+ASTRO_AT(FastPathConsts, ready, 12);
+ASTRO_AT(FastPathConsts, r, 16);
+#endif
 #undef ASTRO_AT
 
 const float kEarthR2F = static_cast<float>(kEarthRadiusKm * kEarthRadiusKm);
@@ -293,6 +299,25 @@ float FastSky::elevationC(const Vec3f& r, float seconds, float* rangeKm) const {
     return fastAsin(u / range) * kRadToDegF;
 }
 
+// --- A pass's path ------------------------------------------------------------------------
+
+int pathAtC(const FastPathConsts& k, float x, Vec3f& out) {
+    // The four knots i..i+3 around x, x between i+1 and i+2 bar the ends; s from knot i+1.
+    const float u = (x - k.t0) / k.h;
+    const int i = std::min(std::max(static_cast<int>(floorF(u)) - 1, 0), static_cast<int>(k.n) - 3);
+    if (!k.ready[i]) return 0;
+    const Vec3f* p = &k.r[i];
+    const float s = u - static_cast<float>(i + 1);
+    // Lagrange's weights for knots at s = -1, 0, 1, 2.
+    const float a = s + 1.0f, c = s - 1.0f, d = s - 2.0f;
+    const float sc = s * c, ad = a * d;
+    const float w0 = (sc * d) * (-1.0f / 6.0f), w1 = (ad * c) * 0.5f, w2 = (ad * s) * -0.5f, w3 = (sc * a) * (1.0f / 6.0f);
+    out.x = fmaF(w3, p[3].x, fmaF(w2, p[2].x, fmaF(w1, p[1].x, w0 * p[0].x)));
+    out.y = fmaF(w3, p[3].y, fmaF(w2, p[2].y, fmaF(w1, p[1].y, w0 * p[0].y)));
+    out.z = fmaF(w3, p[3].z, fmaF(w2, p[2].z, fmaF(w1, p[1].z, w0 * p[0].z)));
+    return 1;
+}
+
 // --- The visibility sample ----------------------------------------------------------------
 
 float magnitudeFromCos(float stdMag, float rangeKm, float cosPhase) {
@@ -368,6 +393,9 @@ int FastSky::seenC(const Vec3f& q, const FastPassConsts& v, float seconds, int l
 }
 
 int FastSky::seen(const Vec3f& q, const FastPassConsts& v, float seconds, int level, float out[2]) const {
+#ifdef ASTRO_ASM
+    if (useAsm) return astro_seen_f(&k_, &v, &q.x, seconds, level, out);
+#endif
     return seenC(q, v, seconds, level, out);
 }
 
