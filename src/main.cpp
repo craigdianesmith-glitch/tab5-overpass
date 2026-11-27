@@ -13,6 +13,9 @@
 #include <mbedtls/platform.h>
 
 #include "app/AppState.h"
+#include "passes.h"
+#include "fast_orbit.h"
+#include "data/Catalogue.h"
 #include "app/Settings.h"
 #include "geocode.h"
 #include "location_screen.h"
@@ -170,6 +173,56 @@ void checkRotation() {
     screen::flush();
 }
 
+#ifndef RELEASE_BUILD
+void asmSearchCheck() {
+    std::vector<catalogue::Entry> list;
+    if (!catalogue::entries(list) || time(nullptr) < 1700000000) {
+        Serial.println("[asm] no satellites or no clock yet");
+        return;
+    }
+    std::vector<std::unique_ptr<astro::Satellite>> sats;
+    for (const auto &e : list) {
+        auto s = catalogue::satellite(e.norad);
+        if (s) sats.push_back(std::move(s));
+    }
+    const Location loc = AppState::location();
+    const astro::Observer o{loc.lat, loc.lon, loc.altM};
+    const double j0 = astro::jdFromUnix((double)time(nullptr));
+    astro::PassSettings set;
+    set.keepTrack = false;
+    set.bortle = AppState::settings().bortle;
+    std::vector<astro::Pass> runs[2];
+    uint32_t ms[2];
+    for (int k = 0; k < 2; ++k) {
+        astro::useAsm = k == 1;
+        const uint32_t t0 = millis();
+        for (const auto &s : sats) {
+            auto ps = astro::findPasses(*s, o, j0, j0 + 2.0, set);
+            runs[k].insert(runs[k].end(), ps.begin(), ps.end());
+        }
+        ms[k] = millis() - t0;
+    }
+    astro::useAsm = true;
+    auto same = [](const void *a, const void *b, size_t n) { return memcmp(a, b, n) == 0; };
+    int differ = 0;
+    const size_t n = std::min(runs[0].size(), runs[1].size());
+    for (size_t i = 0; i < n; ++i) {
+        const astro::Pass &a = runs[0][i], &b = runs[1][i];
+        const bool ok = a.norad == b.norad && same(&a.aosJd, &b.aosJd, 8) && same(&a.losJd, &b.losJd, 8) &&
+                        same(&a.maxJd, &b.maxJd, 8) && same(&a.visStartJd, &b.visStartJd, 8) &&
+                        same(&a.visEndJd, &b.visEndJd, 8) && same(&a.maxEl, &b.maxEl, 4) && same(&a.aosAz, &b.aosAz, 4) &&
+                        same(&a.losAz, &b.losAz, 4) && same(&a.maxAz, &b.maxAz, 4) && same(&a.peakMag, &b.peakMag, 4) &&
+                        same(&a.bestMargin, &b.bestMargin, 4) && a.visible == b.visible && a.nakedEye == b.nakedEye &&
+                        same(&a.shadowInJd, &b.shadowInJd, 8) && same(&a.shadowOutJd, &b.shadowOutJd, 8) &&
+                        a.visibleEnds == b.visibleEnds;
+        if (!ok) ++differ;
+    }
+    Serial.printf("[asm] %u satellites, 48 h: C %u passes in %u ms, assembly %u passes in %u ms; %d of %u differ\n",
+                  (unsigned)sats.size(), (unsigned)runs[0].size(), (unsigned)ms[0], (unsigned)runs[1].size(), (unsigned)ms[1],
+                  differ + (int)(runs[0].size() != runs[1].size()), (unsigned)n);
+}
+#endif
+
 // "##" then a letter, as overhead: a bare letter would be set off by a host
 // echoing log lines back as the port opens.
 //   ##S  screenshot for tools/screenshot.py (refused with a password shown)
@@ -203,6 +256,9 @@ void serialCommands() {
             }
         }
         if (c == 'K' && g_screen == Screen::VIEW) globePieCheck();
+        // ##A the pass search with the assembly and with the C, every satellite, 48 hours:
+        // compared field for field (bit for bit) and timed.
+        if (c == 'A') asmSearchCheck();
         // ##D the sky dome of the next naked-eye pass, ##E of the next one that vanishes into
         // shadow, ##I the ISS's details.
         if (c == 'D' || c == 'E') {
