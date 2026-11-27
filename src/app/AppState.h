@@ -6,6 +6,9 @@
 #include <Arduino.h>
 #include <time.h>
 
+#include <memory>
+#include <vector>
+
 #include "app/Settings.h"
 
 struct Location {
@@ -13,6 +16,25 @@ struct Location {
     double lon;
     double altM;
     String label;
+};
+
+// One pass, as the predictor found it (lib/astro's Pass without its track), for the lists.
+// (The name is held in the row, not a String, so a table of 1,700 rows is one block in
+// PSRAM, not 1,700 small allocations in the scarce internal RAM.)
+struct PassRow {
+    uint32_t norad;
+    char name[25];  // CelesTrak's names are 24 characters at most
+    double aosJd, losJd, maxJd, visStartJd, visEndJd;
+    float maxEl, aosAz, losAz, visStartAz, visEndAz, peakMag;
+    bool visible;
+};
+
+// The predictor's latest run: every pass reaching the minimum elevation in the next 48 hours,
+// by rise time. Made whole off to the side and swapped in, so the UI never waits on the maths.
+struct PassTable {
+    time_t computedAt;
+    uint32_t locationVersion;
+    std::vector<PassRow> rows;
 };
 
 namespace AppState {
@@ -39,6 +61,11 @@ void setUiOwnsWifi(bool owns);
 
 // NTP. synced() stays true once the clock has been set; lastSync() is the
 // UTC time of the latest sync (0 for none).
+// The latest pass table (null before the first run), and a count bumped with each new one.
+std::shared_ptr<const PassTable> passes();
+uint32_t passesVersion();
+void setPasses(std::shared_ptr<const PassTable> table);
+
 bool timeSynced();
 time_t lastSync();
 void noteTimeSync(time_t now);

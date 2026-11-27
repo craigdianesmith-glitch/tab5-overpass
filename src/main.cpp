@@ -107,11 +107,16 @@ void openSearch() {
     searchEnter();
 }
 
+// Where Back on a satellite's details goes: home or the search, whichever opened it.
+Screen g_detailFrom = Screen::HOME;
+
 void openDetail(uint32_t norad) {
     if (detailEnter(norad)) {
         g_screen = Screen::DETAIL;
-    } else {
+    } else if (g_detailFrom == Screen::SEARCH) {
         openSearch();
+    } else {
+        goHome();
     }
 }
 
@@ -315,6 +320,11 @@ void loop() {
                 openSearch();
                 break;
             }
+            if (a == PassListAction::OPEN_DETAIL) {
+                g_detailFrom = Screen::HOME;
+                openDetail(passListChosen());
+                break;
+            }
         }
         passListTick();
         break;
@@ -325,6 +335,7 @@ void loop() {
             if (a == SearchAction::BACK) {
                 goHome();
             } else if (a == SearchAction::OPEN) {
+                g_detailFrom = Screen::SEARCH;
                 openDetail(searchChosen());
             }
         }
@@ -334,7 +345,8 @@ void loop() {
         if (clicked) {
             const DetailAction a = detailHandleTouch(tx, ty);
             if (a == DetailAction::BACK) {
-                openSearch();
+                if (g_detailFrom == Screen::SEARCH) openSearch();
+                else goHome();
                 break;
             }
             if (a == DetailAction::OPEN_VIEW) {

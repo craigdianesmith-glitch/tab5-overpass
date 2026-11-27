@@ -3,6 +3,16 @@
 Judgement calls made while building Overpass, newest first (DESIGN.md section 12: pick the
 simpler option, note it here, carry on).
 
+## 2026-11-27: Pass list highlights, provisional until brightness is known
+- CelesTrak's elements carry no brightness, so a pass's magnitude is known only for satellites
+  with a standard magnitude (just the ISS so far, -1.8). 577 visible passes in 48 hours is too
+  many to list. Until a source of standard magnitudes is chosen (one whose licence allows a
+  commercial app: open question for the user), home's highlights are the favourites (ISS,
+  Tiangong, Hubble) and any other visible pass climbing 30 degrees or more; "Show all" lists
+  every visible pass. The alert filter (magnitude 3, DESIGN.md 6.5) waits on the same source.
+- The predictor hands its table to the UI as a shared, read-only PassTable swapped in under
+  the state mutex; rows hold their names inline, so the table is one PSRAM block.
+
 ## 2026-11-27: The pass search runs in float on the Tab5 (7.5 s, was 693 s)
 - Measured on the Tab5 (ESP32-P4 at 360 MHz): its FPU is single precision, so double is done
   in software: a double SGP4 step 407 us, a double look 240 us, sin() 19.5 us, sinf() 1.1 us.

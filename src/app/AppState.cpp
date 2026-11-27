@@ -11,6 +11,8 @@ uint32_t g_locationVersion = 0;
 bool g_uiOwnsWifi = false;
 bool g_timeSynced = false;
 time_t g_lastSync = 0;
+std::shared_ptr<const PassTable> g_passes;
+uint32_t g_passesVersion = 0;
 
 struct Lock {
     Lock() { xSemaphoreTake(g_mutex, portMAX_DELAY); }
@@ -48,6 +50,22 @@ void setLocation(const Location &loc) {
     g_settings.altM = loc.altM;
     g_settings.label = loc.label;
     g_locationVersion++;
+}
+
+std::shared_ptr<const PassTable> passes() {
+    Lock l;
+    return g_passes;
+}
+
+uint32_t passesVersion() {
+    Lock l;
+    return g_passesVersion;
+}
+
+void setPasses(std::shared_ptr<const PassTable> table) {
+    Lock l;
+    g_passes = std::move(table);
+    g_passesVersion++;
 }
 
 void setBrightness(uint8_t pct) {

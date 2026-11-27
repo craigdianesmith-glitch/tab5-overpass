@@ -3,6 +3,7 @@
 #include <Globals.h>
 #include <SGP4.h>
 
+#include "fast_math.h"
 #include "satellite.h"
 
 namespace astro {
@@ -98,14 +99,14 @@ bool FastOrbit::propagate(float ts, float mSec, float w, float raan, Vec3f& out)
     float lDrag = t2_ * ts2;
     if (!simple_) {
         const float wCorr = omgCoef_ * ts;
-        const float onePlusEtaCosM = 1.0f + eta_ * cosf(mSec);
+        const float onePlusEtaCosM = 1.0f + eta_ * fastCos(mSec);
         const float mCorr = xmCoef_ * (onePlusEtaCosM * onePlusEtaCosM * onePlusEtaCosM - delM0_);
         const float corr = wCorr + mCorr;
         mp += corr;
         w -= corr;
         const float ts3 = ts2 * ts, ts4 = ts * ts3;
         aDrag = aDrag - d2_ * ts2 - d3_ * ts3 - d4_ * ts4;
-        eDrag += bstar_ * c5_ * (sinf(mp) - sinM0_);
+        eDrag += bstar_ * c5_ * (fastSin(mp) - sinM0_);
         lDrag += t3_ * ts3 + ts4 * (t4_ + ts * t5_);
     }
     const float a = a0_ * aDrag * aDrag;
@@ -118,11 +119,13 @@ bool FastOrbit::propagate(float ts, float mSec, float w, float raan, Vec3f& out)
 
     // Long-period periodics and Kepler's equation (CalculateFinalPositionVelocity).
     const float sqrtA = sqrtf(a);
-    const float eCosW = e * cosf(w);
+    float sinW, cosW;
+    fastSinCos(w, sinW, cosW);
+    const float eCosW = e * cosW;
     const float temp11 = 1.0f / (a * (1.0f - e * e));
     const float xll = temp11 * xlCoef_ * eCosW;
     const float lt = l + xll;
-    const float eSinW = e * sinf(w) + temp11 * ayCoef_;
+    const float eSinW = e * sinW + temp11 * ayCoef_;
     const float elsq = eCosW * eCosW + eSinW * eSinW;
     if (!(elsq < 1.0f)) return false;
     float u = fmodf(lt - raan, kTwoPiF);
@@ -130,8 +133,7 @@ bool FastOrbit::propagate(float ts, float mSec, float w, float raan, Vec3f& out)
     float sinE = 0, cosE = 0, eCosE = 0, eSinE = 0;
     const float limit = 1.25f * sqrtf(elsq);
     for (int i = 0; i < 10; ++i) {
-        sinE = sinf(epw);
-        cosE = cosf(epw);
+        fastSinCos(epw, sinE, cosE);
         eCosE = eCosW * cosE + eSinW * sinE;
         eSinE = eCosW * sinE - eSinW * cosE;
         const float f = u - epw + eSinE;
@@ -163,11 +165,14 @@ bool FastOrbit::propagate(float ts, float mSec, float w, float raan, Vec3f& out)
     const float raanK = raan + 1.5f * ck2p2 * cosI0_ * sin2u;
     const float incK = inc_ + 1.5f * ck2p2 * cosI0_ * sinI0_ * cos2u;
     // Orientation and position.
-    const float sinD = sinf(delta), cosD = cosf(delta);
+    float sinD, cosD;
+    fastSinCos(delta, sinD, cosD);
     const float sinUk = sinU * cosD + cosU * sinD;
     const float cosUk = cosU * cosD - sinU * sinD;
-    const float sinIk = sinf(incK), cosIk = cosf(incK);
-    const float sinNk = sinf(raanK), cosNk = cosf(raanK);
+    float sinIk, cosIk;
+    fastSinCos(incK, sinIk, cosIk);
+    float sinNk, cosNk;
+    fastSinCos(raanK, sinNk, cosNk);
     const float xmx = -sinNk * cosIk, xmy = cosNk * cosIk;
     const float ux = xmx * sinUk + cosNk * cosUk;
     const float uy = xmy * sinUk + sinNk * cosUk;
@@ -193,7 +198,8 @@ void FastSky::topocentric(const Vec3f& r, float seconds, float& e, float& n, flo
     // The Earth turns at the sidereal rate from GMST at jd0 (within a few days, the rate's own
     // drift is microseconds).
     const float g = fmodf(gmst0_ + static_cast<float>(kEarthRotation) * seconds, kTwoPiF);
-    const float c = cosf(g), s = sinf(g);
+    float c, s;
+    fastSinCos(g, s, c);
     const float x = c * r.x + s * r.y - obs_.x;
     const float y = -s * r.x + c * r.y - obs_.y;
     const float z = r.z - obs_.z;
@@ -221,7 +227,8 @@ void FastSky::lookAt(const Vec3f& r, float seconds, float& azDeg, float& elDeg, 
 
 Vec3f FastSky::observerTeme(float seconds) const {
     const float g = fmodf(gmst0_ + static_cast<float>(kEarthRotation) * seconds, kTwoPiF);
-    const float c = cosf(g), s = sinf(g);
+    float c, s;
+    fastSinCos(g, s, c);
     return {c * obs_.x - s * obs_.y, s * obs_.x + c * obs_.y, obs_.z};
 }
 

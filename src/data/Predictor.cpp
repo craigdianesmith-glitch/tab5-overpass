@@ -5,6 +5,7 @@
 #include <freertos/task.h>
 #include <time.h>
 
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -56,6 +57,9 @@ void run(const String &csv, time_t fetchedAt) {
     const uint32_t parseMs = millis() - t0;
 
     t0 = millis();
+    auto table = std::make_shared<PassTable>();
+    table->computedAt = now;
+    table->locationVersion = AppState::locationVersion();
     int total = 0, visible = 0, stale = 0;
     uint32_t slowest = 0, slowestNorad = 0;
     for (const auto &s : sats) {
@@ -74,6 +78,22 @@ void run(const String &csv, time_t fetchedAt) {
         total += passes.size();
         for (const auto &p : passes) {
             visible += p.visible;
+            PassRow row{};
+            row.norad = p.norad;
+            strlcpy(row.name, s->name().c_str(), sizeof row.name);
+            row.aosJd = p.aosJd;
+            row.losJd = p.losJd;
+            row.maxJd = p.maxJd;
+            row.visStartJd = p.visStartJd;
+            row.visEndJd = p.visEndJd;
+            row.maxEl = p.maxEl;
+            row.aosAz = p.aosAz;
+            row.losAz = p.losAz;
+            row.visStartAz = p.visStartAz;
+            row.visEndAz = p.visEndAz;
+            row.peakMag = p.peakMag;
+            row.visible = p.visible;
+            table->rows.push_back(row);
             if (s->norad() == kIss) {
                 char a[24], m[24], l[24];
                 utc(p.aosJd, a, sizeof a);
@@ -92,6 +112,10 @@ void run(const String &csv, time_t fetchedAt) {
         }
         vTaskDelay(1);  // let the idle task and the watchdog run between satellites
     }
+    std::sort(table->rows.begin(), table->rows.end(), [](const PassRow &a, const PassRow &b) {
+        return (a.visible ? a.visStartJd : a.aosJd) < (b.visible ? b.visStartJd : b.aosJd);
+    });
+    AppState::setPasses(table);
     const uint32_t predictMs = millis() - t0;
     Serial.printf("[predict] %u satellites (%d unreadable, %d with old elements), elements %ld h old: %d passes, %d visible, "
                   "in %u ms (+%u ms reading), slowest %u ms (%u)\n",
