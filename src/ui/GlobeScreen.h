@@ -15,3 +15,6 @@ GlobeAction globeLoop();
 void globeLeave();
 // Development builds' serial commands: 0 the satellite's view, 1 from outside; speed 0 live, 1 10x, 2 60x.
 void globeSet(int mode, int speed);
+// The frame on the panel into the screen's canvas, for a screenshot (##S): the globe draws
+// into buffers of its own.
+void globeCopyToCanvas();

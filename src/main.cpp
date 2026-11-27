@@ -194,6 +194,7 @@ void serialCommands() {
             if (wifiScreenShowsPassword()) {
                 Serial.println("[screenshot] refused: a WiFi password is on the screen");
             } else {
+                if (g_screen == Screen::VIEW) globeCopyToCanvas();
                 screen::dumpToSerial();
             }
         }

@@ -49,6 +49,17 @@ float g_pinchDist = 0;
 uint32_t g_frames = 0, g_sumUs = 0, g_sumEarthUs = 0, g_worstUs = 0;
 uint32_t g_sumOverlayUs = 0, g_sumFlushUs = 0, g_sumSceneUs = 0;
 
+// Two frames of the globe's own, in PSRAM: while one goes to the panel (the PPA, rotated, on
+// its own: screen::pushBandStart), both cores draw the next into the other, so the push
+// (42 ms for the whole screen) no longer adds to the frame. Words and buttons go on through a
+// canvas over each.
+constexpr size_t FRAME_BYTES = (size_t)W * H * 2;
+uint16_t *g_bufs[2] = {nullptr, nullptr};
+M5Canvas *g_canvases[2] = {nullptr, nullptr};
+int g_shown = -1;     // the buffer on the panel (or going there), -1 for none yet
+bool g_pushing = false;
+M5Canvas *g_c = nullptr;  // the canvas being drawn into
+
 // Core 0's half of the Earth.
 TaskHandle_t g_worker = nullptr;
 SemaphoreHandle_t g_go = nullptr, g_done = nullptr;
@@ -75,11 +86,21 @@ bool setUp() {
     if (!g_go) g_go = xSemaphoreCreateBinary();
     if (!g_done) g_done = xSemaphoreCreateBinary();
     if (!g_worker) xTaskCreatePinnedToCore(worker, "globe", 8192, nullptr, 2, &g_worker, 0);
-    return g_scene && g_scratch0 && g_scratch1 && g_go && g_done && g_worker;
+    for (int i = 0; i < 2; ++i) {
+        if (!g_bufs[i]) g_bufs[i] = (uint16_t *)heap_caps_aligned_alloc(64, FRAME_BYTES, MALLOC_CAP_SPIRAM);
+        if (g_bufs[i] && !g_canvases[i]) {
+            g_canvases[i] = new M5Canvas();
+            g_canvases[i]->setColorDepth(16);
+            g_canvases[i]->setBuffer(g_bufs[i], W, H, 16);
+        }
+    }
+    g_shown = -1;
+    g_pushing = false;
+    return g_scene && g_scratch0 && g_scratch1 && g_go && g_done && g_worker && g_bufs[0] && g_bufs[1];
 }
 
 bool button(int x, int y, int w, int h, const char *label, bool on) {
-    auto &c = screen::canvas();
+    auto &c = *g_c;
     c.fillRoundRect(x, y, w, h, 10, on ? theme::KNOB : theme::BTN);
     c.setFont(&fonts::Font0);
     c.setTextSize(2);
@@ -91,7 +112,7 @@ bool button(int x, int y, int w, int h, const char *label, bool on) {
 
 void label(const globe::Marker &m, const String &text, uint16_t colour) {
     if (!m.visible) return;
-    auto &c = screen::canvas();
+    auto &c = *g_c;
     c.setFont(&fonts::Font0);
     c.setTextSize(2);
     c.setTextDatum(ML_DATUM);
@@ -103,8 +124,10 @@ void drawFrame(bool quick) {
     if (!g_sat) return;
     const uint32_t t0 = micros();
     globe::buildScene(*g_sat, g_home, g_simJd, *g_scene);
-    auto &c = screen::canvas();
-    g_frame = {(uint16_t *)c.getBuffer(), W, H, W, true};
+    const int cur = g_shown == 0 ? 1 : 0;  // the buffer not on its way to the panel
+    g_c = g_canvases[cur];
+    auto &c = *g_c;
+    g_frame = {g_bufs[cur], W, H, W, true};
     g_frameStyle = quick ? &g_dragStyle : &g_style;
     // The lower half on core 0, the upper half here, then the lines and markers.
     xSemaphoreGive(g_go);
@@ -145,15 +168,22 @@ void drawFrame(bool quick) {
         c.setTextColor(theme::AMBER);
         c.drawString(st, 20, 74);
     }
-    ui::drawBackButton();
+    // Back, as ui::drawBackButton() draws it on the screen's canvas.
+    c.fillRoundRect(ui::BACK_X, ui::BACK_Y, ui::BACK_W, ui::BACK_H, 8, theme::BTN);
+    c.setTextSize(2);
+    c.setTextDatum(MC_DATUM);
+    c.setTextColor(theme::WHITE);
+    c.drawString("Back", ui::BACK_X + ui::BACK_W / 2, ui::BACK_Y + ui::BACK_H / 2);
     button(MODE_X, BAR_Y, MODE_W, BTN_H, "From the satellite", g_view.mode == globe::ViewMode::Satellite);
     button(MODE_X + MODE_W + BTN_GAP, BAR_Y, MODE_W, BTN_H, "From outside", g_view.mode == globe::ViewMode::Chase);
     for (int i = 0; i < 3; ++i)
         button(SPEED_X + i * (SPEED_W + BTN_GAP), BAR_Y, SPEED_W, BTN_H, kSpeedNames[i], g_speed == i);
+    // The previous frame's push done, this one's started; the next is drawn while it goes.
     const uint32_t t3 = micros();
-    screen::markAllDirty();
-    screen::flush();
-    const uint32_t flushUs = micros() - t3;
+    if (g_pushing) screen::pushBandWait();
+    g_pushing = screen::pushBandStart(g_bufs[cur], 0, 0, W, H);
+    g_shown = cur;
+    const uint32_t flushUs = micros() - t3;  // now the wait for the last push, if any
     g_sumOverlayUs += overlayUs;
     g_sumFlushUs += flushUs;
     g_sumSceneUs += t1 - t0;
@@ -165,7 +195,7 @@ void drawFrame(bool quick) {
     if (us > g_worstUs) g_worstUs = us;
     if (g_frames % 30 == 0) {
         Serial.printf("[globe] %s %s: %u frames, average %u us: scene %u, Earth %u (here %u, core 0 %u), lines %u, "
-                      "words and push %u (push %u); worst %u us\n",
+                      "words and push %u (waiting for the last push %u); worst %u us\n",
                       g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase", quick ? "quick" : "full",
                       (unsigned)g_frames, (unsigned)(g_sumUs / 30), (unsigned)(g_sumSceneUs / 30), (unsigned)(g_sumEarthUs / 30),
                       (unsigned)ownUs, (unsigned)g_workerUs, (unsigned)(g_sumOverlayUs / 30),
@@ -278,7 +308,21 @@ GlobeAction globeLoop() {
     return GlobeAction::NONE;
 }
 
-void globeLeave() { g_sat.reset(); }
+void globeLeave() {
+    if (g_pushing) screen::pushBandWait();
+    g_pushing = false;
+    g_sat.reset();
+    // The other screens draw the whole canvas again (screen::clear) as they open.
+}
+
+void globeCopyToCanvas() {
+    if (g_shown < 0 || !g_bufs[g_shown]) return;
+    if (g_pushing) {
+        screen::pushBandWait();
+        g_pushing = false;
+    }
+    memcpy(screen::canvas().getBuffer(), g_bufs[g_shown], FRAME_BYTES);
+}
 
 void globeSet(int mode, int speed) {
     g_view = {};
