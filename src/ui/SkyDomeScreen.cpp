@@ -21,7 +21,9 @@ namespace {
 
 // The dome on the left (DESIGN.md 7.2), the panel on the right.
 const sky::Dome kDome{380.0f, 392.0f, 296.0f, true};
-constexpr int DOME_X = 40, DOME_Y = 66, DOME_W = 680, DOME_H = 654;
+// The square round the disc: all that changes from frame to frame (the N/E/S/W letters
+// outside it are drawn once), and all that's pushed.
+constexpr int DOME_X = 80, DOME_Y = 92, DOME_W = 600, DOME_H = 600;
 constexpr int PANEL_X = 740, PANEL_W = 520;
 constexpr int SCRUB_Y = 470, SCRUB_H = 60, SCRUB_X = PANEL_X + 10, SCRUB_W = PANEL_W - 30;
 constexpr int BTN_Y = 560, BTN_H = 64;
@@ -53,6 +55,10 @@ struct State {
     bool down = false, scrubbing = false, moved = false;
     int startX = 0, startY = 0, lastX = 0, lastY = 0;
     float markerX = -1, markerY = -1;
+    // What the panel's parts last showed (redrawn only on a change).
+    String panelKey, vanishKey;
+    int knobKey = -1, buttonsKey = -1;
+    bool panelStatic = false;
 };
 std::unique_ptr<State> g;
 
@@ -311,13 +317,6 @@ void drawDome() {
     c.drawCircle(cx, cy, R * 2 / 3, mix(bg, RING_COL, 0.7f));   // 30 degrees up
     c.drawCircle(cx, cy, R / 3, mix(bg, RING_COL, 0.7f));       // 60 degrees up
     c.setFont(&fonts::Font0);
-    c.setTextSize(3);
-    c.setTextDatum(MC_DATUM);
-    c.setTextColor(theme::GREY);
-    c.drawString("N", cx, cy - R - 16);
-    c.drawString("S", cx, cy + R + 16);
-    c.drawString(kDome.eastLeft ? "E" : "W", cx - R - 18, cy);
-    c.drawString(kDome.eastLeft ? "W" : "E", cx + R + 18, cy);
 
     const sky::Mat3f m = sky::j2000ToHorizon(jd, o);
     // Constellation lines, bent along great circles and cut at the horizon.
@@ -459,6 +458,7 @@ void drawDome() {
     }
 
     screen::markDirty(DOME_X, DOME_Y, DOME_W, DOME_H);
+    screen::keepApart();  // the dome and the panel's parts pushed separately, not as one box
     g->drawnJd = jd;
 }
 
@@ -496,45 +496,62 @@ bool live() {
     return now >= g->row.aosJd && now <= g->row.losJd;
 }
 
+// The panel in parts, each redrawn only when what it shows changes (the threads text and the
+// scrub bar's fixed marks once; the clock and position as the time moves).
+void panelPart(int y, int h) {
+    screen::canvas().fillRect(PANEL_X, y, PANEL_W + 20, h, theme::BG);
+    screen::markDirty(PANEL_X, y, PANEL_W + 20, h);
+}
+
 void drawPanel() {
     auto &c = screen::canvas();
-    c.fillRect(PANEL_X, 66, PANEL_W + 20, 720 - 66, theme::BG);
     c.setFont(&fonts::Font0);
     c.setTextDatum(TL_DATUM);
     const int z = zone();
     const double jd = g->simJd;
     const time_t t = unixOf(jd);
-    c.setTextSize(2);
-    c.setTextColor(theme::DIM);
-    c.drawString(timetext::date(t, z), PANEL_X, 74);
-    c.setTextSize(5);
-    c.setTextColor(theme::WHITE);
-    c.drawString(timetext::clock(t, z), PANEL_X, 96);
-    // Where it is at that moment.
+
+    // The time, and where it is then.
     float az, el, mag;
     bool lit;
-    c.setTextSize(3);
+    char pos[80] = "", sub[80] = "";
+    uint16_t posCol = theme::DIM;
     if (satAt(jd, az, el, lit, mag) && el >= 0) {
-        char s[80];
-        snprintf(s, sizeof s, "%s, %.0f deg up", compass(az), el);
-        c.setTextColor(inVisible(jd) ? theme::ON : theme::WHITE);
-        c.drawString(s, PANEL_X, 150);
+        snprintf(pos, sizeof pos, "%s, %.0f deg up", compass(az), el);
+        posCol = inVisible(jd) ? theme::ON : theme::WHITE;
+        if (!lit) snprintf(sub, sizeof sub, "in the Earth's shadow: can't be seen");
+        else if (inVisible(jd) && !std::isnan(mag)) snprintf(sub, sizeof sub, "brightness %s%.1f", g->row.magApprox ? "~" : "", mag);
+        else snprintf(sub, sizeof sub, "lit, but the sky is too bright or it's too low");
+    } else {
+        snprintf(pos, sizeof pos, "%s", jd < g->row.aosJd ? "not risen yet" : "has set");
+    }
+    const String clockText = timetext::clock(t, z);
+    const String key = clockText + pos + sub + String(posCol);
+    if (key != g->panelKey) {
+        g->panelKey = key;
+        panelPart(70, 150);
+        c.setTextSize(2);
+        c.setTextColor(theme::DIM);
+        c.drawString(timetext::date(t, z), PANEL_X, 74);
+        c.setTextSize(5);
+        c.setTextColor(theme::WHITE);
+        c.drawString(clockText, PANEL_X, 96);
+        c.setTextSize(3);
+        c.setTextColor(posCol);
+        c.drawString(pos, PANEL_X, 150);
         c.setTextSize(2);
         c.setTextColor(theme::GREY);
-        if (!lit) snprintf(s, sizeof s, "in the Earth's shadow: can't be seen");
-        else if (inVisible(jd) && !std::isnan(mag)) snprintf(s, sizeof s, "brightness %s%.1f", g->row.magApprox ? "~" : "", mag);
-        else snprintf(s, sizeof s, "lit, but the sky is too bright or it's too low");
-        c.drawString(s, PANEL_X, 184);
-    } else {
-        c.setTextColor(theme::DIM);
-        c.drawString(jd < g->row.aosJd ? "not risen yet" : "has set", PANEL_X, 150);
+        c.drawString(sub, PANEL_X, 184);
     }
-    // Threads the stars.
-    c.setTextSize(2);
-    c.setTextColor(theme::DIM);
-    c.drawString("ITS WAY ACROSS THE SKY", PANEL_X, 228);
-    c.setTextColor(theme::WHITE);
-    drawWrapped(g->threads, PANEL_X, 252, 42, 24, 5);
+    // Threads the stars (fixed for the pass).
+    if (!g->panelStatic) {
+        panelPart(224, 150);
+        c.setTextSize(2);
+        c.setTextColor(theme::DIM);
+        c.drawString("ITS WAY ACROSS THE SKY", PANEL_X, 228);
+        c.setTextColor(theme::WHITE);
+        drawWrapped(g->threads, PANEL_X, 252, 42, 24, 5);
+    }
     // Watch it vanish.
     if (g->row.visibleEnds == (uint8_t)astro::Pass::End::Shadow && g->row.shadowInJd > 0) {
         const time_t gone = unixOf(g->row.shadowInJd);
@@ -545,33 +562,48 @@ void drawPanel() {
         } else if (t >= gone && t < gone + 20) {
             v = "Gone: into the Earth's shadow";
         }
-        c.setTextColor(theme::AMBER);
-        c.setTextSize(2);
-        c.drawString(v, PANEL_X, 386);
+        if (v != g->vanishKey) {
+            g->vanishKey = v;
+            panelPart(380, 30);
+            c.setTextColor(theme::AMBER);
+            c.setTextSize(2);
+            c.drawString(v, PANEL_X, 386);
+        }
     }
-    // The scrub bar, rise to set, with where it appears and vanishes.
+    // The scrub bar, rise to set, with where it appears and vanishes: redrawn as the knob moves.
     const double span = g->row.losJd - g->row.aosJd;
     auto xAt = [&](double when) { return SCRUB_X + (int)((when - g->row.aosJd) / span * SCRUB_W); };
-    const int ty = SCRUB_Y + SCRUB_H / 2;
-    c.fillRoundRect(SCRUB_X, ty - 5, SCRUB_W, 10, 5, theme::TRACK);
-    if (g->row.visible) c.fillRect(xAt(g->row.visStartJd), ty - 5, std::max(2, xAt(g->row.visEndJd) - xAt(g->row.visStartJd)), 10, theme::ON);
-    if (g->row.shadowInJd > 0) c.fillRect(xAt(g->row.shadowInJd) - 1, ty - 14, 3, 28, theme::AMBER);
     const double clamped = std::max(g->row.aosJd, std::min(g->row.losJd, jd));
-    c.fillCircle(xAt(clamped), ty, 16, theme::KNOB);
-    c.setTextSize(1);
-    c.setTextColor(theme::DIM);
-    c.setTextDatum(TL_DATUM);
-    c.drawString(timetext::clock(unixOf(g->row.aosJd), z, false), SCRUB_X, ty + 20);
-    c.setTextDatum(TR_DATUM);
-    c.drawString(timetext::clock(unixOf(g->row.losJd), z, false), SCRUB_X + SCRUB_W, ty + 20);
-    // Controls.
-    button(PLAY_X, BTN_Y, PLAY_W, BTN_H, g->playing ? "Pause" : "Play", g->playing);
-    static const char *const names[3] = {"1x", "10x", "60x"};
-    for (int k = 0; k < 3; ++k) button(SPEED_X + k * (SPEED_W + 8), BTN_Y, SPEED_W, BTN_H, names[k], g->speed == k);
-    button(LIVE_X, ROW2_Y, LIVE_W, BTN_H, "Live", live() && g->playing && g->speed == 0 &&
-                                                       fabs(g->simJd - astro::jdFromUnix((double)time(nullptr))) < 3.0 / 86400);
-    button(DETAILS_X, ROW2_Y, DETAILS_W, BTN_H, "Satellite details", false);
-    screen::markDirty(PANEL_X, 66, PANEL_W + 20, 720 - 66);
+    const int knob = xAt(clamped);
+    if (knob != g->knobKey || !g->panelStatic) {
+        g->knobKey = knob;
+        const int ty = SCRUB_Y + SCRUB_H / 2;
+        panelPart(SCRUB_Y - 6, SCRUB_H + 18);
+        c.fillRoundRect(SCRUB_X, ty - 5, SCRUB_W, 10, 5, theme::TRACK);
+        if (g->row.visible) c.fillRect(xAt(g->row.visStartJd), ty - 5, std::max(2, xAt(g->row.visEndJd) - xAt(g->row.visStartJd)), 10, theme::ON);
+        if (g->row.shadowInJd > 0) c.fillRect(xAt(g->row.shadowInJd) - 1, ty - 14, 3, 28, theme::AMBER);
+        c.fillCircle(knob, ty, 16, theme::KNOB);
+        c.setTextSize(1);
+        c.setTextColor(theme::DIM);
+        c.setTextDatum(TL_DATUM);
+        c.drawString(timetext::clock(unixOf(g->row.aosJd), z, false), SCRUB_X, ty + 20);
+        c.setTextDatum(TR_DATUM);
+        c.drawString(timetext::clock(unixOf(g->row.losJd), z, false), SCRUB_X + SCRUB_W, ty + 20);
+        c.setTextDatum(TL_DATUM);
+    }
+    // Controls: redrawn when their state changes.
+    const bool liveOn = live() && g->playing && g->speed == 0 && fabs(g->simJd - astro::jdFromUnix((double)time(nullptr))) < 3.0 / 86400;
+    const int buttons = (g->playing ? 1 : 0) | (g->speed << 1) | (liveOn ? 8 : 0);
+    if (buttons != g->buttonsKey || !g->panelStatic) {
+        g->buttonsKey = buttons;
+        panelPart(BTN_Y - 4, 720 - BTN_Y + 4);
+        button(PLAY_X, BTN_Y, PLAY_W, BTN_H, g->playing ? "Pause" : "Play", g->playing);
+        static const char *const names[3] = {"1x", "10x", "60x"};
+        for (int k = 0; k < 3; ++k) button(SPEED_X + k * (SPEED_W + 8), BTN_Y, SPEED_W, BTN_H, names[k], g->speed == k);
+        button(LIVE_X, ROW2_Y, LIVE_W, BTN_H, "Live", liveOn);
+        button(DETAILS_X, ROW2_Y, DETAILS_W, BTN_H, "Satellite details", false);
+    }
+    g->panelStatic = true;
 }
 
 void bodiesFor(double jd) {
@@ -642,6 +674,19 @@ bool skyDomeEnter(uint32_t norad, double aosJd) {
     snprintf(sub, sizeof sub, "the sky at its pass");
     ui::drawTitle(g->row.name, sub);
     ui::drawBackButton();
+    {
+        // The compass letters, outside the part redrawn each frame.
+        auto &c = screen::canvas();
+        const int cx = (int)kDome.cx, cy = (int)kDome.cy, R = (int)kDome.radius;
+        c.setFont(&fonts::Font0);
+        c.setTextSize(3);
+        c.setTextDatum(MC_DATUM);
+        c.setTextColor(theme::GREY);
+        c.drawString("N", cx, cy - R - 16);
+        c.drawString("S", cx, cy + R + 16);
+        c.drawString(kDome.eastLeft ? "E" : "W", cx - R - 18, cy);
+        c.drawString(kDome.eastLeft ? "W" : "E", cx + R + 18, cy);
+    }
     screen::markAllDirty();
     redraw();
     return true;
