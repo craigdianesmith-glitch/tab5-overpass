@@ -51,3 +51,119 @@ so nothing GPL or non-commercial goes in it.
 - The renderer itself (lib/globe) is Overpass's own, written from scratch; none of overhead's
   3D code (scene3d/view3d, partly PolyForm Noncommercial) is in it.
 - The star field behind the globe is generated (a fixed pseudo-random scatter), not a catalogue.
+
+## Sky (lib/sky)
+Checked 27 Nov 2026. The rule: nothing GPL, share-alike or non-commercial, since Overpass may be
+sold and later ported to iOS.
+
+### Stars: no catalogue is cleared yet, so the compiled-in table is EMPTY
+lib/sky/src/stars.inc holds no stars until the user settles which catalogue to use (questions
+below). Everything else in lib/sky works on an empty table; tools/gen_stars.py writes a real
+table into the repo only with --licence-cleared.
+- **Yale Bright Star Catalogue, 5th revised ed.** (Hoffleit and Warren 1991; CDS V/50; NASA
+  HEASARC "BSC5P"): **not clear.** HEASARC's own page
+  (heasarc.gsfc.nasa.gov/W3Browse/catalog/bsc5p.html, "A Note on Licensing"): "The HEASARC
+  provides this catalog as a resource to the astronomical community solely for the purposes of
+  scientific research. The HEASARC does not own the copyright and, therefore, does not control
+  the licensing for commercial usage ... It is possible that Yale University Observatory and/or
+  the authors listed in the References section still retain the copyright and intellectual
+  property rights on this 5th edition." (The 4th edition is "copyright by Yale University
+  Observatory".) The data.gov record (catalog.data.gov/dataset/bright-star-catalog) labels the
+  table usa.gov/government-works, which HEASARC's note contradicts. The catalogue's ReadMe (CDS
+  V/50, read from the mirror vizier.cfa.harvard.edu/ftp/cats/5/50/ReadMe) states no licence and
+  says the preliminary 5th edition "has been made available only for dissemination on the
+  Astronomical Data Center CD ROM". Debian ships the same data in non-free.
+- **CDS / VizieR** in general: the rules page (cds.unistra.fr/vizier-org/licences_vizier.html)
+  says, as quoted by search engines, that free access is "essentially dedicated to a scientific
+  usage" and that "the commercial usage of the data is subject to rules depending of the origin".
+  Every CDS server answered "Page unavailable" on 27 Nov 2026, so this wording is to be re-read
+  at the source.
+- **Hipparcos and Tycho (Tycho-2 included)**, ESA: **non-commercial.**
+  cosmos.esa.int/web/hipparcos/catalogues: "The Hipparcos and Tycho Catalogues are distributed
+  under the CC BY-NC 3.0 IGO licence", credit "Credit: ESA". ESA's Space Science Archives terms
+  (cosmos.esa.int/web/esdc/terms-and-conditions): "Prior to any commercial use by the User of any
+  Data or Data Product, including any use or application that directly or indirectly generates
+  a financial gain, a detailed request for authorisation/licence shall be made by the User by
+  sending email to data.licences@esa.int", and the data may not be used "to state or imply the
+  endorsement by ESA". **Gaia** is the same (CC BY-NC 3.0 IGO, cosmos.esa.int/web/gaia-users/license).
+- **HYG** (CC BY-SA): excluded (share-alike). **USNO Bright Star Catalog** (Zacharias et al. 2022,
+  AJ 164, 36): only 1,423 stars and astrometry only, so not enough on its own.
+- **The candidate tools/gen_stars.py reads: the IAU Working Group on Star Names' Naked Eye
+  Catalogue (NEC, DR1, May 2025)**, ase.exopla.net/index.php/Naked_Eye_Catalog, CSV at
+  exopla.net/wp-content/uploads/2025/05/NEC.csv: every object brighter than V 6.5 "extracted ...
+  from the CDS database" (SIMBAD), with HIP, HR, J2000 position, V, B-V and the IAU names. The
+  wiki's footer: "Content is available under Creative Commons Attribution unless otherwise
+  noted"; exopla.net: IAU star names "are free to use and not subject to copyright or
+  intellectual property licensing ... belong to the public domain", and WGSN's own documentation
+  is "CC BY normally, with a few exceptions that are CC0". Not cleared because the CSV itself
+  carries no licence statement and it is an extract of SIMBAD, whose commercial terms depend on
+  the data's origin (above). Cut to V 6.0 it is 5,012 stars, 41 KB.
+- **To settle (the user):** (1) ask the WGSN (the NEC's compilers) to confirm NEC.csv is CC BY
+  4.0 for a paid app, and CDS whether a V/B-V/position extract of SIMBAD may ship in one; or
+  (2) ask ESA (data.licences@esa.int) for a commercial licence to Hipparcos (the best data: the
+  constellation lines below are drawn on Hipparcos stars); or (3) ask Yale about BSC5. Once one
+  is cleared, record it here and run tools/gen_stars.py --licence-cleared.
+- **Star names** (Sirius, Polaris ...): IAU WGSN names, facts in the public domain (exopla.net,
+  above); they come with whichever catalogue is chosen.
+
+### Constellation lines: d3-celestial, BSD 3-Clause (credit must ship)
+- **lib/sky/src/constellations.inc** (tools/gen_constellations.py) from d3-celestial
+  (github.com/ofrohn/d3-celestial at 7e720a3de062059d4c5400a379146a601d9010e0, data/
+  constellations.lines.json and constellations.json), **BSD 3-Clause**: the repository's only
+  licence (GitHub: bsd-3-clause; no separate data licence). Its readme: the lines and name
+  positions follow the "IAU Constellation page, name positions and some line modifications by
+  me". The binary-redistribution clause means this notice and the disclaimer must ship with the
+  firmware (About, or the documentation):
+
+      Constellation lines from d3-celestial. Copyright (c) 2015, Olaf Frohn. All rights reserved.
+      Redistribution and use in source and binary forms, with or without modification, are
+      permitted provided that the following conditions are met: 1. Redistributions of source
+      code must retain the above copyright notice, this list of conditions and the following
+      disclaimer. 2. Redistributions in binary form must reproduce the above copyright notice,
+      this list of conditions and the following disclaimer in the documentation and/or other
+      materials provided with the distribution. 3. Neither the name of the copyright holder nor
+      the names of its contributors may be used to endorse or promote products derived from this
+      software without specific prior written permission. THIS SOFTWARE IS PROVIDED BY THE
+      COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+      INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+      PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS
+      BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+      (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+      DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+      WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING
+      IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
+      DAMAGE.
+
+- One thing to settle with the star question: the lines' 757 end points are star positions
+  d3-celestial took from XHIP (Anderson and Francis 2012, CDS V/137D, a Hipparcos compilation).
+  Positions are facts and d3-celestial distributes them under BSD; if that is not thought enough,
+  the chosen catalogue's own positions for the same stars can replace them (nearest match).
+- Stellarium's lines were not looked at (GPL). Constellation names and abbreviations: the IAU's
+  (facts).
+
+### Planets, Moon and frames: published methods and numbers, credited
+- **Planet elements: E.M. Standish, "Keplerian Elements for Approximate Positions of the Major
+  Planets"**, ssd.jpl.nasa.gov/planets/approx_pos.html (Tables 1, 2a, 2b). Correction to the
+  brief: this is **not a US government work** - JPL is run by Caltech for NASA - and the page
+  says its content "is from an article written by E.M. Standish and J.G. Williams in 1992 ... It
+  has been published here with permission from the author"; JPL's notices
+  (jpl.nasa.gov/caltechjpl-privacy-policies-and-important-notices): "All documents available
+  from this server may be protected under the U.S. and Foreign Copyright Laws. Permission to
+  reproduce may be required." lib/sky takes only the elements (72 numbers plus Table 2b's 8)
+  and the published method (Kepler's equation), which are numerical facts and a method rather
+  than the article's expression, and credits them. Low risk; noted.
+- **Corrections fitted to JPL Horizons** (lib/sky/src/planet_terms.inc, lib/sky/fit/
+  fit_planets.py): sine and cosine terms fitted by Overpass to heliocentric positions from the
+  Horizons API (ssd.jpl.nasa.gov/api/horizons.api; JPL's DE440 ephemeris, Park et al. 2021, AJ
+  161, 105), 1900-2100. The coefficients are Overpass's own fit; Horizons' output (positions) is
+  data. Credit: "Planet positions fitted to JPL Horizons (NASA/JPL-Caltech)".
+- **Planet magnitudes**: the formulas of Mallama, A. and Hilton, J.L. (2018), "Computing apparent
+  planetary magnitudes for The Astronomical Almanac", Astronomy and Computing 25, 10-24
+  (arXiv:1808.01973), Eqs. 2-4, 6-8 and 10: formulas, cited. Saturn's pole: the IAU WGCCRE value
+  (RA 40.589, Dec 83.537 degrees). Precession: IAU 1976 (Lieske et al. 1977) constants.
+- The dome's fast arctangent: Abramowitz and Stegun, Handbook of Mathematical Functions, 4.4.49
+  (US National Bureau of Standards, 1964: a US government work, public domain).
+- The Moon and Sun: lib/astro's (Astronomical Almanac low-precision formulas), as before.
+- Test values only (test/test_sky): JPL Horizons outputs (queries in the test's comments), Meeus's
+  Astronomical Algorithms example 21.b, and SIMBAD's J2000 coordinates for Sirius, Vega, Polaris,
+  Betelgeuse and Rigel (a handful of facts).
