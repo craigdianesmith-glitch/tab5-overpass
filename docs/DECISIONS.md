@@ -240,3 +240,47 @@ simpler option, note it here, carry on).
 - The assembly needs 16-byte aligned frame rows (the C does the blocks before the first aligned
   one, and every row of a frame that never is); the Tab5's frames are 64-byte aligned.
   globe::kernels::usePie = false switches to the C at run time.
+
+## 2026-11-27: The globe's shading, background fill and line pixels in assembly too
+(Appended at the end, beside the PIE entry above, as it was written alongside other work.)
+- The user's direction: assembly for the heavy lifting. On the Tab5 the ray shading
+  (shadeSpan) is scalar floating-point assembly (lib/globe/src/globe_kernels_fpu.S), the
+  background fill (fill565) PIE, and the overlay's line pixels (lineSpan, which drawLine now
+  hands its pixels to after clipping and set-up) floating-point assembly. Their C stays as the
+  twin and reference (shadeSpanC, fill565C, lineSpanC), what the host runs; the existing
+  globe::kernels::usePie = false sends all five kernels to the C, so ##K's PIE-against-C check
+  of the Earth covers the shading and the fill (not the lines: ##K draws no overlay).
+- **Bit for bit by spelling the floating point out.** globe_kernels.cpp is built with
+  fp-contract off by a pragma in the file (no build flag, so [env:tab5], [env:native] and the
+  qemu harness all get it), and fuses a multiply into an add only where it writes fma_()
+  (__builtin_fmaf: fmadd.s on the P4, correctly rounded fmaf on a PC). The assembly is the same
+  operations in the same order, sqrt and divide are single correctly rounded instructions
+  everywhere, and there is no library call (no atan2, asin or floor in the loops), so nothing
+  needed a polynomial of our own. Choosing the fusions in the source rather than reproducing
+  GCC's own choices keeps the assembly's dozens of fused multiply-adds and makes the host's
+  output the P4's too: test_globe's shading_gives_the_p4s_bits shades four rows of a real
+  frame (hex-float parameters, test/test_globe/shade_kat.h) on the host and expects the hash
+  the P4's C and its assembly both give under qemu. The rewrite of the C (colours scaled by 64
+  up front, which rounding preserves exactly; a few sums regrouped) changes 0-5 pixels of a
+  1280x720 frame by one RGB565 step against the old C (24 host renders, both views, four
+  times of day); the line kernel's C changed none of them.
+- The shading runs two rays at a time so that each one's 3-4 cycle FPU chains (Tab5 bench:
+  fadd 4, fmul and fmadd 3, fdiv 6, fsqrt 7) are filled with the other's work. The land mask's
+  face scale comes from max|P| so its divide starts before the face is known; the colour comes
+  from tables at no land and all land (built by makeK with the shading's own fma), so only
+  coastal rays do the integer blend and their colours; a pair with one ray off the Earth is
+  shaded as two Earth rays with the other's glow written over it.
+- tools/globe_pie_check (qemu with the P4's PIE): check shade (40,000 random spans of 0-322
+  rays, cameras 1.0005-12 radii out, any orientation, every fifth with colours and constants
+  far outside the renderer's), check fill (every length to 1292, every alignment), check line
+  (50,000 random lines on random frames, edges, strides and byte orders), check kat, and the
+  19 whole frames of both views: 0 values differ, under both readings of the PIE manual's open
+  questions. Mutations of the assembly (the mixed pair, coasts, the word edge, the glow, a
+  footprint flag, the lines' frame edge and full-strength test) are each caught.
+- Instructions a frame under qemu (COUNT=1), the 1280x720 frame as the Tab5 draws it:
+  the satellite's view's Earth 11.34M -> 8.06M, the view from outside 16.03M -> 11.55M; whole
+  frames 14.38M -> 10.21M and 19.32M -> 13.80M. Shading 6.21M -> 3.81M (266 -> 163 a ray), fill
+  1.16M -> 0.21M, lines 1.94M -> 0.92M. A latency model of the P4 (the figures above, one
+  instruction a cycle) puts the cycles saved at about 4.2M a frame for the satellite's Earth
+  (5.8 ms a core) and 5.6M for the view from outside (7.8 ms a core), and 1.4-1.5M (about 4 ms)
+  for the overlay. The device decides: PSRAM misses on the frame's writes are untouched.
