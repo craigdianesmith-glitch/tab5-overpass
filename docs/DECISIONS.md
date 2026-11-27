@@ -3,6 +3,31 @@
 Judgement calls made while building Overpass, newest first (DESIGN.md section 12: pick the
 simpler option, note it here, carry on).
 
+## 2026-11-27: CelesTrak's usage policy, followed; its licence still to be asked
+- celestrak.org/usage-policy.php (read 27 Nov 2026, updated 16 Nov) sets operational rules,
+  not a licence: download data only when it's used and once per update (GP every 2 hours;
+  Overpass fetches once a day), prefer CSV (Overpass does), request compression, and
+  "M2M software should immediately stop querying when it receives any non-HTTP 200
+  responses and report the results to a human"; after a 500 or 503, stop for at least 15
+  minutes. The fetcher now stops on any answer but 200 until the user asks again (home's
+  status line says so; Settings gets "Try again"), and waits 15 minutes (doubling) when
+  there is no answer at all. Compression: not yet (23 KB a day).
+- Nothing on CelesTrak's pages grants or forbids commercial use, redistribution or bundling,
+  of the GP data or the SATCAT (its RCS field). Before Overpass is sold, the user is to ask
+  Dr T.S. Kelso (CelesTrak) about a paid app whose devices each fetch the visual group once
+  a day. Many devices behind one carrier NAT can look like one heavy user: the policy asks
+  such users to cache through a proxy, which a commercial release may need to run.
+
+## 2026-11-27: Visibility by naked eye from the user's sky (the user's words), Bortle class
+- A pass counts as visible when its predicted peak magnitude beats the naked-eye limit there
+  and then: the sky's Bortle class (the user: "Bortle yes") gives a limiting magnitude,
+  adjusted for twilight, the Moon and the satellite's height (extinction). The class comes
+  from a light-pollution map built from NASA/NOAA VIIRS night lights (public domain; the
+  Falchi et al. atlas is CC BY-NC, so not usable), overridable in Settings.
+- A satellite's standard magnitude comes from a curated, sourced list for the popular ones,
+  else from its size (a grey sphere: -26.74 - 2.5 log10(albedo x area x phase / d^2)),
+  marked approximate. Sizes from CelesTrak's SATCAT RCS wait on the licence question above.
+
 ## 2026-11-27: Pass list highlights, provisional until brightness is known
 - CelesTrak's elements carry no brightness, so a pass's magnitude is known only for satellites
   with a standard magnitude (just the ISS so far, -1.8). 577 visible passes in 48 hours is too

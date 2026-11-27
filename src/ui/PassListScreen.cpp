@@ -220,7 +220,8 @@ void drawStatus(time_t now) {
     auto &c = screen::canvas();
     c.fillRect(0, STATUS_Y - 4, 1280, 30, theme::BG);
     String s;
-    if (!AppState::timeSynced()) s = "Waiting for time sync";
+    if (catalogue::refusedCode() != 0) s = "CelesTrak answered " + String(catalogue::refusedCode()) + ": satellite updates stopped";
+    else if (!AppState::timeSynced()) s = "Waiting for time sync";
     else if (WiFi.status() != WL_CONNECTED) s = "WiFi not connected";
     else s = "Time synced";
     const time_t fetched = catalogue::fetchedAt();

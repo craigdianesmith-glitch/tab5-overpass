@@ -18,12 +18,19 @@ namespace catalogue {
 bool loadCache(String &csv, time_t &fetchedAt);
 
 // On the net task, with the WiFi up and the clock set: fetches when the cache is a day old
-// (or missing), at most once a day and backing off after a failure (from a minute, doubling
-// to six hours). Returns true when a new copy was saved.
+// (or missing), at most once a day. CelesTrak's usage policy (celestrak.org/usage-policy.php):
+// on any HTTP answer but 200 it stops fetching until the user asks again (refusedCode); with
+// no answer at all it waits 15 minutes, doubling to six hours. Returns true when a new copy
+// was saved.
 bool fetchIfDue();
 
 // Bumped each time a new copy is saved, for the predictor.
 uint32_t version();
+
+// CelesTrak's last answer other than 200 (0 for none): fetching has stopped, for a person to
+// look into. clearRefusal() lets it try again.
+int refusedCode();
+void clearRefusal();
 
 // One satellite's name and catalogue number, for the search.
 struct Entry {

@@ -15,13 +15,14 @@ constexpr const char *kUrl = "https://celestrak.org/NORAD/elements/gp.php?GROUP=
 constexpr const char *kCsvPath = "/gp_visual.csv";
 constexpr const char *kMetaPath = "/gp_visual.meta";
 constexpr time_t kRefreshSeconds = 24 * 3600;  // CelesTrak asks for no more than this
-constexpr uint32_t kBackoffMinMs = 60 * 1000;
+constexpr uint32_t kBackoffMinMs = 15 * 60 * 1000;  // CelesTrak: stop for at least 15 minutes
 constexpr uint32_t kBackoffMaxMs = 6 * 3600 * 1000;
 
 volatile uint32_t g_version = 0;
 uint32_t g_backoffMs = kBackoffMinMs;
 uint32_t g_lastTryMs = 0;
 bool g_tried = false;
+int g_refusedCode = 0;  // CelesTrak's last answer other than 200: no more fetches until cleared
 
 time_t cachedAt() {
     File f = LittleFS.open(kMetaPath, "r");
@@ -69,6 +70,12 @@ bool loadCache(String &csv, time_t &fetchedAt) {
 }
 
 uint32_t version() { return g_version; }
+
+int refusedCode() { return g_refusedCode; }
+void clearRefusal() {
+    g_refusedCode = 0;
+    g_tried = false;
+}
 
 time_t fetchedAt() { return cachedAt(); }
 
@@ -122,6 +129,7 @@ bool fetchIfDue() {
     if (now < 1700000000) return false;  // the clock isn't set yet
     const time_t at = cachedAt();
     if (at > 0 && now - at < kRefreshSeconds && now >= at) return false;
+    if (g_refusedCode != 0) return false;
     if (g_tried && millis() - g_lastTryMs < g_backoffMs) return false;
     g_tried = true;
     g_lastTryMs = millis();
@@ -147,8 +155,14 @@ bool fetchIfDue() {
                 } else {
                     Serial.printf("[elements] fetched %u bytes but they don't look like CelesTrak's CSV\n", (unsigned)csv.length());
                 }
+            } else if (code > 0) {
+                // CelesTrak's usage policy: machine-to-machine software stops querying at once on
+                // any response but 200 and reports it to a human. So fetching stops here until
+                // the user asks again (Settings), and home says why; the cache is still used.
+                Serial.printf("[elements] CelesTrak answered HTTP %d: fetching stopped until asked again\n", code);
+                g_refusedCode = code;
             } else {
-                Serial.printf("[elements] fetch failed: HTTP %d\n", code);
+                Serial.printf("[elements] fetch failed: no answer (%d)\n", code);
             }
             http.end();
         } else {
