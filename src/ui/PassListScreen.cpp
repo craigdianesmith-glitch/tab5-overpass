@@ -36,6 +36,7 @@ int g_page = 0;
 std::shared_ptr<const PassTable> g_table;
 std::vector<const PassRow *> g_list;  // the visible passes shown, still to come
 uint32_t g_chosen = 0;
+double g_chosenAos = 0;
 
 bool isFavourite(uint32_t norad) {
     for (uint32_t f : kFavourites)
@@ -326,12 +327,14 @@ PassListAction passListHandleTouch(int x, int y) {
     }
     if (ui::inside(x, y, CARD_X, CARD_Y, CARD_W, CARD_H) && !g_list.empty()) {
         g_chosen = g_list.front()->norad;
+        g_chosenAos = g_list.front()->aosJd;
         return PassListAction::OPEN_DETAIL;
     }
     if (y >= LIST_Y && y < LIST_Y + ROWS * ROW_H) {
         const int i = g_page * ROWS + (y - LIST_Y) / ROW_H;
         if (i < (int)g_list.size()) {
             g_chosen = g_list[i]->norad;
+            g_chosenAos = g_list[i]->aosJd;
             return PassListAction::OPEN_DETAIL;
         }
     }
@@ -339,3 +342,4 @@ PassListAction passListHandleTouch(int x, int y) {
 }
 
 uint32_t passListChosen() { return g_chosen; }
+double passListChosenAos() { return g_chosenAos; }

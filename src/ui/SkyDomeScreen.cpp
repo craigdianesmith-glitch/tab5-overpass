@@ -1,0 +1,722 @@
+#include "ui/SkyDomeScreen.h"
+
+#include <M5Unified.h>
+
+#include <algorithm>
+#include <memory>
+#include <vector>
+
+#include "app/AppState.h"
+#include "clock_zone.h"
+#include "data/Catalogue.h"
+#include "overpass_config.h"
+#include "passes.h"
+#include "screen.h"
+#include "sky.h"
+#include "ui/Theme.h"
+#include "ui/TimeText.h"
+#include "ui/Widgets.h"
+
+namespace {
+
+// The dome on the left (DESIGN.md 7.2), the panel on the right.
+const sky::Dome kDome{380.0f, 392.0f, 296.0f, true};
+constexpr int DOME_X = 40, DOME_Y = 66, DOME_W = 680, DOME_H = 654;
+constexpr int PANEL_X = 740, PANEL_W = 520;
+constexpr int SCRUB_Y = 470, SCRUB_H = 60, SCRUB_X = PANEL_X + 10, SCRUB_W = PANEL_W - 30;
+constexpr int BTN_Y = 560, BTN_H = 64;
+constexpr int PLAY_X = PANEL_X, PLAY_W = 150;
+constexpr int SPEED_X = PANEL_X + 166, SPEED_W = 108;  // three of them, 1x 10x 60x
+constexpr int ROW2_Y = 640;
+constexpr int LIVE_X = PANEL_X, LIVE_W = 170;
+constexpr int DETAILS_X = PANEL_X + 186, DETAILS_W = 314;
+constexpr float kSpeeds[3] = {1.0f, 10.0f, 60.0f};
+
+constexpr uint16_t LINE_COL = theme::rgb(0x2c, 0x4a, 0x70);
+constexpr uint16_t LABEL_COL = theme::rgb(0x4a, 0x6a, 0x90);
+constexpr uint16_t RING_COL = theme::rgb(0x2a, 0x34, 0x44);
+
+struct State {
+    uint32_t norad = 0;
+    PassRow row{};
+    std::vector<astro::PassPoint> track;
+    double simJd = 0;
+    int speed = 1;          // index into kSpeeds
+    bool playing = true;
+    uint32_t lastMs = 0;
+    uint32_t lastDrawMs = 0;
+    double drawnJd = -1;
+    double bodiesJd = -1;   // when the planets and Moon were last worked out
+    sky::Planet planets[sky::kPlanetCount];
+    sky::MoonView moon;
+    String threads;         // what it threads: constellations crossed, close approaches
+    bool down = false, scrubbing = false, moved = false;
+    int startX = 0, startY = 0, lastX = 0, lastY = 0;
+    float markerX = -1, markerY = -1;
+};
+std::unique_ptr<State> g;
+
+astro::Observer observer() {
+    const Location loc = AppState::location();
+    return {loc.lat, loc.lon, loc.altM};
+}
+
+int zone() {
+    const Location loc = AppState::location();
+    return timeZoneAt(loc.lat, loc.lon);
+}
+
+time_t unixOf(double jd) { return (time_t)llround(astro::unixFromJd(jd)); }
+
+const char *compass(float az) {
+    static const char *const names[] = {"N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+                                        "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"};
+    return names[(int)((az + 11.25f) / 22.5f) % 16];
+}
+
+uint16_t mix(uint16_t a, uint16_t b, float t) {
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    const int ar = a >> 11, ag = (a >> 5) & 63, ab = a & 31, br = b >> 11, bg = (b >> 5) & 63, bb = b & 31;
+    return (uint16_t)(((int)(ar + (br - ar) * t) << 11) | ((int)(ag + (bg - ag) * t) << 5) | (int)(ab + (bb - ab) * t));
+}
+
+// The sky's colour for the Sun's elevation: night, astronomical to civil twilight, day.
+uint16_t skyColour(float sunEl) {
+    const uint16_t night = theme::rgb(6, 10, 24), deep = theme::rgb(14, 28, 60), civil = theme::rgb(44, 72, 120),
+                   day = theme::rgb(80, 128, 190);
+    if (sunEl <= -18) return night;
+    if (sunEl <= -12) return mix(night, deep, (sunEl + 18) / 6);
+    if (sunEl <= -6) return mix(deep, civil, (sunEl + 12) / 6);
+    if (sunEl <= 0) return mix(civil, day, (sunEl + 6) / 6);
+    return day;
+}
+
+// The track point index at a moment (track points are every 5 s from rise).
+float trackIndexAt(double jd) {
+    if (g->track.empty()) return -1;
+    return (float)((jd - g->track.front().jd) * 86400.0 / 5.0);
+}
+
+// Where the satellite is at jd, interpolated along the cached track.
+bool satAt(double jd, float &az, float &el, bool &lit, float &mag) {
+    const float f = trackIndexAt(jd);
+    const int n = (int)g->track.size();
+    if (f < 0 || n < 2 || f > n - 1) return false;
+    const int i = std::min((int)f, n - 2);
+    const float t = f - i;
+    const auto &a = g->track[i], &b = g->track[i + 1];
+    float da = b.az - a.az;
+    if (da > 180) da -= 360;
+    if (da < -180) da += 360;
+    az = a.az + da * t;
+    if (az < 0) az += 360;
+    if (az >= 360) az -= 360;
+    el = a.el + (b.el - a.el) * t;
+    lit = t < 0.5f ? a.sunlit : b.sunlit;
+    mag = t < 0.5f ? a.mag : b.mag;
+    return true;
+}
+
+bool inVisible(double jd) {
+    return g->row.visible && jd >= g->row.visStartJd - 1e-6 && jd <= g->row.visEndJd + 1e-6;
+}
+
+// --- Threads the stars (DESIGN.md 7.7) ----------------------------------------------------------
+// Along the part that can be seen (or, for a pass that can't, the part above 10 degrees): which
+// constellations it crosses, in order (the constellation of the nearest line star, within 10
+// degrees), and its closest approaches to the planets, the Moon and the named stars.
+String joinNames(const std::vector<int> &cs) {
+    String s;
+    for (size_t k = 0; k < cs.size(); ++k) {
+        if (k) s += (k + 1 == cs.size()) ? " and " : ", ";
+        s += sky::constellationName(cs[k]);
+    }
+    return s;
+}
+
+void workOutThreads() {
+    const astro::Observer o = observer();
+    const int nv = sky::lineVertexCount();
+    std::vector<uint8_t> vertexConst(nv, 255);
+    for (int c = 0; c < sky::constellationCount(); ++c) {
+        int first, count;
+        sky::constellationSegments(c, first, count);
+        for (int s = first; s < first + count; ++s) {
+            int a, b;
+            sky::lineSegment(s, a, b);
+            if (a >= 0 && a < nv) vertexConst[a] = (uint8_t)c;
+            if (b >= 0 && b < nv) vertexConst[b] = (uint8_t)c;
+        }
+    }
+    std::vector<sky::Vec3f> verts(nv);
+    for (int v = 0; v < nv; ++v) verts[v] = sky::lineVertexJ2000(v);
+
+    struct Near {
+        String name;
+        float cosBest = -2;
+        double jd = 0;
+    };
+    std::vector<Near> bodies;
+    const double mid = g->row.visible ? 0.5 * (g->row.visStartJd + g->row.visEndJd) : g->row.maxJd;
+    sky::Planet pl[sky::kPlanetCount];
+    sky::planets(mid, pl);
+    std::vector<sky::Vec3f> bodyDir;
+    for (auto &p : pl) {
+        if (p.mag > 3.0) continue;  // only the ones the eye picks out
+        bodies.push_back({p.name});
+        bodyDir.push_back(p.dir);
+    }
+    const int namedLimit = std::min(sky::namedStarCount(), 40);
+    for (int k = 0; k < namedLimit; ++k) {
+        const int i = sky::namedStarIndex(k);
+        bodies.push_back({sky::starName(i)});
+        bodyDir.push_back(sky::starDirJ2000(i));
+    }
+    const sky::MoonView mv = sky::moonView(mid, o);
+    const sky::Mat3f mMid = sky::j2000ToHorizon(mid, o);
+    // The Moon's horizon direction back to J2000 (the transpose), so all compare in one frame.
+    const sky::Vec3f moonJ{mMid.m[0] * mv.enu.x + mMid.m[3] * mv.enu.y + mMid.m[6] * mv.enu.z,
+                           mMid.m[1] * mv.enu.x + mMid.m[4] * mv.enu.y + mMid.m[7] * mv.enu.z,
+                           mMid.m[2] * mv.enu.x + mMid.m[5] * mv.enu.y + mMid.m[8] * mv.enu.z};
+    bodies.push_back({"the Moon"});
+    bodyDir.push_back(moonJ);
+
+    std::vector<int> crossed;
+    const float cos10 = cosf(10.0f * (float)astro::kDeg);
+    for (const auto &p : g->track) {
+        const bool use = g->row.visible ? (p.jd >= g->row.visStartJd && p.jd <= g->row.visEndJd) : p.el >= 10;
+        if (!use) continue;
+        const sky::Mat3f m = sky::j2000ToHorizon(p.jd, o);
+        const sky::Vec3f e = sky::fromAltAz(p.el, p.az);
+        const sky::Vec3f j{m.m[0] * e.x + m.m[3] * e.y + m.m[6] * e.z, m.m[1] * e.x + m.m[4] * e.y + m.m[7] * e.z,
+                           m.m[2] * e.x + m.m[5] * e.y + m.m[8] * e.z};
+        float best = -2;
+        int bestV = -1;
+        for (int v = 0; v < nv; ++v) {
+            const float d = sky::dot(j, verts[v]);
+            if (d > best) {
+                best = d;
+                bestV = v;
+            }
+        }
+        if (bestV >= 0 && best > cos10 && vertexConst[bestV] != 255) {
+            const int c = vertexConst[bestV];
+            if (crossed.empty() || crossed.back() != c) {
+                if (std::find(crossed.begin(), crossed.end(), c) == crossed.end()) crossed.push_back(c);
+            }
+        }
+        for (size_t b = 0; b < bodies.size(); ++b) {
+            const float d = sky::dot(j, bodyDir[b]);
+            if (d > bodies[b].cosBest) {
+                bodies[b].cosBest = d;
+                bodies[b].jd = p.jd;
+            }
+        }
+    }
+    // The two closest approaches within 5 degrees.
+    std::vector<size_t> order(bodies.size());
+    for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return bodies[a].cosBest > bodies[b].cosBest; });
+    String s;
+    if (!crossed.empty()) {
+        if (crossed.size() > 4) crossed.resize(4);
+        s = "Crosses " + joinNames(crossed) + ".";
+    }
+    const float cos5 = cosf(5.0f * (float)astro::kDeg);
+    const int z = zone();
+    int said = 0;
+    for (size_t k : order) {
+        if (said == 2 || bodies[k].cosBest < cos5) break;
+        const float deg = acosf(std::min(1.0f, bodies[k].cosBest)) / (float)astro::kDeg;
+        char t[120];
+        if (deg < 0.5f) snprintf(t, sizeof t, " Passes right by %s at %s.", bodies[k].name.c_str(), timetext::clock(unixOf(bodies[k].jd), z).c_str());
+        else snprintf(t, sizeof t, " Passes %.0f deg from %s at %s.", deg, bodies[k].name.c_str(), timetext::clock(unixOf(bodies[k].jd), z).c_str());
+        s += t;
+        ++said;
+    }
+    s.trim();
+    g->threads = s.length() ? s : String("Nothing bright on its way across.");
+}
+
+// --- The dome -------------------------------------------------------------------------------------
+struct Label {
+    int x, y, w, h;
+};
+std::vector<Label> g_labels;
+
+// A label where it doesn't cover another (tried right, then left, then below).
+void placeLabel(const char *text, int x, int y, uint16_t colour, int size = 2) {
+    auto &c = screen::canvas();
+    c.setTextSize(size);
+    const int w = c.textWidth(text), h = 8 * size;
+    const int tries[3][2] = {{x + 10, y - h / 2}, {x - 10 - w, y - h / 2}, {x - w / 2, y + 10}};
+    for (auto &t : tries) {
+        const Label r{t[0], t[1], w, h};
+        // Inside the dome's area, never across the edge of the screen or the panel.
+        if (r.x < DOME_X || r.x + r.w > DOME_X + DOME_W || r.y < DOME_Y || r.y + r.h > DOME_Y + DOME_H) continue;
+        bool clash = false;
+        for (const auto &l : g_labels)
+            if (r.x < l.x + l.w && l.x < r.x + r.w && r.y < l.y + l.h && l.y < r.y + r.h) clash = true;
+        if (clash) continue;
+        c.setTextDatum(TL_DATUM);
+        c.setTextColor(colour);
+        c.drawString(text, r.x, r.y);
+        g_labels.push_back(r);
+        return;
+    }
+}
+
+bool project(sky::Vec3f enu, float &x, float &y) { return sky::domeProject(kDome, enu, x, y); }
+
+// A disc labels keep off.
+void keepClear(float x, float y, int r) { g_labels.push_back({(int)x - r, (int)y - r, 2 * r + 1, 2 * r + 1}); }
+
+void drawMoon(const sky::MoonView &mv, uint16_t bg) {
+    float x, y;
+    if (mv.altDeg < 0 || !project(mv.enu, x, y)) return;
+    auto &c = screen::canvas();
+    const int R = 11;
+    // The bright limb faces the Sun; the dark part is the disc less a circle moved towards the
+    // Sun by twice the radius times the lit fraction (a fair likeness of the phase).
+    const float ang = sky::domeAngleTowards(kDome, mv.enu, mv.sunEnu);
+    const float off = 2.0f * R * mv.illuminated;
+    const float sx = x - cosf(ang) * off, sy = y - sinf(ang) * off;
+    const uint16_t lit = theme::rgb(0xee, 0xea, 0xd8), dark = mix(bg, theme::rgb(0x50, 0x50, 0x58), 0.5f);
+    for (int dy = -R; dy <= R; ++dy)
+        for (int dx = -R; dx <= R; ++dx) {
+            if (dx * dx + dy * dy > R * R) continue;
+            const float px = x + dx, py = y + dy;
+            const bool shadow = (px - sx) * (px - sx) + (py - sy) * (py - sy) < (float)(R * R);
+            c.drawPixel((int)px, (int)py, shadow ? dark : lit);
+        }
+    char t[24];
+    snprintf(t, sizeof t, "Moon %d%%", (int)lroundf(mv.illuminated * 100));
+    placeLabel(t, (int)x + 6, (int)y, theme::GREY);  // keepClear made room round the disc
+}
+
+void drawDome() {
+    auto &c = screen::canvas();
+    const astro::Observer o = observer();
+    const double jd = g->simJd;
+    c.fillRect(DOME_X, DOME_Y, DOME_W, DOME_H, theme::BG);
+    g_labels.clear();
+    // Keep the satellite's own label spot free: it's placed first.
+
+    float sunAlt, sunAz;
+    sky::altAz(sky::sunHorizon(jd, o), sunAlt, sunAz);
+    const uint16_t bg = skyColour(sunAlt);
+    const int cx = (int)kDome.cx, cy = (int)kDome.cy, R = (int)kDome.radius;
+    c.fillCircle(cx, cy, R, bg);
+    c.drawCircle(cx, cy, R, theme::BORDER);
+    c.drawCircle(cx, cy, R * 2 / 3, mix(bg, RING_COL, 0.7f));   // 30 degrees up
+    c.drawCircle(cx, cy, R / 3, mix(bg, RING_COL, 0.7f));       // 60 degrees up
+    c.setFont(&fonts::Font0);
+    c.setTextSize(3);
+    c.setTextDatum(MC_DATUM);
+    c.setTextColor(theme::GREY);
+    c.drawString("N", cx, cy - R - 16);
+    c.drawString("S", cx, cy + R + 16);
+    c.drawString(kDome.eastLeft ? "E" : "W", cx - R - 18, cy);
+    c.drawString(kDome.eastLeft ? "W" : "E", cx + R + 18, cy);
+
+    const sky::Mat3f m = sky::j2000ToHorizon(jd, o);
+    // Constellation lines, bent along great circles and cut at the horizon.
+    const int nv = sky::lineVertexCount();
+    static std::vector<sky::Vec3f> v;
+    v.resize(nv);
+    sky::lineVerticesToFrame(m, v.data());
+    const uint16_t lineCol = mix(bg, LINE_COL, sunAlt < -12 ? 1.0f : 0.5f);
+    for (int s = 0; s < sky::lineSegmentCount(); ++s) {
+        int a, b;
+        sky::lineSegment(s, a, b);
+        const sky::Vec3f p = v[a], q = v[b];
+        if (p.z < 0 && q.z < 0) continue;
+        const float ang = acosf(std::max(-1.0f, std::min(1.0f, sky::dot(p, q))));
+        const int k = 1 + (int)(ang / (4.0f * (float)astro::kDeg));
+        float px = 0, py = 0;
+        bool prevOk = false;
+        for (int i = 0; i <= k; ++i) {
+            const float t = (float)i / k;
+            sky::Vec3f r{p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.z + (q.z - p.z) * t};
+            const float n = 1.0f / sqrtf(sky::dot(r, r));
+            r = {r.x * n, r.y * n, r.z * n};
+            float x, y;
+            const bool ok = project(r, x, y);
+            if (ok && prevOk) c.drawLine((int)px, (int)py, (int)x, (int)y, lineCol);
+            px = x;
+            py = y;
+            prevOk = ok;
+        }
+    }
+    // Stars, as bright as the sky lets them be (none until a catalogue is cleared: lib/sky).
+    const Settings st = AppState::settings();
+    const float limit = (float)astro::skyLimit(st.bortle, sunAlt, g->moon.altDeg, g->moon.illuminated);
+    const int ns = sky::starsBrighterThan(limit);
+    if (ns > 0) {
+        static std::vector<sky::Vec3f> sv;
+        sv.resize(ns);
+        sky::starsToFrame(m, ns, sv.data());
+        for (int i = 0; i < ns; ++i) {
+            float x, y;
+            if (!project(sv[i], x, y)) continue;
+            // Every star the eye could see gets at least a clear pixel; brighter ones a cross,
+            // then a disc (the Tab5's pixels are fine: a lone dim pixel is lost).
+            const float mag = sky::starMag(i);
+            const float r = sky::starRadius(mag, limit, 0.8f, 4.5f);
+            const uint16_t col = sky::starColor565(i);
+            const int px = (int)x, py = (int)y;
+            if (r < 1.3f) {
+                c.drawPixel(px, py, mix(bg, col, 0.55f + 0.45f * sky::starLevel(mag, limit)));
+            } else if (r < 2.0f) {
+                const uint16_t edge = mix(bg, col, 0.45f);
+                c.drawPixel(px, py, col);
+                c.drawPixel(px - 1, py, edge);
+                c.drawPixel(px + 1, py, edge);
+                c.drawPixel(px, py - 1, edge);
+                c.drawPixel(px, py + 1, edge);
+            } else {
+                c.fillCircle(px, py, (int)(r + 0.5f), col);
+            }
+        }
+    }
+    // Constellation names: the well-known ones.
+    c.setTextSize(1);
+    for (int k = 0; k < sky::constellationCount(); ++k) {
+        if (sky::constellationRank(k) != 1) continue;
+        float x, y;
+        if (!project(m.apply(sky::constellationLabelJ2000(k)), x, y)) continue;
+        placeLabel(sky::constellationName(k), (int)x - 10, (int)y, mix(bg, LABEL_COL, 0.9f), 1);
+    }
+    // The pass: bright where it can be seen, grey where it's lit but can't (too low, daylight),
+    // dashed where it's in the Earth's shadow; rings where it rises into view and vanishes.
+    const int n = (int)g->track.size();
+    float lx = 0, ly = 0;
+    bool lok = false;
+    for (int i = 0; i < n; ++i) {
+        const auto &p = g->track[i];
+        float x, y;
+        const bool ok = p.el > -0.5f && project(sky::fromAltAz(std::max(p.el, 0.0f), p.az), x, y);
+        if (ok && lok) {
+            const auto &a = g->track[i - 1];
+            if (inVisible(a.jd) && inVisible(p.jd)) c.drawWideLine(lx, ly, x, y, 2.0f, theme::WHITE);
+            else if (a.sunlit) c.drawLine((int)lx, (int)ly, (int)x, (int)y, theme::GREY);
+            else if (i % 2 == 0) c.drawLine((int)lx, (int)ly, (int)x, (int)y, theme::DIM);
+        }
+        lx = x;
+        ly = y;
+        lok = ok;
+    }
+    auto ringAt = [&](double when, uint16_t col, const char *word) {
+        float az, el, mag;
+        bool lit;
+        float x, y;
+        if (!satAt(when, az, el, lit, mag) || !project(sky::fromAltAz(std::max(el, 0.0f), az), x, y)) return;
+        c.drawCircle((int)x, (int)y, 7, col);
+        c.drawCircle((int)x, (int)y, 8, col);
+        placeLabel(word, (int)x, (int)y, col);
+    };
+    if (g->row.visible) ringAt(g->row.visStartJd, theme::ON, "appears");
+    if (g->row.visibleEnds == (uint8_t)astro::Pass::End::Shadow) ringAt(g->row.visEndJd, theme::AMBER, "vanishes");
+
+    // The planets and the Moon (worked out once a simulated minute): their discs kept clear
+    // of every label first.
+    for (const auto &p : g->planets) {
+        float x, y;
+        if (project(m.apply(p.dir), x, y)) keepClear(x, y, 7);
+    }
+    {
+        float x, y;
+        if (g->moon.altDeg >= 0 && project(g->moon.enu, x, y)) keepClear(x, y, 13);
+    }
+    for (const auto &p : g->planets) {
+        float x, y;
+        if (!project(m.apply(p.dir), x, y)) continue;
+        const int r = std::max(2, std::min(6, (int)lroundf(4.0f - (float)p.mag * 0.7f)));
+        const uint16_t col = theme::rgb((p.rgb >> 16) & 255, (p.rgb >> 8) & 255, p.rgb & 255);
+        c.fillCircle((int)x, (int)y, r, col);
+        char t[24];
+        snprintf(t, sizeof t, "%s %.1f", p.name, p.mag);
+        placeLabel(t, (int)x + 2, (int)y, theme::AMBER);
+    }
+    drawMoon(g->moon, bg);
+
+    // The satellite.
+    float az, el, mag;
+    bool lit;
+    g->markerX = g->markerY = -1;
+    if (satAt(jd, az, el, lit, mag) && el >= 0) {
+        float x, y;
+        if (project(sky::fromAltAz(el, az), x, y)) {
+            if (lit) {
+                c.fillCircle((int)x, (int)y, 8, inVisible(jd) ? theme::WHITE : theme::GREY);
+                c.drawCircle((int)x, (int)y, 11, theme::KNOB);
+            } else {
+                c.drawCircle((int)x, (int)y, 8, theme::DIM);
+            }
+            g->markerX = x;
+            g->markerY = y;
+            placeLabel(g->row.name, (int)x + 6, (int)y, theme::WHITE);
+        }
+    }
+    screen::markDirty(DOME_X, DOME_Y, DOME_W, DOME_H);
+    g->drawnJd = jd;
+}
+
+// --- The panel ------------------------------------------------------------------------------------
+// Words wrapped into lines of `chars` at most.
+int drawWrapped(const String &text, int x, int y, int chars, int lineH, int maxLines) {
+    auto &c = screen::canvas();
+    int line = 0, start = 0;
+    const int len = text.length();
+    while (start < len && line < maxLines) {
+        int end = std::min(len, start + chars);
+        if (end < len) {
+            int sp = text.lastIndexOf(' ', end);
+            if (sp > start) end = sp;
+        }
+        c.drawString(text.substring(start, end), x, y + line * lineH);
+        start = end;
+        while (start < len && text[start] == ' ') ++start;
+        ++line;
+    }
+    return line;
+}
+
+void button(int x, int y, int w, int h, const char *text, bool on) {
+    auto &c = screen::canvas();
+    c.fillRoundRect(x, y, w, h, 8, on ? theme::KNOB : theme::BTN);
+    c.setTextSize(2);
+    c.setTextDatum(MC_DATUM);
+    c.setTextColor(theme::WHITE);
+    c.drawString(text, x + w / 2, y + h / 2);
+}
+
+bool live() {
+    const double now = astro::jdFromUnix((double)time(nullptr));
+    return now >= g->row.aosJd && now <= g->row.losJd;
+}
+
+void drawPanel() {
+    auto &c = screen::canvas();
+    c.fillRect(PANEL_X, 66, PANEL_W + 20, 720 - 66, theme::BG);
+    c.setFont(&fonts::Font0);
+    c.setTextDatum(TL_DATUM);
+    const int z = zone();
+    const double jd = g->simJd;
+    const time_t t = unixOf(jd);
+    c.setTextSize(2);
+    c.setTextColor(theme::DIM);
+    c.drawString(timetext::date(t, z), PANEL_X, 74);
+    c.setTextSize(5);
+    c.setTextColor(theme::WHITE);
+    c.drawString(timetext::clock(t, z), PANEL_X, 96);
+    // Where it is at that moment.
+    float az, el, mag;
+    bool lit;
+    c.setTextSize(3);
+    if (satAt(jd, az, el, lit, mag) && el >= 0) {
+        char s[80];
+        snprintf(s, sizeof s, "%s, %.0f deg up", compass(az), el);
+        c.setTextColor(inVisible(jd) ? theme::ON : theme::WHITE);
+        c.drawString(s, PANEL_X, 150);
+        c.setTextSize(2);
+        c.setTextColor(theme::GREY);
+        if (!lit) snprintf(s, sizeof s, "in the Earth's shadow: can't be seen");
+        else if (inVisible(jd) && !std::isnan(mag)) snprintf(s, sizeof s, "brightness %s%.1f", g->row.magApprox ? "~" : "", mag);
+        else snprintf(s, sizeof s, "lit, but the sky is too bright or it's too low");
+        c.drawString(s, PANEL_X, 184);
+    } else {
+        c.setTextColor(theme::DIM);
+        c.drawString(jd < g->row.aosJd ? "not risen yet" : "has set", PANEL_X, 150);
+    }
+    // Threads the stars.
+    c.setTextSize(2);
+    c.setTextColor(theme::DIM);
+    c.drawString("ITS WAY ACROSS THE SKY", PANEL_X, 228);
+    c.setTextColor(theme::WHITE);
+    drawWrapped(g->threads, PANEL_X, 252, 42, 24, 5);
+    // Watch it vanish.
+    if (g->row.visibleEnds == (uint8_t)astro::Pass::End::Shadow && g->row.shadowInJd > 0) {
+        const time_t gone = unixOf(g->row.shadowInJd);
+        String v = "Vanishes into shadow at " + timetext::clock(gone, z);
+        if (t >= unixOf(g->row.visStartJd) && t < gone) {
+            const long left = (long)(gone - t);
+            v = "Vanishes into shadow in " + (left >= 60 ? String(left / 60) + " min " : String("")) + String(left % 60) + " s";
+        } else if (t >= gone && t < gone + 20) {
+            v = "Gone: into the Earth's shadow";
+        }
+        c.setTextColor(theme::AMBER);
+        c.setTextSize(2);
+        c.drawString(v, PANEL_X, 386);
+    }
+    // The scrub bar, rise to set, with where it appears and vanishes.
+    const double span = g->row.losJd - g->row.aosJd;
+    auto xAt = [&](double when) { return SCRUB_X + (int)((when - g->row.aosJd) / span * SCRUB_W); };
+    const int ty = SCRUB_Y + SCRUB_H / 2;
+    c.fillRoundRect(SCRUB_X, ty - 5, SCRUB_W, 10, 5, theme::TRACK);
+    if (g->row.visible) c.fillRect(xAt(g->row.visStartJd), ty - 5, std::max(2, xAt(g->row.visEndJd) - xAt(g->row.visStartJd)), 10, theme::ON);
+    if (g->row.shadowInJd > 0) c.fillRect(xAt(g->row.shadowInJd) - 1, ty - 14, 3, 28, theme::AMBER);
+    const double clamped = std::max(g->row.aosJd, std::min(g->row.losJd, jd));
+    c.fillCircle(xAt(clamped), ty, 16, theme::KNOB);
+    c.setTextSize(1);
+    c.setTextColor(theme::DIM);
+    c.setTextDatum(TL_DATUM);
+    c.drawString(timetext::clock(unixOf(g->row.aosJd), z, false), SCRUB_X, ty + 20);
+    c.setTextDatum(TR_DATUM);
+    c.drawString(timetext::clock(unixOf(g->row.losJd), z, false), SCRUB_X + SCRUB_W, ty + 20);
+    // Controls.
+    button(PLAY_X, BTN_Y, PLAY_W, BTN_H, g->playing ? "Pause" : "Play", g->playing);
+    static const char *const names[3] = {"1x", "10x", "60x"};
+    for (int k = 0; k < 3; ++k) button(SPEED_X + k * (SPEED_W + 8), BTN_Y, SPEED_W, BTN_H, names[k], g->speed == k);
+    button(LIVE_X, ROW2_Y, LIVE_W, BTN_H, "Live", live() && g->playing && g->speed == 0 &&
+                                                       fabs(g->simJd - astro::jdFromUnix((double)time(nullptr))) < 3.0 / 86400);
+    button(DETAILS_X, ROW2_Y, DETAILS_W, BTN_H, "Satellite details", false);
+    screen::markDirty(PANEL_X, 66, PANEL_W + 20, 720 - 66);
+}
+
+void bodiesFor(double jd) {
+    if (g->bodiesJd >= 0 && fabs(jd - g->bodiesJd) < 60.0 / 86400) return;
+    sky::planets(jd, g->planets);
+    g->moon = sky::moonView(jd, observer());
+    g->bodiesJd = jd;
+}
+
+void redraw() {
+    const uint32_t t0 = micros();
+    bodiesFor(g->simJd);
+    const uint32_t t1 = micros();
+    drawDome();
+    const uint32_t t2 = micros();
+    drawPanel();
+    const uint32_t t3 = micros();
+    screen::flush();
+    const uint32_t t4 = micros();
+    g->lastDrawMs = millis();
+    static uint32_t frames = 0;
+    if (frames++ % 50 == 0)
+        Serial.printf("[dome] planets+moon %u us, dome %u us, panel %u us, push %u us\n", (unsigned)(t1 - t0),
+                      (unsigned)(t2 - t1), (unsigned)(t3 - t2), (unsigned)(t4 - t3));
+}
+
+void setTimeFromScrub(int x) {
+    const float f = std::max(0.0f, std::min(1.0f, (float)(x - SCRUB_X) / SCRUB_W));
+    g->simJd = g->row.aosJd + f * (g->row.losJd - g->row.aosJd);
+}
+
+}  // namespace
+
+bool skyDomeEnter(uint32_t norad, double aosJd) {
+    const auto table = AppState::passes();
+    if (!table) return false;
+    const PassRow *row = nullptr;
+    for (const auto &r : table->rows)
+        if (r.norad == norad && fabs(r.aosJd - aosJd) < 2.0 / 86400) row = &r;
+    if (!row) return false;
+    g.reset(new State);
+    g->norad = norad;
+    g->row = *row;
+    for (const auto &t : table->tracks)
+        if (t.norad == norad && fabs(t.aosJd - row->aosJd) < 2.0 / 86400) g->track = t.points;
+    if (g->track.empty()) {
+        // Not among the cached ones: worked out now (a few milliseconds).
+        auto sat = catalogue::satellite(norad);
+        if (!sat) return false;
+        astro::PassSettings ps;
+        ps.stdMag = norad == 25544 ? -1.8 : TYPICAL_STD_MAG;
+        g->track = astro::passTrack(*sat, observer(), row->aosJd, row->losJd, ps);
+    }
+    if (g->track.size() < 2) return false;
+    workOutThreads();
+    // In progress: live. Otherwise from a little before it can be seen, at 10x.
+    if (live()) {
+        g->simJd = astro::jdFromUnix((double)time(nullptr));
+        g->speed = 0;
+    } else {
+        g->simJd = std::max(g->row.aosJd, (g->row.visible ? g->row.visStartJd : g->row.maxJd - 60.0 / 86400) - 30.0 / 86400);
+        g->speed = 1;
+    }
+    g->playing = true;
+    g->lastMs = millis();
+    screen::clear(theme::BG);
+    char sub[64];
+    snprintf(sub, sizeof sub, "the sky at its pass");
+    ui::drawTitle(g->row.name, sub);
+    ui::drawBackButton();
+    screen::markAllDirty();
+    redraw();
+    return true;
+}
+
+SkyDomeAction skyDomeLoop() {
+    if (!g) return SkyDomeAction::BACK;
+    const uint32_t now = millis();
+    const uint32_t dt = now - g->lastMs;
+    g->lastMs = now;
+    if (g->playing) {
+        if (g->speed == 0 && live()) g->simJd = astro::jdFromUnix((double)time(nullptr));
+        else g->simJd += dt / 86400000.0 * kSpeeds[g->speed];
+        if (g->simJd >= g->row.losJd) {
+            g->simJd = g->row.losJd;
+            g->playing = false;
+            redraw();
+        }
+    }
+
+    // Touch: a finger on the scrub bar moves the time; a lift that hardly moved is a tap.
+    bool changed = false;
+    if (M5.Touch.getCount() > 0) {
+        const auto t = M5.Touch.getDetail(0);
+        if (!g->down) {
+            g->down = true;
+            g->moved = false;
+            g->startX = g->lastX = t.x;
+            g->startY = g->lastY = t.y;
+            g->scrubbing = ui::inside(t.x, t.y, SCRUB_X - 20, SCRUB_Y, SCRUB_W + 40, SCRUB_H);
+        } else {
+            if (abs(t.x - g->startX) > 12 || abs(t.y - g->startY) > 12) g->moved = true;
+            g->lastX = t.x;
+            g->lastY = t.y;
+        }
+        if (g->scrubbing) {
+            setTimeFromScrub(t.x);
+            g->playing = false;
+            changed = true;
+        }
+    } else if (g->down) {
+        g->down = false;
+        const int x = g->lastX, y = g->lastY;
+        if (g->scrubbing) {
+            g->scrubbing = false;
+            changed = true;
+        } else if (!g->moved) {
+            if (ui::hitBack(x, y)) return SkyDomeAction::BACK;
+            if (ui::inside(x, y, DETAILS_X, ROW2_Y, DETAILS_W, BTN_H)) return SkyDomeAction::OPEN_DETAILS;
+            if (g->markerX >= 0 && (x - g->markerX) * (x - g->markerX) + (y - g->markerY) * (y - g->markerY) < 40 * 40)
+                return SkyDomeAction::OPEN_DETAILS;
+            if (ui::inside(x, y, PLAY_X, BTN_Y, PLAY_W, BTN_H)) {
+                if (!g->playing && g->simJd >= g->row.losJd) g->simJd = g->row.aosJd;  // again
+                g->playing = !g->playing;
+                changed = true;
+            }
+            for (int k = 0; k < 3; ++k)
+                if (ui::inside(x, y, SPEED_X + k * (SPEED_W + 8), BTN_Y, SPEED_W, BTN_H)) {
+                    g->speed = k;
+                    g->playing = true;
+                    changed = true;
+                }
+            if (ui::inside(x, y, LIVE_X, ROW2_Y, LIVE_W, BTN_H) && live()) {
+                g->simJd = astro::jdFromUnix((double)time(nullptr));
+                g->speed = 0;
+                g->playing = true;
+                changed = true;
+            }
+        }
+    }
+    // Redrawn as the time moves: about ten times a second while playing (the panel's clock
+    // shows seconds).
+    const bool due = g->playing && now - g->lastDrawMs >= 100 && fabs(g->simJd - g->drawnJd) * 86400 >= 0.5;
+    if (changed || due) redraw();
+    return SkyDomeAction::NONE;
+}
+
+uint32_t skyDomeNorad() { return g ? g->norad : 0; }

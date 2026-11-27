@@ -1,6 +1,6 @@
 // Home (DESIGN.md 7.1): the next visible pass with its countdown, the highlights of the next
 // 48 hours (favourites, and anything else climbing 30 degrees or more until brightnesses
-// are known) or every visible pass, paged, and a status line. A pass opens its satellite.
+// are known) or every visible pass, paged, and a status line. A pass opens the sky dome at its time.
 #pragma once
 
 #include <stdint.h>
@@ -14,3 +14,5 @@ void passListTick();
 PassListAction passListHandleTouch(int x, int y);
 // The satellite chosen when passListHandleTouch returned OPEN_DETAIL.
 uint32_t passListChosen();
+// Its pass's rise (Julian date), for the sky dome.
+double passListChosenAos();

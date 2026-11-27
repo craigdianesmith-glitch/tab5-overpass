@@ -7,6 +7,7 @@
 #include "app/AppState.h"
 #include "clock_zone.h"
 #include "data/Catalogue.h"
+#include "facts.h"
 #include "passes.h"
 #include "satellite.h"
 #include "screen.h"
@@ -146,6 +147,72 @@ void drawPasses() {
     screen::markDirty(LIVE_X, PASS_Y, 800, 130);
 }
 
+// What it is (DESIGN.md 7.3, the offline facts pack from Wikidata, lib/facts): like overhead's
+// aircraft details. Only what Wikidata holds; nothing when it holds nothing.
+constexpr int FACTS_Y = PASS_Y + 150, FACTS_W = 800, FACTS_LINE = 28;
+
+String longDate(const char *iso) {
+    static const char *const months[] = {"January", "February", "March", "April", "May", "June", "July",
+                                         "August", "September", "October", "November", "December"};
+    const String s(iso);
+    if (s.length() >= 10) return String(s.substring(8, 10).toInt()) + " " + months[(s.substring(5, 7).toInt() + 11) % 12] + " " + s.substring(0, 4);
+    if (s.length() >= 7) return String(months[(s.substring(5, 7).toInt() + 11) % 12]) + " " + s.substring(0, 4);
+    return s;
+}
+
+String sizeWords(const facts::Facts &f) {
+    char t[96] = "";
+    String mass;
+    if (f.massKg >= 1000) mass = String(f.massKg / 1000.0f, f.massKg >= 100000 ? 0 : 1) + " tonnes";
+    else if (f.massKg > 0) mass = String((int)lroundf(f.massKg)) + " kg";
+    if (f.lengthM > 0 && (f.widthM > 0 || f.diameterM > 0))
+        snprintf(t, sizeof t, "%.1f by %.1f m", f.lengthM, f.widthM > 0 ? f.widthM : f.diameterM);
+    else if (f.lengthM > 0) snprintf(t, sizeof t, "%.1f m long", f.lengthM);
+    else if (f.diameterM > 0) snprintf(t, sizeof t, "%.1f m across", f.diameterM);
+    String s(t);
+    if (mass.length()) s = s.length() ? s + ", " + mass : mass;
+    return s;
+}
+
+void drawFacts() {
+    const facts::Facts *f = facts::find(g_sat->norad());
+    if (!f) return;
+    auto &c = screen::canvas();
+    c.fillRect(LIVE_X, FACTS_Y, FACTS_W, 720 - FACTS_Y, theme::BG);
+    c.setFont(&fonts::Font0);
+    c.setTextDatum(TL_DATUM);
+    int y = FACTS_Y;
+    auto line = [&](const String &text, uint16_t colour, int size) {
+        if (!text.length() || y > 720 - FACTS_LINE) return;
+        c.setTextSize(size);
+        c.setTextColor(colour);
+        String t = text;
+        const int max = FACTS_W / (6 * size);
+        if ((int)t.length() > max) t = t.substring(0, max - 3) + "...";
+        c.drawString(t, LIVE_X, y);
+        y += FACTS_LINE;
+    };
+    c.setTextSize(2);
+    c.setTextColor(theme::DIM);
+    c.drawString("ABOUT IT", LIVE_X, y);
+    y += 24;
+    String what = f->description;
+    if (what.length()) what[0] = toupper(what[0]);
+    line(what, theme::WHITE, 2);
+    String who = f->operatorName;
+    if (f->country[0]) who = who.length() ? who + " (" + f->country + ")" : String(f->country);
+    line(who.length() ? "Run by " + who : String(""), theme::GREY, 2);
+    if (f->launchDate[0] && strcmp(f->kind, "rocket body") != 0) {
+        String l = "Launched " + longDate(f->launchDate);
+        if (f->launchVehicle[0]) l += " on a " + String(f->launchVehicle);
+        if (f->launchSite[0]) l += " from " + String(f->launchSite);
+        line(l, theme::GREY, 2);
+    }
+    line(sizeWords(*f), theme::GREY, 2);
+    line(f->storyLine, theme::AMBER, 2);
+    screen::markDirty(LIVE_X, FACTS_Y, FACTS_W, 720 - FACTS_Y);
+}
+
 void drawViewButton() {
     auto &c = screen::canvas();
     c.fillRoundRect(VIEW_X, VIEW_Y, VIEW_W, VIEW_H, 10, theme::KNOB);
@@ -163,13 +230,16 @@ bool detailEnter(uint32_t norad) {
     g_sat = catalogue::satellite(norad);
     if (!g_sat) return false;
     screen::clear(theme::BG);
-    char sub[64];
-    snprintf(sub, sizeof sub, "NORAD %u", (unsigned)norad);
+    char sub[96];
+    const facts::Facts *f = facts::find(norad);
+    if (f && f->kind[0]) snprintf(sub, sizeof sub, "NORAD %u, %s", (unsigned)norad, f->kind);
+    else snprintf(sub, sizeof sub, "NORAD %u", (unsigned)norad);
     ui::drawTitle(g_sat->name().c_str(), sub);
     ui::drawBackButton();
     drawLive();
     drawOrbit();
     drawPasses();
+    drawFacts();
     drawViewButton();
     screen::markAllDirty();
     screen::flush();

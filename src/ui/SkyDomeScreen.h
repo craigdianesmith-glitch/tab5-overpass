@@ -1,0 +1,18 @@
+// The sky dome (DESIGN.md 7.2, 7.7): the whole sky at the pass's time as seen looking up
+// (zenith in the middle, north at the top, east on the left), with constellation lines, the
+// planets, the Moon and its phase (and the stars once a catalogue is cleared: lib/sky), and
+// the pass drawn across it from its cached track: bright where it can be seen, dashed where
+// it's in the Earth's shadow. The panel beside it says what the pass threads ("crosses
+// Pegasus and Andromeda; passes 2 degrees from Saturn"), counts down to it vanishing, and
+// plays it: live, 10x or 60x, or scrubbed by a finger.
+#pragma once
+
+#include <stdint.h>
+
+enum class SkyDomeAction { NONE, BACK, OPEN_DETAILS };
+
+// The pass of `norad` rising at `aosJd` (a row of the pass table). False if it can't be shown.
+bool skyDomeEnter(uint32_t norad, double aosJd);
+// Every loop while it's up: plays the pass and reads the touch.
+SkyDomeAction skyDomeLoop();
+uint32_t skyDomeNorad();

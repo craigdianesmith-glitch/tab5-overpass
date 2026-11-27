@@ -23,6 +23,7 @@
 #include "screen.h"
 #include "ui/DetailScreen.h"
 #include "ui/GlobeScreen.h"
+#include "ui/SkyDomeScreen.h"
 #include "ui/PassListScreen.h"
 #include "ui/SearchScreen.h"
 #include "ui/Theme.h"
@@ -47,7 +48,7 @@
 
 namespace {
 
-enum class Screen { HOME, SETTINGS, WIFI, LOCATION, SEARCH, DETAIL, VIEW };
+enum class Screen { HOME, SETTINGS, WIFI, LOCATION, SEARCH, DETAIL, VIEW, DOME };
 Screen g_screen = Screen::HOME;
 // Where the WiFi screen's Back goes: Settings, or home when it was put up at
 // boot for want of a network.
@@ -121,6 +122,20 @@ void openDetail(uint32_t norad) {
     }
 }
 
+// The sky dome at a pass's time (DESIGN.md 7.2, 7.7); its satellite's details come back to it.
+uint32_t g_domeNorad = 0;
+double g_domeAos = 0;
+void openDome(uint32_t norad, double aosJd) {
+    g_domeNorad = norad;
+    g_domeAos = aosJd;
+    if (skyDomeEnter(norad, aosJd)) {
+        g_screen = Screen::DOME;
+    } else {
+        g_detailFrom = Screen::HOME;
+        openDetail(norad);
+    }
+}
+
 // The satellite's view and the view from outside (the globe, DESIGN.md 7.4).
 void openView() {
     if (globeEnter(detailNorad())) {
@@ -160,6 +175,7 @@ void checkRotation() {
 //   ##S  screenshot for tools/screenshot.py (refused with a password shown)
 //   ##P  run the pass prediction again (development builds only: soak tests)
 //   ##V  the ISS's view from the satellite, ##O from outside at 60x (development builds only)
+//   ##D  the next naked-eye pass's sky dome, ##E the next that vanishes, ##I the ISS's details
 void serialCommands() {
     static int hashes = 0;
     while (Serial.available()) {
@@ -186,6 +202,26 @@ void serialCommands() {
             }
         }
         if (c == 'K' && g_screen == Screen::VIEW) globePieCheck();
+        // ##D the sky dome of the next naked-eye pass, ##E of the next one that vanishes into
+        // shadow, ##I the ISS's details.
+        if (c == 'D' || c == 'E') {
+            if (g_screen == Screen::VIEW) globeLeave();
+            const auto table = AppState::passes();
+            const double now = astro::jdFromUnix((double)time(nullptr));
+            if (table) {
+                for (const auto &r : table->rows) {
+                    if (!r.nakedEye || r.losJd < now) continue;
+                    if (c == 'E' && r.visibleEnds != (uint8_t)astro::Pass::End::Shadow) continue;
+                    openDome(r.norad, r.aosJd);
+                    break;
+                }
+            }
+        }
+        if (c == 'I') {
+            if (g_screen == Screen::VIEW) globeLeave();
+            g_detailFrom = Screen::HOME;
+            openDetail(25544);
+        }
         if (c == 'T') {  // Settings, for a screenshot
             if (g_screen == Screen::VIEW) globeLeave();
             goSettings();
@@ -335,8 +371,7 @@ void loop() {
                 break;
             }
             if (a == PassListAction::OPEN_DETAIL) {
-                g_detailFrom = Screen::HOME;
-                openDetail(passListChosen());
+                openDome(passListChosen(), passListChosenAos());
                 break;
             }
         }
@@ -360,6 +395,7 @@ void loop() {
             const DetailAction a = detailHandleTouch(tx, ty);
             if (a == DetailAction::BACK) {
                 if (g_detailFrom == Screen::SEARCH) openSearch();
+                else if (g_detailFrom == Screen::DOME) openDome(g_domeNorad, g_domeAos);
                 else goHome();
                 break;
             }
@@ -370,6 +406,17 @@ void loop() {
         }
         detailTick();
         break;
+
+    case Screen::DOME: {
+        const SkyDomeAction a = skyDomeLoop();
+        if (a == SkyDomeAction::BACK) {
+            goHome();
+        } else if (a == SkyDomeAction::OPEN_DETAILS) {
+            g_detailFrom = Screen::DOME;
+            openDetail(skyDomeNorad());
+        }
+        break;
+    }
 
     case Screen::VIEW:
         if (globeLoop() == GlobeAction::BACK) {
