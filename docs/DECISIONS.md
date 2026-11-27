@@ -3,6 +3,36 @@
 Judgement calls made while building Overpass, newest first (DESIGN.md section 12: pick the
 simpler option, note it here, carry on).
 
+## 2026-11-27: The sky (lib/sky): stars wait on a licence; lines carry their own stars; planets fitted to Horizons
+- **No star catalogue yet.** None of the brief's candidates is clearly fit for a commercial app
+  (docs/LICENSES.md, "Sky"): Hipparcos and Tycho-2 are CC BY-NC (ESA licenses commercial use
+  on request), HEASARC says the Yale BSC5's copyright may still be Yale's and offers it for
+  research only, and the best fit, the IAU WGSN's Naked Eye Catalogue, is an extract of SIMBAD
+  with no licence on the file. Per the brief (stop rather than guess) lib/sky ships an empty
+  star table, and tools/gen_stars.py (reading the NEC) writes the real one only with
+  --licence-cleared. Cut to V 6.0 that would be 5,012 stars in 41 KB (8 bytes each: an int16
+  J2000 unit vector, V x 20, B-V x 50), 53 KB with the lines, inside DESIGN.md 9's 64 KB; the
+  tests for Sirius, Vega and Polaris pass against it and are skipped while the table is empty.
+- **Constellation lines carry their own end points** (757 int16 J2000 unit vectors and 743
+  index pairs, 11 KB) instead of indices into the star table, so they do not wait on the
+  catalogue. When there is one, the line stars are drawn by the stars; without it the renderer
+  can dot the end points (tools/render_sky.cpp does).
+- **J2000 to date by IAU 1976 precession** (22 arcminutes by 2026), folded into the one float
+  matrix a frame that turns every star into the observer's horizon frame. Nutation (under 20
+  arcseconds), aberration (20), proper motion (Arcturus about 1 arcminute since 2000) and
+  refraction are left out: a dome pixel is 16 arcminutes.
+- **Planets within an arcminute, 1900-2100.** Standish's elements alone leave Jupiter 10.6 and
+  Saturn 13.8 arcminutes out over 1900-2050 (22 by 2100). lib/sky/fit/fit_planets.py fits each
+  body's longitude, latitude and distance with a quadratic and up to 24 sine/cosine terms in
+  combinations of the mean anomalies (142 terms in all, float trigonometry on the device) to JPL
+  Horizons. Against Horizons' geocentric positions every 20 days 1900-2100: worst 0.18'
+  (Mercury), 0.46' (Venus), 0.56' (Mars), 0.88' (Jupiter), 0.81' (Saturn). Outside 1900-2100,
+  Standish's 3000 BC - 3000 AD tables without corrections. Magnitudes (Mallama and Hilton 2018)
+  agree with Horizons' to 0.002 (Saturn with its rings: 0.016); Mars is up to 0.13 off for want
+  of the formula's rotation and season terms.
+- **The dome's projection** avoids acos: zenith angle by a polynomial arctangent (A&S 4.4.49,
+  2e-8 rad), so a star costs a square root, a division and about 40 flops.
+
 ## 2026-11-27: CelesTrak's usage policy, followed; its licence still to be asked
 - celestrak.org/usage-policy.php (read 27 Nov 2026, updated 16 Nov) sets operational rules,
   not a licence: download data only when it's used and once per update (GP every 2 hours;
