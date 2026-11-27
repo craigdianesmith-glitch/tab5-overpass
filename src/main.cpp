@@ -16,6 +16,7 @@
 #include "app/Settings.h"
 #include "geocode.h"
 #include "location_screen.h"
+#include "data/Predictor.h"
 #include "net/NetTask.h"
 #include "overhead_shared_config.h"
 #include "overpass_config.h"
@@ -229,6 +230,7 @@ void setup() {
     // the WiFi screen is about to start.
     AppState::setUiOwnsWifi(!haveCredentials);
     net::start();
+    predictor::start();
 
     if (haveCredentials) {
         goHome();

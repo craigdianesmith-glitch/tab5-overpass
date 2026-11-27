@@ -7,6 +7,7 @@
 #include <time.h>
 
 #include "app/AppState.h"
+#include "data/Catalogue.h"
 #include "overpass_config.h"
 #include "wifi_link.h"
 
@@ -81,6 +82,11 @@ void netTask(void *) {
             Serial.println("[time] NTP sync overdue - asking again");
             sntp_restart();
             lastForcedSync = millis();
+        }
+
+        // The orbital elements, once a day (data/Catalogue.cpp keeps CelesTrak's limits).
+        if (AppState::timeSynced() && !AppState::uiOwnsWifi()) {
+            catalogue::fetchIfDue();
         }
 
         vTaskDelay(pdMS_TO_TICKS(1000));

@@ -1,0 +1,122 @@
+#include "data/Catalogue.h"
+
+#include <HTTPClient.h>
+#include <LittleFS.h>
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+
+#include "overpass_config.h"
+#include "wifi_link.h"
+
+namespace catalogue {
+namespace {
+
+constexpr const char *kUrl = "https://celestrak.org/NORAD/elements/gp.php?GROUP=visual&FORMAT=csv";
+constexpr const char *kCsvPath = "/gp_visual.csv";
+constexpr const char *kMetaPath = "/gp_visual.meta";
+constexpr time_t kRefreshSeconds = 24 * 3600;  // CelesTrak asks for no more than this
+constexpr uint32_t kBackoffMinMs = 60 * 1000;
+constexpr uint32_t kBackoffMaxMs = 6 * 3600 * 1000;
+
+volatile uint32_t g_version = 0;
+uint32_t g_backoffMs = kBackoffMinMs;
+uint32_t g_lastTryMs = 0;
+bool g_tried = false;
+
+time_t cachedAt() {
+    File f = LittleFS.open(kMetaPath, "r");
+    if (!f) return 0;
+    const time_t t = (time_t)f.readString().toInt();
+    f.close();
+    return t;
+}
+
+// A plausible copy: CelesTrak's header and at least one data line of 17 fields.
+bool looksRight(const String &csv) {
+    if (!csv.startsWith("OBJECT_NAME,OBJECT_ID,EPOCH,")) return false;
+    const int nl = csv.indexOf('\n');
+    if (nl < 0 || nl + 1 >= (int)csv.length()) return false;
+    int commas = 0;
+    for (int i = nl + 1; i < (int)csv.length() && csv[i] != '\n'; ++i) commas += csv[i] == ',';
+    return commas == 16;
+}
+
+bool save(const String &csv, time_t now) {
+    // Written aside, then renamed over the old copy, so a power cut never leaves half a file.
+    File f = LittleFS.open("/gp_visual.tmp", "w");
+    if (!f) return false;
+    const size_t wrote = f.print(csv);
+    f.close();
+    if (wrote != csv.length()) return false;
+    LittleFS.remove(kCsvPath);
+    if (!LittleFS.rename("/gp_visual.tmp", kCsvPath)) return false;
+    File m = LittleFS.open(kMetaPath, "w");
+    if (!m) return false;
+    m.print((long long)now);
+    m.close();
+    return true;
+}
+
+}  // namespace
+
+bool loadCache(String &csv, time_t &fetchedAt) {
+    File f = LittleFS.open(kCsvPath, "r");
+    if (!f) return false;
+    csv = f.readString();
+    f.close();
+    fetchedAt = cachedAt();
+    return looksRight(csv);
+}
+
+uint32_t version() { return g_version; }
+
+bool fetchIfDue() {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    const time_t now = time(nullptr);
+    if (now < 1700000000) return false;  // the clock isn't set yet
+    const time_t at = cachedAt();
+    if (at > 0 && now - at < kRefreshSeconds && now >= at) return false;
+    if (g_tried && millis() - g_lastTryMs < g_backoffMs) return false;
+    g_tried = true;
+    g_lastTryMs = millis();
+
+    WiFiClientSecure tls;
+    // As overhead: no certificate store on the device. The data is public and checked for
+    // shape before it replaces the cache.
+    tls.setInsecure();
+    HTTPClient http;
+    http.setTimeout(15000);
+    http.setUserAgent(OVERPASS_USER_AGENT);
+    bool saved = false;
+    {
+        wifiwatch::RadioTurn turn;
+        if (http.begin(tls, kUrl)) {
+            const uint32_t t0 = millis();
+            const int code = http.GET();
+            if (code == HTTP_CODE_OK) {
+                const String csv = http.getString();
+                if (looksRight(csv) && save(csv, now)) {
+                    saved = true;
+                    Serial.printf("[elements] fetched %u bytes in %u ms\n", (unsigned)csv.length(), (unsigned)(millis() - t0));
+                } else {
+                    Serial.printf("[elements] fetched %u bytes but they don't look like CelesTrak's CSV\n", (unsigned)csv.length());
+                }
+            } else {
+                Serial.printf("[elements] fetch failed: HTTP %d\n", code);
+            }
+            http.end();
+        } else {
+            Serial.println("[elements] fetch failed: couldn't start the request");
+        }
+    }
+    if (saved) {
+        g_backoffMs = kBackoffMinMs;
+        g_version = g_version + 1;
+    } else {
+        g_backoffMs = std::min(g_backoffMs * 2, kBackoffMaxMs);
+        Serial.printf("[elements] trying again in %u s\n", (unsigned)(g_backoffMs / 1000));
+    }
+    return saved;
+}
+
+}  // namespace catalogue
