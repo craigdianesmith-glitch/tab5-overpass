@@ -104,21 +104,14 @@ void drawLine(const Canvas& cv, float x0, float y0, float x1, float y1, uint16_t
         dy = -dy;
     }
     const float slope = dy / dx;
-    const float hw = 0.5f * width * std::sqrt(1 + slope * slope);
-    const int i0 = (int)std::ceil(x0 - 0.5f), i1 = (int)std::ceil(x1 - 0.5f);
-    for (int i = i0; i < i1; ++i) {
-        const float yc = y0 + slope * (i + 0.5f - x0);
-        const float top = yc - hw, bot = yc + hw;
-        const int j0 = (int)std::floor(top), j1 = (int)std::floor(bot);
-        for (int j = j0; j <= j1; ++j) {
-            const float cov = std::min(bot, (float)(j + 1)) - std::max(top, (float)j);
-            if (cov <= 0) continue;
-            if (steep)
-                cv.blend(j, i, c, cov * alpha);
-            else
-                cv.blend(i, j, c, cov * alpha);
-        }
-    }
+    kernels::LineSpan l;
+    l.px = cv.px, l.stride = cv.stride, l.w = cv.w, l.h = cv.h;
+    l.i0 = (int)std::ceil(x0 - 0.5f), l.i1 = (int)std::ceil(x1 - 0.5f);
+    l.y0 = y0, l.xoff = 0.5f - x0, l.slope = slope;
+    l.hw = 0.5f * width * std::sqrt(1 + slope * slope);
+    l.alpha32 = alpha * 32.0f;
+    l.colour = c, l.swap = cv.swap, l.steep = steep;
+    kernels::lineSpan(l);  // the pixels (in assembly on the P4)
 }
 
 // A filled circle (ring = false) or a ring of the given width, antialiased.

@@ -63,17 +63,36 @@ void expandRow565(const int32_t* r, const int32_t* g, const int32_t* b, int S, i
 // n pixels of v (already in the frame's byte order).
 void fill565(uint16_t* dst, int n, uint16_t v);
 
-// The C versions of the four above, always: on the P4 with -DGLOBE_PIE the four above are
+// The pixels of an antialiased line (globe.cpp's drawLine, after its clipping and set-up),
+// along its major axis: for each i in [i0, i1) the line's centre is yc = y0 + slope (i + xoff)
+// (one fma) across it, and each pixel j from floor(yc - hw) to floor(yc + hw) is blended with
+// colour by its covered length cov: a = (int)(cov alpha32 + 0.5) 32nds, a >= 32 the colour
+// itself. steep: i is the row and j the column, else the other way round. Pixels off the frame
+// are left alone. Frames of more than 2^24 pixels a side are not supported.
+struct LineSpan {
+    uint16_t* px;
+    int stride, w, h;  // in pixels
+    int i0, i1;
+    float y0, xoff, slope, hw, alpha32;
+    uint16_t colour;  // RGB565, not byte-swapped
+    bool swap;        // the frame keeps pixels high byte first
+    bool steep;
+};
+void lineSpan(const LineSpan& l);
+
+// The C versions of the five above, always: on the P4 with -DGLOBE_PIE the five above are
 // assembly - lerpColumns, expandRow565 and fill565 in PIE (globe_kernels_pie.S) wherever the
-// alignment allows, shadeSpan in scalar floating point (globe_kernels_fpu.S) - and these are
-// the reference it is checked against (tools/globe_pie_check); elsewhere the four above are these.
+// alignment allows, shadeSpan and lineSpan in scalar floating point (globe_kernels_fpu.S) - and
+// these are the reference it is checked against (tools/globe_pie_check); elsewhere the five
+// above are these.
 void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b);
 void lerpColumnsC(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out);
 void expandRow565C(const int32_t* r, const int32_t* g, const int32_t* b, int S, int bxa, int bxb, int width,
                    const int32_t th[8], bool swap, uint16_t* row);
 void fill565C(uint16_t* dst, int n, uint16_t v);
+void lineSpanC(const LineSpan& l);
 
-// With -DGLOBE_PIE: false sends all four to the C (a switch for checking the device's output;
+// With -DGLOBE_PIE: false sends all five to the C (a switch for checking the device's output;
 // on by default). Without GLOBE_PIE it changes nothing.
 extern bool usePie;
 

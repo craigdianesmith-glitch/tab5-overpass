@@ -219,6 +219,25 @@ void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int
     shadeK(K, 0.0f, n, r, g, b);
 }
 
+void lineSpanC(const LineSpan& l) {
+    auto enc = [&l](uint16_t v) { return l.swap ? (uint16_t)((v >> 8) | (v << 8)) : v; };
+    for (int i = l.i0; i < l.i1; ++i) {
+        const float yc = fma_(l.slope, (float)i + l.xoff, l.y0);
+        const float top = yc - l.hw, bot = yc + l.hw;
+        const int j0 = (int)std::floor(top), j1 = (int)std::floor(bot);
+        for (int j = j0; j <= j1; ++j) {
+            const float cov = std::fmin(bot, (float)(j + 1)) - std::fmax(top, (float)j);
+            if (!(cov > 0)) continue;
+            const uint32_t a = (uint32_t)fma_(cov, l.alpha32, 0.5f);
+            if (a == 0) continue;
+            const int x = l.steep ? j : i, y = l.steep ? i : j;
+            if ((unsigned)x >= (unsigned)l.w || (unsigned)y >= (unsigned)l.h) continue;
+            uint16_t& p = l.px[(size_t)y * l.stride + x];
+            p = a >= 32 ? enc(l.colour) : enc(blend565(enc(p), l.colour, a));
+        }
+    }
+}
+
 void lerpColumnsC(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out) {
     for (int i = 0; i < n; ++i) out[i] = ((int32_t)top[i] << 8) + (bot[i] - top[i]) * fy;
 }
@@ -280,6 +299,7 @@ void globe_lerp8_pie(const int16_t* top, const int16_t* bot, int fy, int octs, i
 void globe_fill8_pie(uint16_t* dst, int octs, uint32_t vv);
 // globe_kernels_fpu.S
 void globe_shade_fpu(const globe::kernels::ShadeK* K, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0);
+void globe_line_fpu(const globe::kernels::LineSpan* l);
 }
 namespace globe {
 namespace kernels {
@@ -302,6 +322,20 @@ void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int1
         globe_shade_fpu(&K, 1, tr, tg, tb, (float)(n - 1 - j));
         r[n - 1] = tr[j], g[n - 1] = tg[j], b[n - 1] = tb[j];
     }
+}
+
+// LineSpan as globe_line_fpu reads it.
+static_assert(sizeof(void*) != 4 || (offsetof(LineSpan, stride) == 4 && offsetof(LineSpan, i0) == 16 &&
+                                     offsetof(LineSpan, y0) == 24 && offsetof(LineSpan, alpha32) == 40 &&
+                                     offsetof(LineSpan, colour) == 44 && offsetof(LineSpan, swap) == 46 &&
+                                     offsetof(LineSpan, steep) == 47),
+              "LineSpan as globe_kernels_fpu.S reads it");
+
+void lineSpan(const LineSpan& l) {
+    if (usePie)
+        globe_line_fpu(&l);
+    else
+        lineSpanC(l);
 }
 
 // Sixteen-byte stores from the first aligned pixel; the C either side.
@@ -379,6 +413,7 @@ void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int1
     shadeSpanC(p, u0, du, n, r, g, b);
 }
 void fill565(uint16_t* p, int n, uint16_t v) { fill565C(p, n, v); }
+void lineSpan(const LineSpan& l) { lineSpanC(l); }
 void lerpColumns(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out) {
     lerpColumnsC(top, bot, fy, n, out);
 }
