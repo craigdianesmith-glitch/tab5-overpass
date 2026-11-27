@@ -11,6 +11,7 @@
 #include "app/AppState.h"
 #include "data/Catalogue.h"
 #include "globe.h"
+#include "globe_kernels.h"
 #include "globe_scene.h"
 #include "satellite.h"
 #include "screen.h"
@@ -313,6 +314,35 @@ void globeLeave() {
     g_pushing = false;
     g_sat.reset();
     // The other screens draw the whole canvas again (screen::clear) as they open.
+}
+
+void globePieCheck() {
+    if (!g_sat || !g_bufs[0] || !g_bufs[1]) return;
+    if (g_pushing) {
+        screen::pushBandWait();
+        g_pushing = false;
+    }
+    globe::buildScene(*g_sat, g_home, g_simJd, *g_scene);
+    uint32_t us[2];
+    for (int k = 0; k < 2; ++k) {
+        globe::kernels::usePie = k == 0;
+        g_frame = {g_bufs[k], W, H, W, true};
+        g_frameStyle = &g_style;
+        const uint32_t t0 = micros();
+        xSemaphoreGive(g_go);
+        for (int b = 0; b < BANDS; b += 2)
+            globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, (b + 1) * BAND, g_frameStyle, g_scratch1);
+        xSemaphoreTake(g_done, portMAX_DELAY);
+        us[k] = micros() - t0;
+    }
+    globe::kernels::usePie = true;
+    uint32_t differ = 0;
+    for (size_t i = 0; i < (size_t)W * H; ++i) differ += g_bufs[0][i] != g_bufs[1][i];
+    Serial.printf("[globe] PIE check (%s): %u of %u pixels differ; Earth %u us with PIE, %u us in C\n",
+                  g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase", (unsigned)differ, (unsigned)(W * H),
+                  (unsigned)us[0], (unsigned)us[1]);
+    g_shown = -1;
+    g_redraw = true;
 }
 
 void globeCopyToCanvas() {

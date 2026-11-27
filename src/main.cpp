@@ -185,6 +185,7 @@ void serialCommands() {
                 if (g_screen == Screen::VIEW) globeSet(c == 'O' ? 1 : 0, c == 'O' ? 2 : 0);
             }
         }
+        if (c == 'K' && g_screen == Screen::VIEW) globePieCheck();
         if (c == 'P') {
             Serial.println("[predict] run asked for (##P)");
             predictor::requestRun();
