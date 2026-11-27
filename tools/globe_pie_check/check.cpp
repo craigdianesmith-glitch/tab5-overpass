@@ -6,6 +6,10 @@
 //   check rows [seed [reps]]  random rows (reps per width, 24 by default): every width 0..1280, both S, both byte orders, odd
 //                           starts and alignments, values from real to extreme
 //   check lerp [seed]       lerpColumns likewise
+//   check shade [seed [spans]]  shadeSpan (globe_kernels_fpu.S) against shadeSpanC: random
+//                           cameras, rows, colours and light, spans of 0..322 rays at any
+//                           alignment, outputs and their guards compared
+//   check fill [seed]       fill565 against fill565C: every length to 1292, every alignment
 //   check frames            whole frames of both views, PIE on and off
 //   check bench WHAT REPS PIE   for instruction counts (run.sh COUNT=1): WHAT is expand4,
 //                           expand2, lerp (a row), or sat, chase, sat2 (S = 2): the Earth of a
@@ -13,6 +17,7 @@
 //
 // Exits 0 only if nothing differs.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -188,6 +193,124 @@ int checkLerp() {
     return bad == 0 ? 0 : 1;
 }
 
+// --- Spans of rays ----------------------------------------------------------------------------
+float frand(float lo, float hi) { return lo + (hi - lo) * (float)(rnd() >> 8) * (1.0f / 16777216.0f); }
+Vec3f unitRand() {
+    for (;;) {
+        const Vec3f v = {frand(-1, 1), frand(-1, 1), frand(-1, 1)};
+        const float l = length(v);
+        if (l > 0.1f && l <= 1) return v * (1.0f / l);
+    }
+}
+
+// A camera and a row as EarthPass sets them up (globe.cpp), from random but plausible values:
+// the eye 1.0005 to 12 radii out, any orientation, any row of a 1280-wide frame or beyond,
+// random colours and light. mode 1 makes the colours and constants anything within a range
+// the renderer never uses, so that no sum is checked only where it happens to be tame.
+kernels::ShadeParams randomParams(int mode, float& u0, float& du, int& n) {
+    kernels::ShadeParams p;
+    const float r = (rnd() & 1) ? frand(1.0005f, 1.2f) : frand(1.0005f, 12.0f);
+    const Vec3f eye = unitRand() * r;
+    Vec3f fwd = (rnd() & 3) ? normalize(eye * -1.0f + unitRand() * frand(0, 1.2f)) : unitRand();
+    Vec3f up = normalize(cross(cross(fwd, unitRand()), fwd));
+    if (!(length(up) > 0.5f)) up = normalize(cross(fwd, Vec3f{0.3f, 0.5f, 0.8f}));
+    const Vec3f right = cross(fwd, up);
+    const float focal = frand(80, 2000), inv2F = 0.5f / focal;
+    const float rg = std::min(frand(1.005f, 1.05f), 0.5f * (1.0f + r));
+    p.E = eye;
+    p.K1 = dot(eye, eye) - 1.0f;
+    p.invGlow = 1.0f / (rg * rg - 1.0f);
+    p.right2 = right * 2.0f;
+    p.fwd = fwd;
+    p.eR = dot(eye, p.right2);
+    p.eF = dot(eye, fwd);
+    p.sun = unitRand();
+    p.satDir = unitRand();
+    p.cosFoot = (rnd() & 3) ? 1.0f / r : (rnd() & 1) ? 2.0f : frand(-1, 1);
+    p.tw = std::sin(frand(0.5f, 12) * 0.0174533f);
+    p.invTw = 0.5f / std::max(p.tw, 1e-4f);
+    p.landScale = (rnd() & 7) ? 1.0f / 65536.0f : 0.0f;
+    const float cmax = mode ? 200.0f : 1.0f;
+    auto steps = [&]() {
+        return kernels::Steps{frand(0, 31) * cmax, frand(0, 63) * cmax, frand(0, 31) * cmax};
+    };
+    auto diff = [&]() {
+        return kernels::Steps{frand(-31, 31) * cmax, frand(-63, 63) * cmax, frand(-31, 31) * cmax};
+    };
+    p.nO = steps(), p.dN = diff(), p.dO = steps(), p.dD = diff();
+    p.atm = steps(), p.space = steps(), p.footAdd = steps();
+    if (mode) p.landScale *= frand(0.5f, 3), p.invGlow *= frand(-3, 3), p.tw = frand(-0.5f, 0.5f), p.invTw = frand(-50, 50);
+    const float y = frand(-400, 1100), cy = 360;
+    const float v = (cy - y) * inv2F;
+    p.v2 = v * v;
+    p.A = fwd * (1.0f - p.v2) + up * (2.0f * v);
+    p.eA = dot(p.E, p.A);
+    const int S = (rnd() & 1) ? 4 : 2;
+    n = (rnd() & 3) ? range(0, 1280 / S + 2) : range(0, 5);
+    u0 = (frand(-200, 1480) - 640) * inv2F;
+    du = S * inv2F;
+    return p;
+}
+
+int checkShade(int spans) {
+    constexpr int kMax = 1280 / 2 + 2, G = 8;
+    static int16_t ref[3][kMax + 2 * G], got[3][kMax + 2 * G];
+    long rays = 0, bad = 0, badSpans = 0, earth = 0;
+    for (int sp = 0; sp < spans; ++sp) {
+        float u0, du;
+        int n;
+        const kernels::ShadeParams p = randomParams(sp % 5 == 4, u0, du, n);
+        const int off = range(0, 3);  // any 2-byte alignment
+        for (int c = 0; c < 3; ++c)
+            for (int i = 0; i < kMax + 2 * G; ++i) ref[c][i] = got[c][i] = (int16_t)rnd();
+        kernels::shadeSpanC(p, u0, du, n, ref[0] + G + off, ref[1] + G + off, ref[2] + G + off);
+        kernels::usePie = true;
+        kernels::shadeSpan(p, u0, du, n, got[0] + G + off, got[1] + G + off, got[2] + G + off);
+        rays += n;
+        long d = 0;
+        for (int c = 0; c < 3; ++c)
+            for (int i = 0; i < kMax + 2 * G; ++i) d += ref[c][i] != got[c][i];
+        for (int i = 0; i < n; ++i) earth += ref[0][G + off + i] != (int16_t)(int)std::fmin(p.space.r * 64, 31 * 64);
+        if (d) {
+            if (badSpans < 10) {
+                int first = -1;
+                for (int i = 0; i < kMax + 2 * G && first < 0; ++i)
+                    for (int c = 0; c < 3; ++c)
+                        if (ref[c][i] != got[c][i]) first = i - G - off;
+                printf("MISMATCH span %d n=%d: %ld values, first at ray %d (C %d %d %d, asm %d %d %d)\n", sp, n, d, first,
+                       ref[0][G + off + first], ref[1][G + off + first], ref[2][G + off + first],
+                       got[0][G + off + first], got[1][G + off + first], got[2][G + off + first]);
+            }
+            ++badSpans, bad += d;
+        }
+    }
+    printf("shade: %d spans, %ld rays (%ld not plain space): %ld spans, %ld values differ\n", spans, rays, earth,
+           badSpans, bad);
+    return badSpans == 0 ? 0 : 1;
+}
+
+int checkFill() {
+    constexpr int kMax = 1300, G = 16;
+    alignas(16) static uint16_t ref[kMax + 2 * G], got[kMax + 2 * G];
+    long calls = 0, px = 0, bad = 0;
+    for (int n = 0; n <= kMax - 8; ++n) {
+        for (int rep = 0; rep < 8; ++rep) {
+            const int off = rep < 8 ? rep : range(0, 7);
+            const uint16_t v = (uint16_t)rnd();
+            for (int i = 0; i < kMax + 2 * G; ++i) ref[i] = got[i] = (uint16_t)rnd();
+            kernels::fill565C(ref + G + off, n, v);
+            kernels::fill565(got + G + off, n, v);
+            ++calls, px += n;
+            if (memcmp(ref, got, sizeof ref) != 0) {
+                if (bad < 10) printf("MISMATCH fill n=%d offset %d\n", n, off);
+                ++bad;
+            }
+        }
+    }
+    printf("fill: %ld calls, %ld pixels: %ld differ\n", calls, px, bad);
+    return bad == 0 ? 0 : 1;
+}
+
 // --- Whole frames -----------------------------------------------------------------------------
 const char* kIss =
     "ISS (ZARYA),1998-067A,2026-11-27T03:17:57.838272,15.49629659,.00073816,51.6313,213.6849,69.8495,290.3287,0,U,"
@@ -335,8 +458,10 @@ int main(int argc, char** argv) {
     if (argc > 2 && strcmp(what, "bench")) g_seed = (uint32_t)strtoul(argv[2], nullptr, 0) | 1;
     if (!strcmp(what, "rows")) return checkRows(argc > 3 ? std::max(4, atoi(argv[3])) : 24);
     if (!strcmp(what, "lerp")) return checkLerp();
+    if (!strcmp(what, "shade")) return checkShade(argc > 3 ? atoi(argv[3]) : 20000);
+    if (!strcmp(what, "fill")) return checkFill();
     if (!strcmp(what, "frames")) return checkFrames();
     if (!strcmp(what, "bench") && argc > 4) return bench(argv[2], atoi(argv[3]), atoi(argv[4]) != 0);
-    printf("check rows|lerp|frames [seed] | check bench WHAT REPS PIE\n");
+    printf("check rows|lerp|shade|fill|frames [seed] | check bench WHAT REPS PIE\n");
     return 2;
 }
