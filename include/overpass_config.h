@@ -21,6 +21,12 @@ constexpr float DEFAULT_MAX_MAGNITUDE = 3.0f;
 
 constexpr uint8_t DEFAULT_BRIGHTNESS_PCT = 80;
 
+// The sky until the user says (or the light-pollution map is in): Bortle 5, suburban.
+constexpr uint8_t DEFAULT_BORTLE = 5;
+// A satellite's standard magnitude when none is known: typical of CelesTrak's visual group
+// (its brightest objects), shown as approximate. Provisional: docs/DECISIONS.md.
+constexpr float TYPICAL_STD_MAG = 4.0f;
+
 // Boot waits this long for the WiFi, from when it is begun, as overhead does.
 constexpr uint32_t WIFI_BOOT_TIMEOUT_MS = 15000;
 // The net task's rejoin of a dropped link: first after this, doubling to the cap.

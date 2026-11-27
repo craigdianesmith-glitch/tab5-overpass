@@ -27,6 +27,13 @@ simpler option, note it here, carry on).
 - A satellite's standard magnitude comes from a curated, sourced list for the popular ones,
   else from its size (a grey sphere: -26.74 - 2.5 log10(albedo x area x phase / d^2)),
   marked approximate. Sizes from CelesTrak's SATCAT RCS wait on the licence question above.
+- Built 27 Nov: lib/astro gained the Moon (Astronomical Almanac low-precision series: within
+  0.1 degree of Meeus 47.a, lit fraction exact) and skyLimit()/extinction(); every visible pass
+  gets bestMargin and nakedEye. Settings has the class (- and +, default 5) and home lists the
+  naked-eye passes ("Show all": every sunlit pass in a dark sky). Until standard magnitudes are
+  sourced, every satellite but the ISS (-1.8) uses a typical 4.0 for CelesTrak's visual group,
+  shown with "~". Glasgow, Bortle 5, 48 hours: 249 naked-eye passes of 574 visible. On the
+  Tab5 the judgement adds 1.7 s (in float; 5.4 s in double, which doubled the search).
 
 ## 2026-11-27: Pass list highlights, provisional until brightness is known
 - CelesTrak's elements carry no brightness, so a pass's magnitude is known only for satellites

@@ -186,6 +186,14 @@ void serialCommands() {
             }
         }
         if (c == 'K' && g_screen == Screen::VIEW) globePieCheck();
+        if (c == 'T') {  // Settings, for a screenshot
+            if (g_screen == Screen::VIEW) globeLeave();
+            goSettings();
+        }
+        if (c == 'H') {  // home
+            if (g_screen == Screen::VIEW) globeLeave();
+            goHome();
+        }
         if (c == 'P') {
             Serial.println("[predict] run asked for (##P)");
             predictor::requestRun();

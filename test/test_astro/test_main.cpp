@@ -221,6 +221,65 @@ static void bad_csv_is_refused() {
     TEST_ASSERT_FALSE(why.empty());
 }
 
+
+// --- Moon and the naked eye -------------------------------------------------------------------
+
+static void moon_matches_meeus() {
+    // Meeus, Astronomical Algorithms, example 47.a (1992 Apr 12 0h TD): ecliptic longitude
+    // 133.162655, latitude -3.229126, distance 368,409.7 km; example 48.a: 0.679 lit. The
+    // low-precision series is good to about 0.3 degrees.
+    const double jd = 2448724.5;
+    const Vec3 m = moonPosition(jd);
+    const double t = (jd - 2451545.0) / 36525.0, eps = (23.439291 - 0.0130042 * t) * kDeg;
+    const double y = m.y * std::cos(eps) + m.z * std::sin(eps), z = -m.y * std::sin(eps) + m.z * std::cos(eps);
+    double lon = std::atan2(y, m.x) / kDeg;
+    if (lon < 0) lon += 360.0;
+    TEST_ASSERT_DOUBLE_WITHIN(0.3, 133.162655, lon);
+    TEST_ASSERT_DOUBLE_WITHIN(0.3, -3.229126, std::asin(z / norm(m)) / kDeg);
+    TEST_ASSERT_DOUBLE_WITHIN(1000.0, 368409.7, norm(m));
+    TEST_ASSERT_DOUBLE_WITHIN(0.01, 0.679, moonIlluminated(jd));
+}
+
+static void sky_limits() {
+    // Dark skies by class; twilight brightens every sky alike; the Moon matters under a dark
+    // sky, not a city's; extinction grows toward the horizon.
+    TEST_ASSERT_DOUBLE_WITHIN(1e-9, 7.6, skyLimit(1, -30, -10, 0));
+    TEST_ASSERT_DOUBLE_WITHIN(1e-9, 4.0, skyLimit(9, -30, -10, 0));
+    TEST_ASSERT_DOUBLE_WITHIN(1e-9, 3.0, skyLimit(1, -9, -10, 0));
+    TEST_ASSERT_DOUBLE_WITHIN(1e-9, 1.0, skyLimit(5, -3, -10, 0));
+    TEST_ASSERT_TRUE(skyLimit(1, -30, 60, 1) < 6.5);
+    TEST_ASSERT_DOUBLE_WITHIN(1e-9, 4.0, skyLimit(9, -30, 60, 1));
+    TEST_ASSERT_DOUBLE_WITHIN(1e-3, 0.0, extinction(90));
+    TEST_ASSERT_TRUE(extinction(10) > 1.0 && extinction(30) < 0.3);
+}
+
+static void naked_eye_judgement() {
+    // The invented test orbit's 16:33 twilight pass (highest 26 degrees): an ISS-bright object
+    // (-1.8) is a naked-eye sight even in a city (Bortle 9); one of magnitude 8 isn't, even in
+    // the darkest sky.
+    auto sat = Satellite::fromCsv(kTestStation);
+    const Observer o{55.8642, -4.2518, 40};
+    const double j0 = jdFromUnix(1795780800.0);
+    PassSettings set;
+    set.keepTrack = false;
+    set.bortle = 9;
+    set.stdMag = -1.8;
+    auto passes = findPasses(*sat, o, j0, j0 + 2.0, set);
+    const Pass* twilight = nullptr;
+    for (const auto& p : passes)
+        if (std::fabs(unixFromJd(p.aosJd) - 1795797199.6) < 5) twilight = &p;
+    TEST_ASSERT_NOT_NULL(twilight);
+    TEST_ASSERT_TRUE(twilight->visible && twilight->nakedEye && twilight->bestMargin > 1.0);
+    set.bortle = 1;
+    set.stdMag = 8.0;
+    passes = findPasses(*sat, o, j0, j0 + 2.0, set);
+    for (const auto& p : passes) TEST_ASSERT_FALSE(p.nakedEye);
+    // With no class given, no judgement is made.
+    set.bortle = 0;
+    passes = findPasses(*sat, o, j0, j0 + 2.0, set);
+    for (const auto& p : passes) TEST_ASSERT_TRUE(std::isnan(p.bestMargin));
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(sgp4_matches_vallado);
@@ -234,5 +293,8 @@ int main(int, char**) {
     RUN_TEST(passes_match_skyfield);
     RUN_TEST(fast_orbit_matches_sgp4);
     RUN_TEST(bad_csv_is_refused);
+    RUN_TEST(moon_matches_meeus);
+    RUN_TEST(sky_limits);
+    RUN_TEST(naked_eye_judgement);
     return UNITY_END();
 }

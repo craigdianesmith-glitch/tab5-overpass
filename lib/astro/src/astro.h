@@ -74,4 +74,22 @@ double phaseAngle(const Observer& o, double jd, Vec3 rTeme, Vec3 sun);
 // and the phase angle (a diffuse sphere). NAN when the standard magnitude is unknown (NAN).
 double magnitude(double stdMag, double rangeKm, double phase);
 
+// --- Moon -----------------------------------------------------------------------------------
+// The Moon's position (mean equator of date, km): the Astronomical Almanac's low-precision
+// series, about 0.3 degrees and 0.2% in distance.
+Vec3 moonPosition(double jd);
+// The fraction of its disc lit, 0 (new) to 1 (full).
+double moonIlluminated(double jd);
+
+// --- What the eye can see (DESIGN.md 6.5a) ----------------------------------------------------
+// The naked-eye limiting magnitude at the zenith for a sky of Bortle class 1 to 9 (John
+// Bortle's scale, 2001: the faint end of each class's range).
+double bortleLimit(int bortle);
+// The zenith limit there and then: the class's, made brighter by twilight (the Sun less than
+// 18 degrees down) and by the Moon (its phase and height, more so the darker the sky).
+double skyLimit(int bortle, double sunElDeg, double moonElDeg, double moonLit);
+// How much fainter a star looks at an elevation than at the zenith: extinction of 0.25
+// magnitudes per extra airmass (Kasten and Young's airmass).
+double extinction(double elDeg);
+
 }  // namespace astro

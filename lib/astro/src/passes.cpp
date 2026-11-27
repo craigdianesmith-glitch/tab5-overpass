@@ -221,6 +221,35 @@ double crossS(G g, float target, double a, double b, float ga, float gb) {
     return 0.5 * (a + b);
 }
 
+// Float twins of magnitude(), extinction() and skyLimit() (astro.cpp) for the search's inner
+// loop: in double on the Tab5 they doubled the whole search (pow and log10 in software).
+inline float magnitudeF(float stdMag, float rangeKm, float phase) {
+    const float f = sinf(phase) + (static_cast<float>(kPi) - phase) * cosf(phase);
+    if (std::isnan(stdMag) || f <= 1e-9f) return NAN;
+    return stdMag + 5.0f * log10f(rangeKm / 1000.0f) - 2.5f * log10f(f);
+}
+
+inline float extinctionF(float elDeg) {
+    if (elDeg < 0.5f) elDeg = 0.5f;
+    const float airmass = 1.0f / (sinf(elDeg * static_cast<float>(kDeg)) + 0.50572f * powf(elDeg + 6.07995f, -1.6364f));
+    return 0.25f * (airmass - 1.0f);
+}
+
+inline float skyLimitF(int bortle, float sunElDeg, float moonElDeg, float moonLit) {
+    const float dark = static_cast<float>(bortleLimit(bortle));
+    float limit = dark;
+    if (sunElDeg > -18.0f) {
+        const float twilight = sunElDeg >= -6.0f ? 1.0f : sunElDeg >= -12.0f ? 1.0f + (-6.0f - sunElDeg) * (4.0f / 6.0f)
+                                                                           : 5.0f + (-12.0f - sunElDeg) * (2.6f / 6.0f);
+        limit = std::min(limit, twilight);
+    }
+    if (moonElDeg > 0 && moonLit > 0) {
+        const float darkness = std::min(1.0f, std::max(0.0f, (dark - 4.0f) / 3.6f));
+        limit -= 1.5f * moonLit * sinf(moonElDeg * static_cast<float>(kDeg)) * darkness;
+    }
+    return limit;
+}
+
 bool litF(const Vec3f& r, const Vec3f& s) {
     const float along = r.x * s.x + r.y * s.y + r.z * s.z;
     if (along > 0) return true;
@@ -334,26 +363,41 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
                     const float sn = 1.0f / sqrtf(sunKm.x * sunKm.x + sunKm.y * sunKm.y + sunKm.z * sunKm.z);
                     const Vec3f sunDir{sunKm.x * sn, sunKm.y * sn, sunKm.z * sn};
                     auto sunEl = [&](double x) { return sky.elevation(sunKm, static_cast<float>(x)); };
+                    // The Moon too, fixed in space for the pass, for the naked-eye limit.
+                    const bool judge = set.bortle > 0 && !std::isnan(set.stdMag);
+                    Vec3f moonKm{};
+                    float moonLit = 0;
+                    if (judge) {
+                        const Vec3 m = moonPosition(p.maxJd);
+                        moonKm = {static_cast<float>(m.x), static_cast<float>(m.y), static_cast<float>(m.z)};
+                        moonLit = static_cast<float>(moonIlluminated(p.maxJd));
+                    }
                     // Above the minimum elevation from u0 to u1.
                     // (A pass already above it at the window's start, or still above it at the
                     // end, has no edge to find there.)
                     const float elAos = f.el(aos), elLos = f.el(los);
                     const double u0 = elAos >= minEl ? aos : crossS(elAt, minEl, aos, tMax, elAos, elM);
                     const double u1 = elLos >= minEl ? los : crossS(elAt, minEl, tMax, los, elM, elLos);
-                    auto seenAt = [&](double x, float* mag) {
+                    auto seenAt = [&](double x, float* mag, float* margin = nullptr) {
                         ++g_passStats.pointCalls;
                         Vec3f q;
                         if (!f.pos(x, q)) return false;
                         float rgX = 0;
-                        if (sky.elevation(q, static_cast<float>(x), &rgX) < minEl) return false;
-                        if (sunEl(x) > sunMax || !litF(q, sunDir)) return false;
+                        const float elX = sky.elevation(q, static_cast<float>(x), &rgX);
+                        if (elX < minEl) return false;
+                        const float sunX = sunEl(x);
+                        if (sunX > sunMax || !litF(q, sunDir)) return false;
                         if (mag) {
                             const Vec3f ob = sky.observerTeme(static_cast<float>(x));
                             const float tx = ob.x - q.x, ty = ob.y - q.y, tz = ob.z - q.z;
                             const float tn = sqrtf(tx * tx + ty * ty + tz * tz);
                             float c = (tx * sunDir.x + ty * sunDir.y + tz * sunDir.z) / tn;
                             c = c > 1 ? 1 : (c < -1 ? -1 : c);
-                            *mag = static_cast<float>(magnitude(set.stdMag, tn, std::acos(c)));
+                            *mag = magnitudeF(static_cast<float>(set.stdMag), tn, acosf(c));
+                            if (margin && judge && !std::isnan(*mag)) {
+                                const float moonEl = sky.elevation(moonKm, static_cast<float>(x));
+                                *margin = skyLimitF(set.bortle, sunX, moonEl, moonLit) - (*mag + extinctionF(elX));
+                            }
                         }
                         return true;
                     };
@@ -364,8 +408,9 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
                         bool prevSeen = false;
                         for (double x = u0;; x += 10.0) {
                             if (x > u1) x = u1;
-                            float m = NAN;
-                            const bool s = seenAt(x, &m);
+                            float m = NAN, margin = NAN;
+                            const bool s = seenAt(x, &m, &margin);
+                            if (!std::isnan(margin) && (std::isnan(p.bestMargin) || margin > p.bestMargin)) p.bestMargin = margin;
                             if (s) {
                                 if (first < 0) first = x > u0 && !prevSeen ? edgeS([&](double y) { return seenAt(y, nullptr); }, prev, x) : x;
                                 last = x;
@@ -379,6 +424,7 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
                         }
                         if (first >= 0) {
                             p.visible = true;
+                            p.nakedEye = !std::isnan(p.bestMargin) && p.bestMargin > 0;
                             p.visStartJd = jdAt(first);
                             p.visEndJd = jdAt(last);
                             if (f.pos(first, r)) { sky.lookAt(r, static_cast<float>(first), az, e2, rg); p.visStartAz = az; p.visStartEl = e2; }

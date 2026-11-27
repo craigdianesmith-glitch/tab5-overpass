@@ -24,9 +24,14 @@ struct Settings {
     float minElevationDeg;
     float twilightDeg;
     float maxMagnitude;
+
+    // The sky's Bortle class, 1 (darkest) to 9 (inner city): the naked-eye limit passes are
+    // judged against (docs/DECISIONS.md). Set by hand until the light-pollution map is in.
+    uint8_t bortle;
 };
 
 Settings loadSettings();
 void saveLocation(double lat, double lon, double altM, const String &label);
 void saveWifi(const String &ssid, const String &pass);
 void saveBrightness(uint8_t pct);
+void saveBortle(uint8_t bortle);

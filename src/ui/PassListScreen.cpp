@@ -28,9 +28,6 @@ constexpr int STATUS_Y = 690;
 
 // Favourites: always in the list (and, from M5, alerted): the ISS, Tiangong, Hubble.
 constexpr uint32_t kFavourites[] = {25544, 48274, 20580};
-// Until each satellite has a brightness (the facts file, M6), a pass of anything else makes
-// the highlights when it climbs this high (provisional: docs/DECISIONS.md).
-constexpr float kHighlightEl = 30.0f;
 
 time_t g_shownSecond = 0;
 uint32_t g_shownPasses = UINT32_MAX;
@@ -61,10 +58,10 @@ const char *compass(float az) {
 
 time_t unixOf(double jd) { return (time_t)llround(astro::unixFromJd(jd)); }
 
-String brightness(float mag) {
+String brightness(float mag, bool approx) {
     if (isnan(mag)) return "brightness unknown";
     char t[24];
-    snprintf(t, sizeof t, "mag %.1f", mag);
+    snprintf(t, sizeof t, "mag %s%.1f", approx ? "~" : "", mag);
     return t;
 }
 
@@ -84,7 +81,7 @@ void rebuildList(time_t now) {
     const double jdNow = astro::jdFromUnix((double)now);
     for (const auto &r : g_table->rows) {
         if (!r.visible || r.visEndJd < jdNow) continue;
-        if (!g_showAll && !isFavourite(r.norad) && r.maxEl < kHighlightEl) continue;
+        if (!g_showAll && !r.nakedEye) continue;
         g_list.push_back(&r);
     }
     const int pages = std::max(1, ((int)g_list.size() + ROWS - 1) / ROWS);
@@ -149,7 +146,7 @@ void drawCard(time_t now) {
     char line[160];
     snprintf(line, sizeof line, "%s %s  -  %s to %s  -  highest %.0f deg%s%s", timetext::date(start, zone).c_str(),
              timetext::clock(start, zone, false).c_str(), compass(next->visStartAz), compass(next->visEndAz), next->maxEl,
-             isnan(next->peakMag) ? "" : "  -  ", isnan(next->peakMag) ? "" : brightness(next->peakMag).c_str());
+             isnan(next->peakMag) ? "" : "  -  ", isnan(next->peakMag) ? "" : brightness(next->peakMag, next->magApprox).c_str());
     c.setTextDatum(TL_DATUM);
     c.setTextSize(3);
     c.setTextColor(theme::GREY);
@@ -164,12 +161,14 @@ void drawList(time_t now) {
     c.setTextDatum(TL_DATUM);
     c.setTextSize(2);
     c.setTextColor(theme::DIM);
-    c.drawString(g_showAll ? "EVERY VISIBLE PASS, NEXT 48 HOURS" : "HIGHLIGHTS, NEXT 48 HOURS", CARD_X + 4, HEAD_Y + 8);
+    c.drawString(g_showAll ? "EVERY SUNLIT PASS IN A DARK SKY, NEXT 48 HOURS"
+                           : "NAKED-EYE PASSES, NEXT 48 HOURS  (BORTLE " + String(AppState::settings().bortle) + ")",
+                 CARD_X + 4, HEAD_Y + 8);
     // The switch between highlights and every visible pass.
     c.fillRoundRect(SHOW_X, HEAD_Y, SHOW_W, SHOW_H, 6, theme::OFF);
     c.setTextDatum(MC_DATUM);
     c.setTextColor(theme::WHITE);
-    c.drawString(g_showAll ? "Highlights only" : "Show all", SHOW_X + SHOW_W / 2, HEAD_Y + SHOW_H / 2);
+    c.drawString(g_showAll ? "Naked eye only" : "Show all", SHOW_X + SHOW_W / 2, HEAD_Y + SHOW_H / 2);
     const int zone = zoneNow();
     const int first = g_page * ROWS;
     for (int i = 0; i < ROWS && first + i < (int)g_list.size(); ++i) {
@@ -191,7 +190,8 @@ void drawList(time_t now) {
         c.drawString(t, CARD_X + 720, y + ROW_H / 2);
         snprintf(t, sizeof t, "%.0f deg", r.maxEl);
         c.drawString(t, CARD_X + 880, y + ROW_H / 2);
-        c.drawString(isnan(r.peakMag) ? String("-") : String(r.peakMag, 1), CARD_X + 980, y + ROW_H / 2);
+        // "~" when the brightness rests on a typical standard magnitude, not the satellite's own.
+        c.drawString(isnan(r.peakMag) ? String("-") : (r.magApprox ? "~" : "") + String(r.peakMag, 1), CARD_X + 980, y + ROW_H / 2);
         c.setTextDatum(MR_DATUM);
         c.setTextColor(now >= start ? theme::ON : theme::DIM);
         c.drawString(now >= start ? String("up now") : inHowLong(now, start), CARD_X + CARD_W - 12, y + ROW_H / 2);

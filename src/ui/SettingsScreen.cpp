@@ -7,7 +7,9 @@
 
 #include "app/AppState.h"
 #include "app/Settings.h"
+#include "astro.h"
 #include "clock_zone.h"
+#include "data/Catalogue.h"
 #include "overpass_config.h"
 #include "screen.h"
 #include "ui/Theme.h"
@@ -31,6 +33,9 @@ constexpr int ZONE_LABEL_Y = 290, ZONE_Y = 316, ZONE_H = 160;
 constexpr int NAV_H = 90;
 constexpr int LOC_LABEL_Y = 84, LOC_Y = 110;
 constexpr int WIFI_LABEL_Y = 230, WIFI_Y = 256;
+// Then the sky (its Bortle class, with - and +), and the satellite data.
+constexpr int SKY_LABEL_Y = 376, SKY_Y = 402, SKY_H = 96, STEP_W = 80;
+constexpr int DATA_LABEL_Y = 530, DATA_Y = 556, DATA_H = 70, RETRY_W = 170;
 
 uint8_t g_brightness = DEFAULT_BRIGHTNESS_PCT;
 bool g_sliding = false;
@@ -95,6 +100,69 @@ void drawWifiRow() {
     drawNavButton(COL2_X, WIFI_Y, COL_W, NAV_H, "WiFi settings", detail);
 }
 
+// John Bortle's names for his classes (Sky & Telescope, 2001), shortened.
+const char *bortleName(int b) {
+    static const char *const names[9] = {"excellent dark site", "truly dark site", "rural sky",
+                                         "rural to suburban", "suburban sky", "bright suburban sky",
+                                         "suburban to urban", "city sky", "inner city"};
+    return names[std::min(std::max(b, 1), 9) - 1];
+}
+
+void drawSky() {
+    auto &c = screen::canvas();
+    const int b = AppState::settings().bortle;
+    c.fillRect(COL2_X, SKY_Y, COL_W, SKY_H, theme::BG);
+    c.fillRoundRect(COL2_X, SKY_Y, STEP_W, SKY_H, 8, b > 1 ? theme::BTN : theme::OFF);
+    c.fillRoundRect(COL2_X + COL_W - STEP_W, SKY_Y, STEP_W, SKY_H, 8, b < 9 ? theme::BTN : theme::OFF);
+    c.setFont(&fonts::Font0);
+    c.setTextDatum(MC_DATUM);
+    c.setTextSize(4);
+    c.setTextColor(b > 1 ? theme::WHITE : theme::DIM);
+    c.drawString("-", COL2_X + STEP_W / 2, SKY_Y + SKY_H / 2);
+    c.setTextColor(b < 9 ? theme::WHITE : theme::DIM);
+    c.drawString("+", COL2_X + COL_W - STEP_W / 2, SKY_Y + SKY_H / 2);
+    // Three lines between the - and + (376 px): the class, its name, the eye's limit.
+    c.setTextSize(3);
+    c.setTextColor(theme::WHITE);
+    c.drawString("Bortle " + String(b), COL2_X + COL_W / 2, SKY_Y + 22);
+    c.setTextSize(2);
+    c.setTextColor(theme::GREY);
+    c.drawString(bortleName(b), COL2_X + COL_W / 2, SKY_Y + 52);
+    char t[64];
+    snprintf(t, sizeof t, "naked eye to mag %.1f", astro::bortleLimit(b));
+    c.drawString(t, COL2_X + COL_W / 2, SKY_Y + 76);
+    screen::markDirty(COL2_X, SKY_Y, COL_W, SKY_H);
+}
+
+void drawData() {
+    auto &c = screen::canvas();
+    c.fillRect(COL2_X, DATA_Y, COL_W, DATA_H, theme::BG);
+    c.setFont(&fonts::Font0);
+    c.setTextDatum(ML_DATUM);
+    c.setTextSize(2);
+    const int refused = catalogue::refusedCode();
+    const time_t fetched = catalogue::fetchedAt(), now = time(nullptr);
+    if (refused) {
+        c.setTextColor(theme::AMBER);
+        c.drawString("CelesTrak answered " + String(refused) + ":", COL2_X, DATA_Y + 18);
+        c.drawString("updates stopped (its rules)", COL2_X, DATA_Y + 44);
+        c.fillRoundRect(COL2_X + COL_W - RETRY_W, DATA_Y + 6, RETRY_W, DATA_H - 12, 8, theme::BTN);
+        c.setTextDatum(MC_DATUM);
+        c.setTextColor(theme::WHITE);
+        c.drawString("Try again", COL2_X + COL_W - RETRY_W / 2, DATA_Y + DATA_H / 2);
+    } else {
+        c.setTextColor(theme::GREY);
+        if (fetched > 0 && now > 1700000000) {
+            const long h = (long)((now - fetched) / 3600);
+            c.drawString("From CelesTrak, " + (h < 1 ? String("under an hour") : String(h) + (h == 1 ? " hour" : " hours")) +
+                             " ago; once a day", COL2_X, DATA_Y + DATA_H / 2);
+        } else {
+            c.drawString("Not fetched yet: needs the WiFi and the clock", COL2_X, DATA_Y + DATA_H / 2);
+        }
+    }
+    screen::markDirty(COL2_X, DATA_Y, COL_W, DATA_H);
+}
+
 bool inSliderBand(int x, int y) {
     return inside(x, y, SLIDER_X - KNOB_R, SLIDER_Y - SLIDER_BAND_ABOVE, SLIDER_W + 2 * KNOB_R, SLIDER_BAND_H);
 }
@@ -123,6 +191,10 @@ void settingsDraw() {
     drawLocation();
     sectionLabel("NETWORK", COL2_X, WIFI_LABEL_Y);
     drawWifiRow();
+    sectionLabel("YOUR SKY", COL2_X, SKY_LABEL_Y);
+    drawSky();
+    sectionLabel("SATELLITE DATA", COL2_X, DATA_LABEL_Y);
+    drawData();
 
     screen::markAllDirty();
     screen::flush();
@@ -169,6 +241,23 @@ SettingsAction settingsHandleTouch(int x, int y, bool pressed, bool clicked) {
     }
     if (inside(x, y, COL2_X, WIFI_Y, COL_W, NAV_H)) {
         return SettingsAction::OPEN_WIFI;
+    }
+    // The sky's class, a step at a time; saved and the passes worked out again.
+    const int b = AppState::settings().bortle;
+    const int step = inside(x, y, COL2_X, SKY_Y, STEP_W, SKY_H) ? -1
+                   : inside(x, y, COL2_X + COL_W - STEP_W, SKY_Y, STEP_W, SKY_H) ? 1 : 0;
+    if (step != 0 && b + step >= 1 && b + step <= 9) {
+        AppState::setBortle((uint8_t)(b + step));
+        saveBortle((uint8_t)(b + step));
+        drawSky();
+        screen::flush();
+        return SettingsAction::NONE;
+    }
+    if (catalogue::refusedCode() && inside(x, y, COL2_X + COL_W - RETRY_W, DATA_Y, RETRY_W, DATA_H)) {
+        catalogue::clearRefusal();
+        drawData();
+        screen::flush();
+        return SettingsAction::NONE;
     }
     return SettingsAction::NONE;
 }

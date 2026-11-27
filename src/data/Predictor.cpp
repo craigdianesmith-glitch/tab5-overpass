@@ -11,6 +11,7 @@
 
 #include "app/AppState.h"
 #include "data/Catalogue.h"
+#include "overpass_config.h"
 #include "fast_orbit.h"
 #include "passes.h"
 #include "satellite.h"
@@ -36,6 +37,7 @@ void utc(double jd, char *out, size_t n) {
 void run(const String &csv, time_t fetchedAt) {
     const Location loc = AppState::location();
     const astro::Observer o{loc.lat, loc.lon, loc.altM};
+    const int bortle = AppState::settings().bortle;
     const time_t now = time(nullptr);
     const double j0 = astro::jdFromUnix((double)now), j1 = j0 + kWindowDays;
 
@@ -60,7 +62,7 @@ void run(const String &csv, time_t fetchedAt) {
     auto table = std::make_shared<PassTable>();
     table->computedAt = now;
     table->locationVersion = AppState::locationVersion();
-    int total = 0, visible = 0, stale = 0;
+    int total = 0, visible = 0, stale = 0, nakedEye = 0;
     uint32_t slowest = 0, slowestNorad = 0;
     for (const auto &s : sats) {
         // Elements more than 14 days old are left out (DESIGN.md 6.6).
@@ -69,7 +71,9 @@ void run(const String &csv, time_t fetchedAt) {
             continue;
         }
         astro::PassSettings set;
-        set.stdMag = s->norad() == kIss ? kIssStdMag : NAN;
+        const bool known = s->norad() == kIss;
+        set.stdMag = known ? kIssStdMag : TYPICAL_STD_MAG;
+        set.bortle = bortle;
         set.keepTrack = false;
         const uint32_t ts = millis();
         const auto passes = astro::findPasses(*s, o, j0, j1, set);
@@ -78,6 +82,7 @@ void run(const String &csv, time_t fetchedAt) {
         total += passes.size();
         for (const auto &p : passes) {
             visible += p.visible;
+            nakedEye += p.nakedEye;
             PassRow row{};
             row.norad = p.norad;
             strlcpy(row.name, s->name().c_str(), sizeof row.name);
@@ -92,7 +97,10 @@ void run(const String &csv, time_t fetchedAt) {
             row.visStartAz = p.visStartAz;
             row.visEndAz = p.visEndAz;
             row.peakMag = p.peakMag;
+            row.bestMargin = p.bestMargin;
             row.visible = p.visible;
+            row.nakedEye = p.nakedEye;
+            row.magApprox = !known;
             table->rows.push_back(row);
             if (s->norad() == kIss) {
                 char a[24], m[24], l[24];
@@ -118,8 +126,9 @@ void run(const String &csv, time_t fetchedAt) {
     AppState::setPasses(table);
     const uint32_t predictMs = millis() - t0;
     Serial.printf("[predict] %u satellites (%d unreadable, %d with old elements), elements %ld h old: %d passes, %d visible, "
-                  "in %u ms (+%u ms reading), slowest %u ms (%u)\n",
-                  (unsigned)sats.size(), skipped, stale, (long)((now - fetchedAt) / 3600), total, visible, (unsigned)predictMs,
+                  "%d naked-eye (Bortle %d), in %u ms (+%u ms reading), slowest %u ms (%u)\n",
+                  (unsigned)sats.size(), skipped, stale, (long)((now - fetchedAt) / 3600), total, visible, nakedEye, bortle,
+                  (unsigned)predictMs,
                   (unsigned)parseMs, (unsigned)slowest, (unsigned)slowestNorad);
     // Memory after each run, for soak tests: what's free now, the largest block, the least
     // ever free.
@@ -185,13 +194,14 @@ void benchmark(const String &csv) {
 }
 
 void predictorTask(void *) {
-    uint32_t doneCatalogue = UINT32_MAX, doneLocation = UINT32_MAX;
+    uint32_t doneCatalogue = UINT32_MAX, doneLocation = UINT32_MAX, doneFilters = UINT32_MAX;
     time_t doneAt = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(2000));
         if (!AppState::timeSynced()) continue;
         const time_t now = time(nullptr);
         const bool due = catalogue::version() != doneCatalogue || AppState::locationVersion() != doneLocation ||
+                         AppState::filtersVersion() != doneFilters ||
                          now - doneAt >= (time_t)kEverySeconds || g_runAsked;
         g_runAsked = false;
         if (!due) continue;
@@ -200,6 +210,7 @@ void predictorTask(void *) {
         if (!catalogue::loadCache(csv, fetchedAt)) continue;  // nothing fetched yet
         doneCatalogue = catalogue::version();
         doneLocation = AppState::locationVersion();
+        doneFilters = AppState::filtersVersion();
         doneAt = now;
         static bool benched = false;
         if (!benched) { benchmark(csv); benched = true; }

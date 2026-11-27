@@ -8,6 +8,7 @@ namespace {
 SemaphoreHandle_t g_mutex = nullptr;
 Settings g_settings;
 uint32_t g_locationVersion = 0;
+uint32_t g_filtersVersion = 0;
 bool g_uiOwnsWifi = false;
 bool g_timeSynced = false;
 time_t g_lastSync = 0;
@@ -66,6 +67,17 @@ void setPasses(std::shared_ptr<const PassTable> table) {
     Lock l;
     g_passes = std::move(table);
     g_passesVersion++;
+}
+
+void setBortle(uint8_t bortle) {
+    Lock l;
+    g_settings.bortle = bortle;
+    g_filtersVersion++;
+}
+
+uint32_t filtersVersion() {
+    Lock l;
+    return g_filtersVersion;
 }
 
 void setBrightness(uint8_t pct) {

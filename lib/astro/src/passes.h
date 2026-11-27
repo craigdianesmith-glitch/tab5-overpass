@@ -25,6 +25,11 @@ struct Pass {
     float visStartEl = 0, visEndEl = 0, visStartAz = 0, visEndAz = 0;
     float peakMag = NAN;                       // brightest while visible
     bool visible = false;
+    // Naked eye (settings.bortle set and the brightness known): how much brighter than the
+    // sky's limit it gets at its best moment, extinction and the limit then (twilight, Moon)
+    // allowed for; nakedEye when that's above zero.
+    float bestMargin = NAN;
+    bool nakedEye = false;
     std::vector<PassPoint> track;              // every 5 s from rise to set
 };
 
@@ -39,6 +44,7 @@ struct PassSettings {
     double minElevationDeg = 10.0;
     double sunMaxElevationDeg = -6.0;  // civil twilight; -9 and -12 for darker skies
     double stdMag = NAN;               // the satellite's standard magnitude, if known
+    int bortle = 0;                    // the sky's Bortle class 1-9 for the naked-eye margin; 0: none
     bool keepTrack = true;
 };
 

@@ -26,7 +26,10 @@ struct PassRow {
     char name[25];  // CelesTrak's names are 24 characters at most
     double aosJd, losJd, maxJd, visStartJd, visEndJd;
     float maxEl, aosAz, losAz, visStartAz, visEndAz, peakMag;
+    float bestMargin;     // how far past the naked-eye limit it gets (NAN unknown)
     bool visible;
+    bool nakedEye;        // brighter than the sky's limit at its best
+    bool magApprox;       // its brightness from a typical standard magnitude, not its own
 };
 
 // The predictor's latest run: every pass reaching the minimum elevation in the next 48 hours,
@@ -49,6 +52,9 @@ Location location();
 uint32_t locationVersion();
 void setLocation(const Location &loc);
 void setBrightness(uint8_t pct);
+// The sky's class; bumps filtersVersion(), so the predictor works the passes out again.
+void setBortle(uint8_t bortle);
+uint32_t filtersVersion();
 
 // The network the net task joins and rejoins; ssid empty for none.
 void credentials(String &ssid, String &pass);
