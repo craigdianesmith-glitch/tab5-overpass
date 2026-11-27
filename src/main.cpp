@@ -2,7 +2,7 @@
 //
 // Boot and the screen router. The boot order is overhead's setup() (TLS in
 // PSRAM, the C6's SDIO pins, M5.begin, the canvas, settings, WiFi begun
-// without blocking and waited on, the net task on core 0);
+// without blocking and waited on behind the splash, the net task on core 0);
 // the routing is overhead's pattern - one enum, each screen's free functions
 // returning an action - written small.
 #include <LittleFS.h>
@@ -22,6 +22,7 @@
 #include "screen.h"
 #include "ui/PassListScreen.h"
 #include "ui/SettingsScreen.h"
+#include "ui/Splash.h"
 #include "wifi_link.h"
 #include "wifi_screen.h"
 
@@ -202,15 +203,20 @@ void setup() {
     geocodeSetUserAgent(OVERPASS_USER_AGENT);
     wifiScreenSetSaver(onWifiSaved);
 
-    // The network is begun without blocking and waited on for up to the
-    // timeout. No log line names the network.
+    // The network is joined while the splash plays, and waited on after it
+    // for what is left of the timeout, the splash saying so. No log line names
+    // the network.
     WiFi.mode(WIFI_STA);
     wifiwatch::begin();
     uint32_t wifiStart = millis();
     if (haveCredentials) {
         WiFi.begin(s.wifiSsid.c_str(), s.wifiPass.c_str());
     }
+    splashPlay(haveCredentials ? wifiUp : nullptr);
     if (haveCredentials) {
+        if (!wifiUp()) {
+            splashStatus("Connecting to " + s.wifiSsid + "...");
+        }
         while (!wifiUp() && millis() - wifiStart < WIFI_BOOT_TIMEOUT_MS) {
             delay(100);
         }
@@ -229,6 +235,7 @@ void setup() {
     } else {
         openWifi(Screen::HOME, "Choose a WiFi network to get started");
     }
+    splashDone();
 }
 
 void loop() {
