@@ -237,6 +237,15 @@ Match overhead's visual language (fonts, colours, buttons). Dark theme with red-
 - Draw: **home marker**, satellite **sub-point**, **ground track** (−1 orbit … +1 orbit), **coverage footprint** circle (horizon circle at 0° elevation), day/night terminator (nice-to-have).
 - Animation follows the same simulation clock as the Sky Dome.
 
+### 7.4a Finding a satellite (added 27 Nov 2026, the user's request)
+- A search button on home (a lens, left of the settings cog): type part of a name or a
+  catalogue number on the keyboard; matches list above it (names starting with it, then
+  containing it, then catalogue numbers). With nothing typed it offers the ISS, Tiangong and
+  Hubble. A match opens its Detail screen, and from there "Satellite's view" (7.4), so any
+  satellite in the catalogue can be looked at from space, not only one making a pass.
+- 7.4's view is pannable (the user's words): drag to look around from the satellite,
+  pinch or a slider to pull back until the whole globe shows. Built M7, brought forward.
+
 ### 7.5 Settings (extend overhead's)
 - WiFi, location, timezone (reused).
 - Min elevation (5–30°), twilight threshold (−6/−9/−12°), max magnitude, favourites list.
