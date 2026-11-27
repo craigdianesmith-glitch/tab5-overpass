@@ -3,6 +3,18 @@
 Judgement calls made while building Overpass, newest first (DESIGN.md section 12: pick the
 simpler option, note it here, carry on).
 
+## 2026-11-27: Stars from the SAO Star Catalog (public domain)
+- Checked at the coordinator's request before asking anyone for permission: NASA's SKY2000
+  takes its bright stars' positions and V from Hipparcos and Tycho (ESA, non-commercial) and
+  states no rights; USNO's UCAC4 fills its bright stars from Hipparcos/Tycho-2; the SAO Star
+  Catalog (1966, sold by the US Government Printing Office with no copyright notice, NASA's
+  records "Public Use Permitted", J2000 edition by NASA's ADC and the USNO) is public domain
+  (docs/LICENSES.md, "Sky"). lib/sky/src/stars.inc is now SAO to V 6.0: 5,054 stars, 60 IAU
+  names, 41.9 KB; 53.4 KB with the constellation lines (budget 64 KB).
+- SAO has no B-V, so the tint comes from the spectral type (coarse; K and M as giants), and its
+  V is to 0.1 mag on the older Harvard scale. Fine for the dome and the globe's backdrop. The
+  NEC (better V, measured B-V) stays a possible upgrade if its compilers and CDS say yes.
+
 ## 2026-11-27: Facts pack: Wikidata compiled in, rocket bodies by their launch
 - The facts behind a tapped satellite (DESIGN.md 5.6, 7.3) come from Wikidata only (CC0,
   docs/LICENSES.md) and are compiled into the firmware (lib/facts, 32.6 KB) rather than a

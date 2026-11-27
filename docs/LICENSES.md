@@ -56,10 +56,40 @@ so nothing GPL or non-commercial goes in it.
 Checked 27 Nov 2026. The rule: nothing GPL, share-alike or non-commercial, since Overpass may be
 sold and later ported to iOS.
 
-### Stars: no catalogue is cleared yet, so the compiled-in table is EMPTY
-lib/sky/src/stars.inc holds no stars until the user settles which catalogue to use (questions
-below). Everything else in lib/sky works on an empty table; tools/gen_stars.py writes a real
-table into the repo only with --licence-cleared.
+### Stars: the SAO Star Catalog (public domain), 5,054 stars to V 6.0
+- **lib/sky/src/stars.inc** (tools/gen_stars.py) is from the **Smithsonian Astrophysical
+  Observatory Star Catalog** (SAO Staff 1966) in NASA's Astronomical Data Center J2000 edition
+  (CDS/ADC I/131A, 1991), read from the CDS mirror at the Harvard-Smithsonian CfA
+  (vizier.cfa.harvard.edu/ftp/cats/1/131A/). Checked 27 Nov 2026; why it is public domain:
+  - The 1966 catalogue was published as "Smithsonian Publication 4652 ... For sale by the
+    Superintendent of Documents, U.S. Government Printing Office", prepared under NASA grant
+    NSG-87-60 (NASA-CR-75430). NASA's scan of Part 3 (ntrs.nasa.gov/citations/19660017608) shows no
+    copyright notice in the front matter, and a US work published in 1966 without a notice
+    entered the public domain on publication (1909 Act). NASA's Technical Reports Server
+    records its copyright status as "Public Use Permitted" (GOV_PUBLIC_USE_PERMITTED). The
+    Smithsonian is a trust instrumentality rather than a federal agency, so the case rests on
+    the missing notice and NASA's determination, not on 17 USC 105.
+  - The machine-readable J2000 edition was made at NASA Goddard's ADC (documentation by N.G.
+    Roman and W.H. Warren Jr., NASA GSFC: ntrs.nasa.gov/citations/19910021722 and
+    19840015351, both "Public Use Permitted"); its J2000 positions and proper motions are by
+    C.A. Smith of the US Naval Observatory (a US government work). The 1979 conversion from
+    the original tape (T.A. Nagy, Systems and Applied Sciences Corporation, a contractor) is a
+    mechanical transcription, which adds no copyright.
+  - HEASARC's page for it (heasarc.gsfc.nasa.gov/W3Browse/catalog/sao.html) carries no
+    licensing restriction (unlike its BSC5P page, below), and data.gov lists it as a
+    usa.gov/government-works dataset. The catalogue's own sources (AGK2, Yale and Cape zones,
+    FK4, the Henry Draper Catalogue, Harvard photometry) are all pre-1966 and none is ESA's.
+  - Outside the US: a list of every star in a magnitude range, in RA order, has no original
+    selection or arrangement to attract copyright, and the EU's database right needs an EU
+    maker and lasts 15 years (the edition is from 1991).
+  - Credit (a courtesy): "Stars: Smithsonian Astrophysical Observatory Star Catalog (1966),
+    NASA Astronomical Data Center J2000 edition".
+- What it means for the data: V to 0.1 mag on the older Harvard scale (Sirius -1.6, Polaris
+  2.1), no B-V (the colour comes from the HD spectral type by a coarse table in gen_stars.py,
+  plus six composite-spectrum bright stars by hand), J2000 positions to about a second of arc.
+  Good for a sky chart; a better V and B-V would need one of the catalogues below.
+
+The candidates checked first, none of them clear for a commercial app:
 - **Yale Bright Star Catalogue, 5th revised ed.** (Hoffleit and Warren 1991; CDS V/50; NASA
   HEASARC "BSC5P"): **not clear.** HEASARC's own page
   (heasarc.gsfc.nasa.gov/W3Browse/catalog/bsc5p.html, "A Note on Licensing"): "The HEASARC
@@ -88,8 +118,7 @@ table into the repo only with --licence-cleared.
   endorsement by ESA". **Gaia** is the same (CC BY-NC 3.0 IGO, cosmos.esa.int/web/gaia-users/license).
 - **HYG** (CC BY-SA): excluded (share-alike). **USNO Bright Star Catalog** (Zacharias et al. 2022,
   AJ 164, 36): only 1,423 stars and astrometry only, so not enough on its own.
-- **The candidate tools/gen_stars.py reads: the IAU Working Group on Star Names' Naked Eye
-  Catalogue (NEC, DR1, May 2025)**, ase.exopla.net/index.php/Naked_Eye_Catalog, CSV at
+- **The IAU Working Group on Star Names' Naked Eye Catalogue (NEC, DR1, May 2025)**, ase.exopla.net/index.php/Naked_Eye_Catalog, CSV at
   exopla.net/wp-content/uploads/2025/05/NEC.csv: every object brighter than V 6.5 "extracted ...
   from the CDS database" (SIMBAD), with HIP, HR, J2000 position, V, B-V and the IAU names. The
   wiki's footer: "Content is available under Creative Commons Attribution unless otherwise
@@ -97,14 +126,28 @@ table into the repo only with --licence-cleared.
   intellectual property licensing ... belong to the public domain", and WGSN's own documentation
   is "CC BY normally, with a few exceptions that are CC0". Not cleared because the CSV itself
   carries no licence statement and it is an extract of SIMBAD, whose commercial terms depend on
-  the data's origin (above). Cut to V 6.0 it is 5,012 stars, 41 KB.
-- **To settle (the user):** (1) ask the WGSN (the NEC's compilers) to confirm NEC.csv is CC BY
-  4.0 for a paid app, and CDS whether a V/B-V/position extract of SIMBAD may ship in one; or
-  (2) ask ESA (data.licences@esa.int) for a commercial licence to Hipparcos (the best data: the
-  constellation lines below are drawn on Hipparcos stars); or (3) ask Yale about BSC5. Once one
-  is cleared, record it here and run tools/gen_stars.py --licence-cleared.
+  the data's origin (above). (Its better V and B-V could replace SAO's if the WGSN and CDS
+  confirm it may ship in a paid app.)
+- **SKY2000 Master Star Catalog, v5** (Myers, Sande, Miller, Warren and Tracewell, NASA GSFC
+  Flight Dynamics Division, 2006; CDS V/145, ReadMe at vizier.cfa.harvard.edu/ftp/cats/5/145/
+  ReadMe): **not clear.** The ReadMe and its description (sky2kv5r4.pdf) state no licence or
+  rights at all; HEASARC has no page for it (W3Browse sky2kv4/sky2kv5: 404). Its lineage is
+  partly contractor work (the SKYMAP Master Catalog's documentation is "Computer Sciences
+  Corporation, 554-FDD-89/001R3UD1"; Warren was a contractor, "ST Systems Corporation", in the
+  BSC5 ReadMe). And for the bright stars its data are ESA's: the source breakdown (notes.txt)
+  gives positions from the Hipparcos Main catalogue for 95,332 stars, Hipparcos Components
+  12,111 and Tycho 12,015, and Johnson V from Tycho for 265,641 (the rest mostly Mermilliod's
+  UBV compilation). A NASA compilation cannot relicense ESA's CC BY-NC data, so it brings
+  those terms along.
+- **USNO catalogues**: **UCAC4** (CDS I/322A, ReadMe at vizier.cfa.harvard.edu/ftp/cats/1/322A/
+  ReadMe) says "All bright stars not observed with the astrograph have been added to UCAC4 from
+  a set of Hipparcos and Tycho-2 stars", and "For bright stars the Bmag and Vmag columns contain
+  the Hipparcos/Tycho Bt and Vt": ESA's data again. The **USNO Bright Star Catalog** (Zacharias
+  et al. 2022, AJ 164, 36) is astrometry for 1,423 stars, built on the Hipparcos Intermediate
+  Astrometry Data, with no colours. No USNO bright-star list with magnitudes and colours was
+  found that stands free of Hipparcos/Tycho.
 - **Star names** (Sirius, Polaris ...): IAU WGSN names, facts in the public domain (exopla.net,
-  above); they come with whichever catalogue is chosen.
+  above), attached in tools/gen_stars.py by Henry Draper number (a hand list of 60).
 
 ### Constellation lines: d3-celestial, BSD 3-Clause (credit must ship)
 - **lib/sky/src/constellations.inc** (tools/gen_constellations.py) from d3-celestial
@@ -134,10 +177,10 @@ table into the repo only with --licence-cleared.
       IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH
       DAMAGE.
 
-- One thing to settle with the star question: the lines' 757 end points are star positions
-  d3-celestial took from XHIP (Anderson and Francis 2012, CDS V/137D, a Hipparcos compilation).
-  Positions are facts and d3-celestial distributes them under BSD; if that is not thought enough,
-  the chosen catalogue's own positions for the same stars can replace them (nearest match).
+- The lines' 757 end points are star positions d3-celestial took from XHIP (Anderson and
+  Francis 2012, CDS V/137D, a Hipparcos compilation). Positions are facts and d3-celestial
+  distributes them under BSD; if that is not thought enough, the SAO positions of the same stars
+  can replace them (nearest match, a change to tools/gen_constellations.py).
 - Stellarium's lines were not looked at (GPL). Constellation names and abbreviations: the IAU's
   (facts).
 
