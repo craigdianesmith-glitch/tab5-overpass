@@ -195,6 +195,7 @@ void serialCommands() {
         if (c == 'V' || c == 'O') {
             g_detailFrom = Screen::HOME;
             if (g_screen == Screen::VIEW) globeLeave();
+            if (g_screen == Screen::DOME) skyDomeLeave();
             openDetail(25544);
             if (g_screen == Screen::DETAIL) {
                 openView();
@@ -206,6 +207,7 @@ void serialCommands() {
         // shadow, ##I the ISS's details.
         if (c == 'D' || c == 'E') {
             if (g_screen == Screen::VIEW) globeLeave();
+            if (g_screen == Screen::DOME) skyDomeLeave();
             const auto table = AppState::passes();
             const double now = astro::jdFromUnix((double)time(nullptr));
             if (table) {
@@ -219,15 +221,18 @@ void serialCommands() {
         }
         if (c == 'I') {
             if (g_screen == Screen::VIEW) globeLeave();
+            if (g_screen == Screen::DOME) skyDomeLeave();
             g_detailFrom = Screen::HOME;
             openDetail(25544);
         }
         if (c == 'T') {  // Settings, for a screenshot
             if (g_screen == Screen::VIEW) globeLeave();
+            if (g_screen == Screen::DOME) skyDomeLeave();
             goSettings();
         }
         if (c == 'H') {  // home
             if (g_screen == Screen::VIEW) globeLeave();
+            if (g_screen == Screen::DOME) skyDomeLeave();
             goHome();
         }
         if (c == 'P') {
@@ -409,6 +414,7 @@ void loop() {
 
     case Screen::DOME: {
         const SkyDomeAction a = skyDomeLoop();
+        if (a != SkyDomeAction::NONE) skyDomeLeave();
         if (a == SkyDomeAction::BACK) {
             goHome();
         } else if (a == SkyDomeAction::OPEN_DETAILS) {

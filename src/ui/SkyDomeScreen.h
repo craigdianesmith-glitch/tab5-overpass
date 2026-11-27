@@ -16,3 +16,5 @@ bool skyDomeEnter(uint32_t norad, double aosJd);
 // Every loop while it's up: plays the pass and reads the touch.
 SkyDomeAction skyDomeLoop();
 uint32_t skyDomeNorad();
+// Leaving it: out of page mode (screen.h).
+void skyDomeLeave();

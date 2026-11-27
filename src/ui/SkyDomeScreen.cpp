@@ -248,11 +248,45 @@ void workOutThreads() {
 struct Label {
     int x, y, w, h;
 };
+
+// What the dome is drawn into: the screen's canvas, or in page mode (screen.h: the panel's two
+// framebuffer pages, flipped at vsync) a sprite over the hidden page itself, in the panel's own
+// layout and byte order, so the dome is never copied or turned on its way to the screen.
+M5Canvas *g_dc = nullptr;
+M5Canvas g_pageCanvas;
+int g_pageRotation = -1;
+
+// The sprite over a page, its rotation the one that puts screen (x, y) where
+// screen::pageLayout() says (found once by drawing a pixel and looking).
+M5Canvas *pageCanvas(uint16_t *page) {
+    g_pageCanvas.setColorDepth(lgfx::color_depth_t::rgb565_nonswapped);  // before the buffer: no allocation
+    g_pageCanvas.setBuffer(page, 720, 1280);
+    uint16_t *base;
+    int xs, ys;
+    screen::pageLayout(page, base, xs, ys);
+    uint16_t *probe = base + 5 * xs + 9 * ys;
+    if (g_pageRotation < 0) {
+        const uint16_t keep = *probe;
+        int found = -1;
+        for (int r = 0; r < 4 && found < 0; ++r) {
+            g_pageCanvas.setRotation(r);
+            g_pageCanvas.drawPixel(5, 9, (uint16_t)0xF81F);
+            if (*probe == 0xF81F) found = r;
+            *probe = keep;
+        }
+        if (found != g_pageRotation) Serial.printf("[dome] page sprite rotation %d\n", found);
+        g_pageRotation = found;
+    }
+    if (g_pageRotation < 0) return nullptr;
+    g_pageCanvas.setRotation(g_pageRotation);
+    g_pageCanvas.setClipRect(DOME_X, DOME_Y, DOME_W, DOME_H);
+    return &g_pageCanvas;
+}
 std::vector<Label> g_labels;
 
 // A label where it doesn't cover another (tried right, then left, then below).
 void placeLabel(const char *text, int x, int y, uint16_t colour, int size = 2) {
-    auto &c = screen::canvas();
+    auto &c = *g_dc;
     c.setTextSize(size);
     const int w = c.textWidth(text), h = 8 * size;
     const int tries[4][2] = {{x + 10, y - h / 2}, {x - 10 - w, y - h / 2}, {x - w / 2, y + 10}, {x - w / 2, y - 10 - h}};
@@ -280,7 +314,7 @@ void keepClear(float x, float y, int r) { g_labels.push_back({(int)x - r, (int)y
 void drawMoon(const sky::MoonView &mv, uint16_t bg) {
     float x, y;
     if (mv.altDeg < 0 || !project(mv.enu, x, y)) return;
-    auto &c = screen::canvas();
+    auto &c = *g_dc;
     const int R = 11;
     // The bright limb faces the Sun; the dark part is the disc less a circle moved towards the
     // Sun by twice the radius times the lit fraction (a fair likeness of the phase).
@@ -301,7 +335,7 @@ void drawMoon(const sky::MoonView &mv, uint16_t bg) {
 }
 
 void drawDome() {
-    auto &c = screen::canvas();
+    auto &c = *g_dc;
     const astro::Observer o = observer();
     const double jd = g->simJd;
     c.fillRect(DOME_X, DOME_Y, DOME_W, DOME_H, theme::BG);
@@ -457,8 +491,10 @@ void drawDome() {
         placeLabel(sky::constellationName(k), (int)x - 10, (int)y, mix(bg, LABEL_COL, 0.9f), 1);
     }
 
-    screen::markDirty(DOME_X, DOME_Y, DOME_W, DOME_H);
-    screen::keepApart();  // the dome and the panel's parts pushed separately, not as one box
+    if (!screen::pagesActive()) {
+        screen::markDirty(DOME_X, DOME_Y, DOME_W, DOME_H);
+        screen::keepApart();  // the dome and the panel's parts pushed separately, not as one box
+    }
     g->drawnJd = jd;
 }
 
@@ -617,11 +653,19 @@ void redraw() {
     const uint32_t t0 = micros();
     bodiesFor(g->simJd);
     const uint32_t t1 = micros();
+    // Page mode: the dome straight into the hidden page; otherwise into the canvas.
+    M5Canvas *page = nullptr;
+    if (screen::pagesActive()) {
+        uint16_t *back = screen::pageBack();
+        if (back) page = pageCanvas(back);
+    }
+    g_dc = page ? page : &screen::canvas();
     drawDome();
     const uint32_t t2 = micros();
     drawPanel();
     const uint32_t t3 = micros();
-    screen::flush();
+    screen::flush();  // the panel's parts (into both pages in page mode)
+    if (page) screen::pageFlip();
     const uint32_t t4 = micros();
     g->lastDrawMs = millis();
     // Means over 50 frames: the bodies, the dome, the panel, the push, the whole frame.
@@ -695,6 +739,9 @@ bool skyDomeEnter(uint32_t norad, double aosJd) {
         c.drawString(kDome.eastLeft ? "W" : "E", cx + R + 18, cy);
     }
     screen::markAllDirty();
+    screen::flush();
+    // Page mode when the panel has two pages: the dome drawn into the hidden one and flipped.
+    if (screen::pagesBegin()) screen::setLiveRect(DOME_X, DOME_Y, DOME_W, DOME_H);
     redraw();
     return true;
 }
@@ -772,3 +819,8 @@ SkyDomeAction skyDomeLoop() {
 }
 
 uint32_t skyDomeNorad() { return g ? g->norad : 0; }
+
+void skyDomeLeave() {
+    screen::setLiveRect(0, 0, 0, 0);
+    screen::pagesEnd();
+}

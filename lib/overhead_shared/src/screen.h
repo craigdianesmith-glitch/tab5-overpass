@@ -188,4 +188,25 @@ void setLiveRect(int x, int y, int w, int h);
 // part way, some two seconds after it does.
 void dumpToSerial();
 
+
+// --- Page mode (Overpass, 27 Nov 2026) -------------------------------------------------------------
+// The panel's two framebuffer pages, as on the 16-bit machines: one shown while the other is drawn
+// straight into, in the panel's own layout (portrait, native RGB565: no rotating copy), then
+// flipped at vsync. The canvas's flushes go to both pages, so a screen draws only its moving part
+// into the page. Unavailable (false) when M5GFX was built with one framebuffer.
+bool pagesAvailable();
+// Into page mode: the hidden page made the same as the one shown.
+bool pagesBegin();
+bool pagesActive();
+// The hidden page to draw into, once the last flip has landed (waits for it, a frame or two at
+// most); nullptr outside page mode.
+uint16_t *pageBack();
+// Where screen pixel (x, y) is in a page, for the screen's present rotation:
+// base + x * xStride + y * yStride.
+void pageLayout(uint16_t *page, uint16_t *&base, int &xStride, int &yStride);
+// Show the hidden page from the next frame (its cache written back first).
+void pageFlip(int x = 0, int y = 0, int w = 0, int h = 0);
+// Out of page mode: page 0 shown again, the same as the last page shown.
+void pagesEnd();
+
 }  // namespace screen
