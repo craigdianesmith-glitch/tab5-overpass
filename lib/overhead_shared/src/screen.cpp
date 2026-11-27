@@ -1,4 +1,4 @@
-// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) src/screen.cpp; changes: includes overhead_shared_config.h for the serial timeouts in place of overhead's config.h; page mode (two framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin() and the rest, at the end).
+// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) src/screen.cpp; changes: includes overhead_shared_config.h for the serial timeouts in place of overhead's config.h; page mode (the panel's two or three framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin() and the rest, at the end).
 #include "screen.h"
 
 #include "overhead_shared_config.h"
@@ -58,17 +58,22 @@ bool g_ppaOk = false;
 int g_liveX = 0, g_liveY = 0, g_liveW = 0, g_liveH = 0;
 ppa_srm_rotation_angle_t g_angle = PPA_SRM_ROTATION_ANGLE_90;
 
-// Page mode (Overpass): the DPI driver's two framebuffer pages (M5GFX asks for two:
-// tools/patch_m5gfx.py), one shown while the other is drawn, flipped at vsync. g_fb is the one
-// shown; the canvas's flushes go to both, so they stay the same outside what's drawn into a
-// page directly.
-void *g_pages[2] = {nullptr, nullptr};
+// Page mode (Overpass): the DPI driver's framebuffer pages (M5GFX asks for three:
+// tools/patch_m5gfx.py; two will do), one shown while another is drawn, flipped at vsync, taken
+// in turn. g_fb is the one shown (or flipped to last); the canvas's flushes go to all of them, so
+// they stay the same outside what's drawn into a page directly. A page that stops being shown
+// is free two vsyncs later (the panel may already be reading the frame after); with three, the
+// page drawn next stopped being shown a whole frame of drawing ago, so nothing waits for it.
+constexpr int kMaxPages = 3;
+void *g_pages[kMaxPages] = {nullptr, nullptr, nullptr};
+int g_pageCount = 0;
 int g_front = 0;
+int g_back = -1;  // the page pageBack() gave out, -1 for none
 bool g_pageMode = false;
 esp_lcd_panel_handle_t g_dpi = nullptr;
 volatile uint32_t g_vsyncs = 0;
-uint32_t g_flipAt = 0;
-bool g_flipPending = false;
+uint32_t g_leftAt[kMaxPages] = {0, 0, 0};   // the vsync count when each page stopped being shown
+bool g_leftPending[kMaxPages] = {false, false, false};
 
 struct Rect {
     int16_t x, y, w, h;
@@ -688,18 +693,26 @@ bool init() {
             static esp_lcd_panel_handle_t handle(lgfx::Panel_DSI *p) { return static_cast<PanelAccess *>(p)->_disp_panel_handle; }
         };
         g_dpi = PanelAccess::handle(panel);
-        void *p0 = nullptr, *p1 = nullptr;
-        if (g_dpi != nullptr && esp_lcd_dpi_panel_get_frame_buffer(g_dpi, 2, &p0, &p1) == ESP_OK && p0 == g_fb && p1 != nullptr) {
+        void *p0 = nullptr, *p1 = nullptr, *p2 = nullptr;
+        int n = 0;
+        if (g_dpi != nullptr) {
+            if (esp_lcd_dpi_panel_get_frame_buffer(g_dpi, 3, &p0, &p1, &p2) == ESP_OK && p2 != nullptr) n = 3;
+            else if (esp_lcd_dpi_panel_get_frame_buffer(g_dpi, 2, &p0, &p1) == ESP_OK && p1 != nullptr) n = 2;
+        }
+        if (n >= 2 && p0 == g_fb) {
             g_pages[0] = p0;
             g_pages[1] = p1;
+            g_pages[2] = n == 3 ? p2 : nullptr;
+            g_pageCount = n;
             esp_lcd_dpi_panel_event_callbacks_t cbs = {};
             cbs.on_vsync = [](esp_lcd_panel_handle_t, esp_lcd_dpi_panel_event_data_t *, void *) -> bool {
                 g_vsyncs = g_vsyncs + 1;
                 return false;
             };
-            if (esp_lcd_dpi_panel_register_event_callbacks(g_dpi, &cbs, nullptr) != ESP_OK) g_pages[1] = nullptr;
+            if (esp_lcd_dpi_panel_register_event_callbacks(g_dpi, &cbs, nullptr) != ESP_OK) g_pageCount = 0;
         }
-        Serial.printf("[screen] page flipping %s\n", g_pages[1] ? "available (two pages)" : "unavailable (one framebuffer)");
+        if (g_pageCount) Serial.printf("[screen] page flipping available (%d pages)\n", g_pageCount);
+        else Serial.println("[screen] page flipping unavailable (one framebuffer)");
     }
     if (!g_ppaOk) {
         Serial.println("[screen] PPA unavailable - falling back to CPU pushSprite");
@@ -917,13 +930,16 @@ void flush() {
     }
     uint32_t boxArea = (uint32_t)(rgt - l) * (bot - t);
 
-    // In page mode into both pages (blitRect writes to g_fb).
+    // In page mode into every page (blitRect writes to g_fb).
     auto blitOut = [](const Rect &r) {
         blitRect(r);
         if (g_pageMode) {
             void *shown = g_fb;
-            g_fb = g_pages[1 - g_front];
-            blitRect(r);
+            for (int i = 0; i < g_pageCount; ++i) {
+                if (g_pages[i] == shown) continue;
+                g_fb = g_pages[i];
+                blitRect(r);
+            }
             g_fb = shown;
         }
     };
@@ -1178,19 +1194,32 @@ void dumpToSerial() {
 
 
 // --- Page mode (Overpass) ------------------------------------------------------------------------
-bool pagesAvailable() { return g_pages[1] != nullptr && g_ppaOk; }
+bool pagesAvailable() { return g_pageCount >= 2 && g_ppaOk; }
+
+namespace {
+// Until page i, no longer shown, is free: two vsyncs after it was flipped away (50 ms at most).
+void waitFree(int i) {
+    if (!g_leftPending[i]) return;
+    const int64_t t0 = esp_timer_get_time();
+    while ((uint32_t)(g_vsyncs - g_leftAt[i]) < 2 && esp_timer_get_time() - t0 < 50000) vTaskDelay(1);
+    g_leftPending[i] = false;
+}
+}  // namespace
 
 bool pagesBegin() {
     if (!pagesAvailable()) return false;
     if (g_pageMode) return true;
     if (g_pushing) pushBandWait();
-    // The other page made the same as the one shown (the PPA wrote it: read past the cache).
+    // The other pages made the same as the one shown (the PPA wrote it: read past the cache).
     esp_cache_msync(g_pages[0], g_fbBytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
-    memcpy(g_pages[1], g_pages[0], g_fbBytes);
-    esp_cache_msync(g_pages[1], g_fbBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+    for (int i = 1; i < g_pageCount; ++i) {
+        memcpy(g_pages[i], g_pages[0], g_fbBytes);
+        esp_cache_msync(g_pages[i], g_fbBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+    }
     g_front = 0;
+    g_back = -1;
     g_fb = g_pages[0];
-    g_flipPending = false;
+    for (int i = 0; i < kMaxPages; ++i) g_leftPending[i] = false;
     g_pageMode = true;
     return true;
 }
@@ -1199,14 +1228,10 @@ bool pagesActive() { return g_pageMode; }
 
 uint16_t *pageBack() {
     if (!g_pageMode) return nullptr;
-    // The page last shown is only free once the panel has started a frame from the new one:
-    // two vsyncs after the flip (a frame or two, 50 ms at most).
-    if (g_flipPending) {
-        const int64_t t0 = esp_timer_get_time();
-        while ((uint32_t)(g_vsyncs - g_flipAt) < 2 && esp_timer_get_time() - t0 < 50000) vTaskDelay(1);
-        g_flipPending = false;
-    }
-    return (uint16_t *)g_pages[1 - g_front];
+    // The next in turn: the one shown longest ago.
+    g_back = (g_front + 1) % g_pageCount;
+    waitFree(g_back);
+    return (uint16_t *)g_pages[g_back];
 }
 
 void pageLayout(uint16_t *page, uint16_t *&base, int &xStride, int &yStride) {
@@ -1225,34 +1250,65 @@ void pageLayout(uint16_t *page, uint16_t *&base, int &xStride, int &yStride) {
 
 void pageFlip(int x, int y, int w, int h) {
     if (!g_pageMode) return;
-    void *back = g_pages[1 - g_front];
+    if (g_back < 0) pageBack();
+    void *back = g_pages[g_back];
     // What was drawn into the back page, out of the cache; then shown from the next frame.
     esp_cache_msync(back, g_fbBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
     (void)x, (void)y, (void)w, (void)h;
-    g_flipAt = g_vsyncs;
+    g_leftAt[g_front] = g_vsyncs;
+    g_leftPending[g_front] = true;
     esp_lcd_panel_draw_bitmap(g_dpi, 0, 0, g_panelW, g_panelH, back);
-    g_front = 1 - g_front;
+    g_front = g_back;
+    g_back = -1;
     g_fb = g_pages[g_front];
-    g_flipPending = true;
 }
 
 void pagesEnd() {
     if (!g_pageMode) return;
-    pageBack();  // the last flip landed
+    for (int i = 0; i < g_pageCount; ++i) waitFree(i);  // every flip landed
     if (g_front != 0) {
         // Page 0 is the one the rest of the app draws into: made the same as the one shown,
         // then shown.
-        esp_cache_msync(g_pages[1], g_fbBytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
-        memcpy(g_pages[0], g_pages[1], g_fbBytes);
+        esp_cache_msync(g_pages[g_front], g_fbBytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+        memcpy(g_pages[0], g_pages[g_front], g_fbBytes);
         esp_cache_msync(g_pages[0], g_fbBytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
-        g_flipAt = g_vsyncs;
+        g_leftAt[g_front] = g_vsyncs;
+        g_leftPending[g_front] = true;
         esp_lcd_panel_draw_bitmap(g_dpi, 0, 0, g_panelW, g_panelH, g_pages[0]);
+        waitFree(g_front);
         g_front = 0;
         g_fb = g_pages[0];
-        g_flipPending = true;
-        pageBack();
     }
+    g_back = -1;
     g_pageMode = false;
+}
+
+namespace {
+M5Canvas g_pageCanvas;
+int g_pageRotation = -1;
+}  // namespace
+
+M5Canvas *pageCanvas(uint16_t *page) {
+    g_pageCanvas.setColorDepth(lgfx::color_depth_t::rgb565_nonswapped);  // before the buffer: no allocation
+    g_pageCanvas.setBuffer(page, g_panelW, CANVAS_W);
+    uint16_t *base;
+    int xs, ys;
+    pageLayout(page, base, xs, ys);
+    if (g_pageRotation < 0) {
+        uint16_t *probe = base + 5 * xs + 9 * ys;
+        const uint16_t keep = *probe;
+        for (int r = 0; r < 4 && g_pageRotation < 0; ++r) {
+            g_pageCanvas.setRotation(r);
+            g_pageCanvas.drawPixel(5, 9, (uint16_t)0xF81F);
+            if (*probe == 0xF81F) g_pageRotation = r;
+            *probe = keep;
+        }
+        Serial.printf("[screen] page sprite rotation %d\n", g_pageRotation);
+    }
+    if (g_pageRotation < 0) return nullptr;
+    g_pageCanvas.setRotation(g_pageRotation);
+    g_pageCanvas.clearClipRect();
+    return &g_pageCanvas;
 }
 
 }  // namespace screen

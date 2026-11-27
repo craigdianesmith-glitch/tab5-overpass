@@ -155,11 +155,26 @@ void zoomByPinch(View& v, float scale);
 // --- Drawing ----------------------------------------------------------------------------
 // An RGB565 frame buffer. swapBytes: each pixel stored high byte first, as M5GFX's sprites
 // (M5Canvas) keep them. stride in pixels. Point `pixels` at a sub-rectangle to draw into one.
+//
+// turn: the frame holds the screen's picture turned a quarter, for drawing straight into a
+// portrait panel's own framebuffer (Overpass's page mode, screen.h) so nothing is turned on its
+// way there. 0: not turned. 1: screen (X, Y) is at frame (Y, Ws - X), Ws the screen's width (the
+// frame's height): the screen's right is the frame's up. 3: at frame (Hs - Y, X), Hs the
+// screen's height (the frame's width). In pixel centres: screen pixel (x, y) is frame pixel
+// (y, Ws - 1 - x) or (Hs - 1 - y, x). width and height are the frame's own. The picture is the
+// one a frame of the screen's size would hold, turned, but for the order of the Earth's 2x2 or
+// 4x4 blocks and its dither, which follow the frame's rows.
 struct Frame {
     uint16_t* pixels = nullptr;
     int width = 0, height = 0, stride = 0;
     bool swapBytes = false;
+    int turn = 0;
 };
+// The camera a frame is drawn with: makeCamera() for the screen, turned with the frame.
+Camera frameCamera(const Scene& s, const View& v, const Frame& f);
+// A frame position (a RenderInfo marker's) as a screen position, and back.
+void frameToScreen(const Frame& f, float fx, float fy, float& sx, float& sy);
+void screenToFrame(const Frame& f, float sx, float sy, float& fx, float& fy);
 
 struct Marker {
     float x = 0, y = 0;

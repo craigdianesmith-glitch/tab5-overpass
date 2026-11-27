@@ -6,6 +6,7 @@
 #include <freertos/semphr.h>
 #include <freertos/task.h>
 
+#include <algorithm>
 #include <memory>
 
 #include "app/AppState.h"
@@ -24,7 +25,7 @@ constexpr int W = 1280, H = 720;
 // The Earth is shaded in bands of rows, alternate bands on each core, so each gets a fair
 // share whatever part of the screen the Earth fills (a top/bottom split left core 0 with
 // 94 ms and core 1 with 27 in the view from outside). A multiple of 12, as globe.h asks.
-constexpr int BAND = 48, BANDS = H / BAND;
+constexpr int BAND = 48;
 // The bottom bar's buttons: the two views, then the speeds.
 constexpr int BAR_Y = 650, BTN_H = 56, BTN_GAP = 12;
 constexpr int MODE_X = 24, MODE_W = 300;
@@ -61,6 +62,12 @@ int g_shown = -1;     // the buffer on the panel (or going there), -1 for none y
 bool g_pushing = false;
 M5Canvas *g_c = nullptr;  // the canvas being drawn into
 
+// Page mode (screen.h), when the panel has its pages: each frame drawn straight into the
+// hidden page, the Earth in the panel's own portrait layout (globe::Frame::turn) and the words
+// through a sprite over it, then flipped at vsync. No frame of the globe's own and no rotating
+// copy to the panel (the PPA's, 42 ms of PSRAM traffic beside the drawing's every frame).
+bool g_paged = false;
+
 // Core 0's half of the Earth.
 TaskHandle_t g_worker = nullptr;
 SemaphoreHandle_t g_go = nullptr, g_done = nullptr;
@@ -73,8 +80,9 @@ void worker(void *) {
     for (;;) {
         xSemaphoreTake(g_go, portMAX_DELAY);
         const uint32_t t0 = micros();
-        for (int b = 1; b < BANDS; b += 2)
-            globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, (b + 1) * BAND, g_frameStyle, g_scratch0);
+        for (int b = 1; b * BAND < g_frame.height; b += 2)
+            globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, std::min((b + 1) * BAND, g_frame.height), g_frameStyle,
+                               g_scratch0);
         g_workerUs = micros() - t0;
         xSemaphoreGive(g_done);
     }
@@ -111,6 +119,13 @@ bool button(int x, int y, int w, int h, const char *label, bool on) {
     return true;
 }
 
+// A marker's place on the screen (the frame's may be turned).
+globe::Marker onScreen(const globe::Marker &m) {
+    globe::Marker s = m;
+    globe::frameToScreen(g_frame, m.x, m.y, s.x, s.y);
+    return s;
+}
+
 void label(const globe::Marker &m, const String &text, uint16_t colour) {
     if (!m.visible) return;
     auto &c = *g_c;
@@ -121,20 +136,44 @@ void label(const globe::Marker &m, const String &text, uint16_t colour) {
     c.drawString(text, (int)m.x + 14, (int)m.y);
 }
 
+// The hidden page as a turned frame, and the sprite over it; false outside page mode or for a
+// layout the frame can't take.
+bool pageFrame(M5Canvas *&canvas) {
+    if (!g_paged) return false;
+    uint16_t *page = screen::pageBack();
+    if (!page) return false;
+    uint16_t *base;
+    int xs, ys;
+    screen::pageLayout(page, base, xs, ys);
+    // Screen (x, y) at page + (W-1-x) 720 + y is turn 1; at page + x 720 + (H-1-y), turn 3.
+    const int turn = xs == -H && ys == 1 ? 1 : xs == H && ys == -1 ? 3 : 0;
+    canvas = turn ? screen::pageCanvas(page) : nullptr;
+    if (!canvas) return false;
+    g_frame = {page, H, W, H, false, turn};
+    return true;
+}
+
 void drawFrame(bool quick) {
     if (!g_sat) return;
     const uint32_t t0 = micros();
     globe::buildScene(*g_sat, g_home, g_simJd, *g_scene);
     const int cur = g_shown == 0 ? 1 : 0;  // the buffer not on its way to the panel
-    g_c = g_canvases[cur];
+    M5Canvas *pc = nullptr;
+    const bool paged = pageFrame(pc);
+    if (paged) {
+        g_c = pc;
+    } else {
+        g_c = g_canvases[cur];
+        g_frame = {g_bufs[cur], W, H, W, true};
+    }
     auto &c = *g_c;
-    g_frame = {g_bufs[cur], W, H, W, true};
     g_frameStyle = quick ? &g_dragStyle : &g_style;
     // The lower half on core 0, the upper half here, then the lines and markers.
     xSemaphoreGive(g_go);
     const uint32_t t1 = micros();
-    for (int b = 0; b < BANDS; b += 2)
-        globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, (b + 1) * BAND, g_frameStyle, g_scratch1);
+    for (int b = 0; b * BAND < g_frame.height; b += 2)
+        globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, std::min((b + 1) * BAND, g_frame.height), g_frameStyle,
+                           g_scratch1);
     const uint32_t ownUs = micros() - t1;
     xSemaphoreTake(g_done, portMAX_DELAY);
     const uint32_t earthUs = micros() - t1;
@@ -144,8 +183,9 @@ void drawFrame(bool quick) {
     const uint32_t overlayUs = micros() - t2;
 
     // The words and buttons over it.
-    label(info.home, "Home", theme::WHITE);
-    if (info.subPoint.y < BAR_Y - 20) label(info.subPoint, "Below " + String(g_sat->name().c_str()), theme::AMBER);
+    const globe::Marker home = onScreen(info.home), sub = onScreen(info.subPoint);
+    label(home, "Home", theme::WHITE);
+    if (sub.y < BAR_Y - 20) label(sub, "Below " + String(g_sat->name().c_str()), theme::AMBER);
     c.setFont(&fonts::Font0);
     c.setTextSize(3);
     c.setTextDatum(TL_DATUM);
@@ -181,10 +221,14 @@ void drawFrame(bool quick) {
         button(SPEED_X + i * (SPEED_W + BTN_GAP), BAR_Y, SPEED_W, BTN_H, kSpeedNames[i], g_speed == i);
     // The previous frame's push done, this one's started; the next is drawn while it goes.
     const uint32_t t3 = micros();
-    if (g_pushing) screen::pushBandWait();
-    g_pushing = screen::pushBandStart(g_bufs[cur], 0, 0, W, H);
-    g_shown = cur;
-    const uint32_t flushUs = micros() - t3;  // now the wait for the last push, if any
+    if (paged) {
+        screen::pageFlip();  // the page's cache written back; shown from the next vsync
+    } else {
+        if (g_pushing) screen::pushBandWait();
+        g_pushing = screen::pushBandStart(g_bufs[cur], 0, 0, W, H);
+        g_shown = cur;
+    }
+    const uint32_t flushUs = micros() - t3;  // the flip's write-back, or the wait for the last push
     g_sumOverlayUs += overlayUs;
     g_sumFlushUs += flushUs;
     g_sumSceneUs += t1 - t0;
@@ -195,9 +239,10 @@ void drawFrame(bool quick) {
     g_sumEarthUs += earthUs;
     if (us > g_worstUs) g_worstUs = us;
     if (g_frames % 30 == 0) {
-        Serial.printf("[globe] %s %s: %u frames, average %u us: scene %u, Earth %u (here %u, core 0 %u), lines %u, "
+        Serial.printf("[globe] %s%s %s: %u frames, average %u us: scene %u, Earth %u (here %u, core 0 %u), lines %u, "
                       "words and push %u (waiting for the last push %u); worst %u us\n",
-                      g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase", quick ? "quick" : "full",
+                      paged ? "paged " : "", g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase",
+                      quick ? "quick" : "full",
                       (unsigned)g_frames, (unsigned)(g_sumUs / 30), (unsigned)(g_sumSceneUs / 30), (unsigned)(g_sumEarthUs / 30),
                       (unsigned)ownUs, (unsigned)g_workerUs, (unsigned)(g_sumOverlayUs / 30),
                       (unsigned)((g_sumUs - g_sumSceneUs - g_sumEarthUs - g_sumOverlayUs) / 30), (unsigned)(g_sumFlushUs / 30),
@@ -246,6 +291,8 @@ bool globeEnter(uint32_t norad) {
     g_dragStyle.blend = false;  // flat 4x4 blocks while a finger moves (globe.h)
     g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
     g_down = false;
+    g_paged = screen::pagesBegin();
+    if (g_paged) screen::setLiveRect(0, 0, W, H);  // screenshots from the page shown
     drawFrame(false);
     return true;
 }
@@ -312,6 +359,11 @@ GlobeAction globeLoop() {
 void globeLeave() {
     if (g_pushing) screen::pushBandWait();
     g_pushing = false;
+    if (g_paged) {
+        screen::setLiveRect(0, 0, 0, 0);
+        screen::pagesEnd();
+        g_paged = false;
+    }
     g_sat.reset();
     // The other screens draw the whole canvas again (screen::clear) as they open.
 }
@@ -330,7 +382,7 @@ void globePieCheck() {
         g_frameStyle = &g_style;
         const uint32_t t0 = micros();
         xSemaphoreGive(g_go);
-        for (int b = 0; b < BANDS; b += 2)
+        for (int b = 0; b * BAND < H; b += 2)
             globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, (b + 1) * BAND, g_frameStyle, g_scratch1);
         xSemaphoreTake(g_done, portMAX_DELAY);
         us[k] = micros() - t0;
@@ -346,6 +398,7 @@ void globePieCheck() {
 }
 
 void globeCopyToCanvas() {
+    if (g_paged) return;  // the screenshot is read from the page shown (setLiveRect)
     if (g_shown < 0 || !g_bufs[g_shown]) return;
     if (g_pushing) {
         screen::pushBandWait();

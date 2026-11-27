@@ -34,6 +34,8 @@ constexpr int ROW2_Y = 640;
 constexpr int LIVE_X = PANEL_X, LIVE_W = 170;
 constexpr int DETAILS_X = PANEL_X + 186, DETAILS_W = 314;
 constexpr float kSpeeds[3] = {1.0f, 10.0f, 60.0f};
+// What the dome is drawn into: the canvas, and up to three panel pages (screen.h page mode).
+constexpr int kTargets = 4;
 
 constexpr uint16_t LINE_COL = theme::rgb(0x2c, 0x4a, 0x70);
 constexpr uint16_t LABEL_COL = theme::rgb(0x4a, 0x6a, 0x90);
@@ -57,18 +59,18 @@ struct State {
     int startX = 0, startY = 0, lastX = 0, lastY = 0;
     float markerX = -1, markerY = -1;
     // What the panel's parts last showed (redrawn only on a change).
-    // Per target: [0] the canvas, [1] and [2] the panel's two pages (page mode), each keeping
+    // Per target: [0] the canvas, [1] to [3] the panel's pages (page mode), each keeping
     // what it last showed, as each page is drawn into every other frame.
-    String panelKey[3], vanishKey[3];
-    int knobKey[3] = {-1, -1, -1}, buttonsKey[3] = {-1, -1, -1};
-    bool panelStatic[3] = {false, false, false};
+    String panelKey[kTargets], vanishKey[kTargets];
+    int knobKey[kTargets] = {-1, -1, -1, -1}, buttonsKey[kTargets] = {-1, -1, -1, -1};
+    bool panelStatic[kTargets] = {false, false, false, false};
 };
 
 // Where the panel is drawn this frame: the canvas (pushed by flush), or in page mode the hidden
 // page itself through the page sprite (no rotating copy), and which of the three targets.
 M5Canvas *g_pc = nullptr;
 int g_pt = 0;
-uint16_t *g_pagesSeen[2] = {nullptr, nullptr};
+uint16_t *g_pagesSeen[kTargets - 1] = {};
 std::unique_ptr<State> g;
 
 astro::Observer observer() {
@@ -262,34 +264,12 @@ struct Label {
 // framebuffer pages, flipped at vsync) a sprite over the hidden page itself, in the panel's own
 // layout and byte order, so the dome is never copied or turned on its way to the screen.
 M5Canvas *g_dc = nullptr;
-M5Canvas g_pageCanvas;
-int g_pageRotation = -1;
 
-// The sprite over a page, its rotation the one that puts screen (x, y) where
-// screen::pageLayout() says (found once by drawing a pixel and looking).
+// The sprite over a page (screen.h), clipped to the dome.
 M5Canvas *pageCanvas(uint16_t *page) {
-    g_pageCanvas.setColorDepth(lgfx::color_depth_t::rgb565_nonswapped);  // before the buffer: no allocation
-    g_pageCanvas.setBuffer(page, 720, 1280);
-    uint16_t *base;
-    int xs, ys;
-    screen::pageLayout(page, base, xs, ys);
-    uint16_t *probe = base + 5 * xs + 9 * ys;
-    if (g_pageRotation < 0) {
-        const uint16_t keep = *probe;
-        int found = -1;
-        for (int r = 0; r < 4 && found < 0; ++r) {
-            g_pageCanvas.setRotation(r);
-            g_pageCanvas.drawPixel(5, 9, (uint16_t)0xF81F);
-            if (*probe == 0xF81F) found = r;
-            *probe = keep;
-        }
-        if (found != g_pageRotation) Serial.printf("[dome] page sprite rotation %d\n", found);
-        g_pageRotation = found;
-    }
-    if (g_pageRotation < 0) return nullptr;
-    g_pageCanvas.setRotation(g_pageRotation);
-    g_pageCanvas.setClipRect(DOME_X, DOME_Y, DOME_W, DOME_H);
-    return &g_pageCanvas;
+    M5Canvas *c = screen::pageCanvas(page);
+    if (c) c->setClipRect(DOME_X, DOME_Y, DOME_W, DOME_H);
+    return c;
 }
 std::vector<Label> g_labels;
 
@@ -365,8 +345,8 @@ struct Model {
 };
 Model g_model;
 bool g_modelOk = false;
-bool g_needFull[3] = {true, true, true};
-Label g_markWas[3] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};  // the marker's box in each target
+bool g_needFull[kTargets] = {true, true, true, true};
+Label g_markWas[kTargets] = {};  // the marker's box in each target
 std::vector<Label> g_staticLabels;
 
 void newModel(double jd) {
@@ -773,8 +753,10 @@ void redraw() {
     g_pt = 0;
     if (page) {
         uint16_t *back = g_backPage;
-        if (g_pagesSeen[0] != back && g_pagesSeen[1] != back) (g_pagesSeen[0] ? g_pagesSeen[1] : g_pagesSeen[0]) = back;
-        g_pt = back == g_pagesSeen[0] ? 1 : 2;
+        int i = 0;
+        while (i < kTargets - 1 && g_pagesSeen[i] && g_pagesSeen[i] != back) ++i;
+        if (i < kTargets - 1 && !g_pagesSeen[i]) g_pagesSeen[i] = back;
+        g_pt = i + 1;
     }
     drawDome();
     const uint32_t t2 = micros();
@@ -868,7 +850,7 @@ bool skyDomeEnter(uint32_t norad, double aosJd) {
     }
     screen::markAllDirty();
     screen::flush();
-    // Page mode when the panel has two pages: the dome drawn into the hidden one and flipped.
+    // Page mode when the panel has its pages: the dome drawn into a hidden one and flipped.
     if (screen::pagesBegin()) screen::setLiveRect(0, 0, 1280, 720);  // screenshots from the page shown
     redraw();
     return true;

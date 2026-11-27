@@ -1,4 +1,4 @@
-// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) include/screen.h; changes: none.
+// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) include/screen.h; changes: page mode (the panel's framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin(), pageCanvas() and the rest, at the end).
 #pragma once
 
 #include <M5Unified.h>
@@ -190,20 +190,25 @@ void dumpToSerial();
 
 
 // --- Page mode (Overpass, 27 Nov 2026) -------------------------------------------------------------
-// The panel's two framebuffer pages, as on the 16-bit machines: one shown while the other is drawn
-// straight into, in the panel's own layout (portrait, native RGB565: no rotating copy), then
-// flipped at vsync. The canvas's flushes go to both pages, so a screen draws only its moving part
+// The panel's framebuffer pages (three, or two), as on the 16-bit machines: one shown while another
+// is drawn straight into, in the panel's own layout (portrait, native RGB565: no rotating copy), then
+// flipped at vsync. The canvas's flushes go to every page, so a screen draws only its moving part
 // into the page. Unavailable (false) when M5GFX was built with one framebuffer.
 bool pagesAvailable();
-// Into page mode: the hidden page made the same as the one shown.
+// Into page mode: the hidden pages made the same as the one shown.
 bool pagesBegin();
 bool pagesActive();
-// The hidden page to draw into, once the last flip has landed (waits for it, a frame or two at
-// most); nullptr outside page mode.
+// The hidden page to draw into next, the one shown longest ago, once the panel has let it go
+// (with two pages, a frame or two after the last flip; with three, as a rule at once); nullptr
+// outside page mode.
 uint16_t *pageBack();
 // Where screen pixel (x, y) is in a page, for the screen's present rotation:
 // base + x * xStride + y * yStride.
 void pageLayout(uint16_t *page, uint16_t *&base, int &xStride, int &yStride);
+// A sprite over a page, the screen's way up: draw at screen (x, y) and the pixel lands where
+// pageLayout() says, in the panel's byte order (its rotation found once by drawing a pixel and
+// looking). No clip set. nullptr if no rotation fits.
+M5Canvas *pageCanvas(uint16_t *page);
 // Show the hidden page from the next frame (its cache written back first).
 void pageFlip(int x = 0, int y = 0, int w = 0, int h = 0);
 // Out of page mode: page 0 shown again, the same as the last page shown.

@@ -435,6 +435,51 @@ static void day_side_brighter_than_night_side() {
     TEST_ASSERT_TRUE(blue(W / 2 - r / 2) > blue(W / 2 + r / 2) + 4);
 }
 
+
+// A turned frame (page mode's) holds the screen frame's picture turned: every pixel compared
+// through the turn, both turns, both views. Only the Earth's block order and dither and the
+// lines' edges may differ a little.
+static void turned_frames_hold_the_same_picture() {
+    for (int mode = 0; mode < 2; ++mode) {
+        const Scene s = sceneOver(52.0f, -2.0f, 420);
+        View v;
+        v.mode = mode ? ViewMode::Chase : ViewMode::Satellite;
+        std::vector<uint16_t> a((size_t)W * H), b((size_t)W * H);
+        Frame fa{a.data(), W, H, W, false};
+        RenderInfo ia;
+        render(s, v, fa, &ia);
+        for (int turn = 1; turn <= 3; turn += 2) {
+            Frame fb{b.data(), H, W, H, false, turn};
+            RenderInfo ib;
+            render(s, v, fb, &ib);
+            int far = 0;
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    const int px = turn == 1 ? y : H - 1 - y, py = turn == 1 ? W - 1 - x : x;
+                    const uint16_t p = a[(size_t)y * W + x], q = b[(size_t)py * H + px];
+                    const int dr = std::abs((p >> 11) - (q >> 11)), dg = std::abs(((p >> 5) & 63) - ((q >> 5) & 63)),
+                              db = std::abs((p & 31) - (q & 31));
+                    if (dr > 2 || dg > 4 || db > 2) ++far;
+                }
+            printf("turn %d, %s: %d of %d pixels more than a step or two apart\n", turn, mode ? "chase" : "satellite", far,
+                   W * H);
+            TEST_ASSERT_TRUE(far < W * H / 200);
+            // The markers come back where the screen frame puts them.
+            TEST_ASSERT_EQUAL(ia.subPoint.visible, ib.subPoint.visible);
+            if (ia.subPoint.visible) {
+                float sx, sy;
+                frameToScreen(fb, ib.subPoint.x, ib.subPoint.y, sx, sy);
+                TEST_ASSERT_FLOAT_WITHIN(0.01f, ia.subPoint.x, sx);
+                TEST_ASSERT_FLOAT_WITHIN(0.01f, ia.subPoint.y, sy);
+                float fx, fy;
+                screenToFrame(fb, sx, sy, fx, fy);
+                TEST_ASSERT_FLOAT_WITHIN(0.01f, ib.subPoint.x, fx);
+                TEST_ASSERT_FLOAT_WITHIN(0.01f, ib.subPoint.y, fy);
+            }
+        }
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(subpoint_at_screen_centre);
@@ -454,5 +499,6 @@ int main(int, char**) {
     RUN_TEST(line_pixels_cover_their_width);
     RUN_TEST(renders_every_pixel_in_both_modes_and_bands_agree);
     RUN_TEST(day_side_brighter_than_night_side);
+    RUN_TEST(turned_frames_hold_the_same_picture);
     return UNITY_END();
 }

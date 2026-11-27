@@ -749,6 +749,37 @@ Camera makeCamera(const Scene& s, const View& view, int width, int height) {
     return c;
 }
 
+Camera frameCamera(const Scene& s, const View& v, const Frame& f) {
+    if (f.turn != 1 && f.turn != 3) return makeCamera(s, v, f.width, f.height);
+    // The screen's camera (the frame's sides swapped), then its axes turned with the frame:
+    // turn 1, frame x = screen y (right = -up), frame up = screen right; turn 3 the other way.
+    Camera c = makeCamera(s, v, f.height, f.width);
+    const Vec3f r = c.right, u = c.up;
+    if (f.turn == 1) {
+        c.right = u * -1.0f;
+        c.up = r;
+    } else {
+        c.right = u;
+        c.up = r * -1.0f;
+    }
+    c.width = f.width;
+    c.height = f.height;
+    c.cx = f.width * 0.5f;
+    c.cy = f.height * 0.5f;
+    return c;
+}
+
+void frameToScreen(const Frame& f, float fx, float fy, float& sx, float& sy) {
+    if (f.turn == 1) sx = f.height - fy, sy = fx;
+    else if (f.turn == 3) sx = fy, sy = f.width - fx;
+    else sx = fx, sy = fy;
+}
+void screenToFrame(const Frame& f, float sx, float sy, float& fx, float& fy) {
+    if (f.turn == 1) fx = sy, fy = f.height - sx;
+    else if (f.turn == 3) fx = f.width - sy, fy = sx;
+    else fx = sx, fy = sy;
+}
+
 bool project(const Camera& c, Vec3f p, float& sx, float& sy) {
     const Vec3f v = p - c.eye;
     const float n = length(v);
@@ -804,7 +835,7 @@ int landAt(Vec3f dir) { return kernels::landBit(dir); }
 uint32_t renderEarth(const Scene& s, const View& view, const Frame& f, int rowBegin, int rowEnd, const Style* style,
                      EarthScratch* scratch) {
     if (!f.pixels || f.width <= 0 || f.height <= 0) return 0;
-    const Camera cam = makeCamera(s, view, f.width, f.height);
+    const Camera cam = frameCamera(s, view, f);
     uint32_t samples = 0;
     drawSpaceAndEarth(s, cam, styleOr(style), canvasOf(f), rowBegin, rowEnd, scratch, samples);
     return samples;
@@ -831,7 +862,7 @@ void renderOverlay(const Scene& s, const View& view, const Frame& f, RenderInfo*
     const uint32_t t0 = nowUs();
     View v = view;
     clampView(v);
-    const Camera cam = makeCamera(s, v, f.width, f.height);
+    const Camera cam = frameCamera(s, v, f);
     const bool chase = v.mode == ViewMode::Chase && s.satValid;
     const Canvas cv = canvasOf(f);
     out.focalPx = cam.focal;
