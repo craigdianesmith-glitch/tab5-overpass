@@ -1,7 +1,9 @@
 #include "passes.h"
 
 #include <algorithm>
+#include <optional>
 
+#include "fast_math.h"
 #include "fast_orbit.h"
 
 namespace astro {
@@ -163,8 +165,12 @@ std::vector<Pass> findPassesReference(const Satellite& sat, const Observer& o, d
 }
 
 
+
+
 // --- The search the device uses: float SGP4 (fast_orbit.h), passes reaching the minimum
-// elevation only, visibility by its edges rather than a sampled track. ---------------------
+// elevation only, visibility by its edges rather than a sampled track. Its times are float
+// seconds from jdStart (to 1/64 s three days on); each event's Julian Date is worked out
+// once, in double. No double arithmetic per evaluation: on the Tab5 it is software. ----------
 
 namespace {
 
@@ -172,39 +178,42 @@ struct FastSearch {
     const FastOrbit& orbit;  // startAt() the search's start
     const FastSky& sky;
 
-    bool pos(double t, Vec3f& r) const { return orbit.positionFrom(static_cast<float>(t / 60.0), r); }
-    float el(double t, float* range = nullptr) const {
+    bool pos(float t, Vec3f& r) const { return orbit.positionFrom(t / 60.0f, r); }
+    // Elevation (degrees), and the range and the satellite's distance from the Earth's centre
+    // (km) if wanted; -90 (the others untouched) where the model can't place it.
+    float el(float t, float* range = nullptr, float* centre = nullptr) const {
         ++g_passStats.elCalls;
         Vec3f r;
         if (!pos(t, r)) return -90.0f;
-        return sky.elevation(r, static_cast<float>(t), range);
+        if (centre) *centre = __builtin_sqrtf(fmaF(r.x, r.x, fmaF(r.y, r.y, r.z * r.z)));
+        return sky.elevation(r, t, range);
     }
 };
 
 // Bisects to half a second for where f changes between a and b (seconds).
 template <class F>
-double edgeS(F f, double a, double b) {
+float edgeS(F f, float a, float b) {
     const bool atA = f(a);
-    while (b - a > 0.5) {
-        const double m = 0.5 * (a + b);
+    while (b - a > 0.5f) {
+        const float m = 0.5f * (a + b);
         if (f(m) == atA) a = m;
         else b = m;
     }
-    return 0.5 * (a + b);
+    return 0.5f * (a + b);
 }
 
 // Where a smooth value g(x) crosses `target` between a and b (g(a), g(b) on either side),
 // to half a second: regula falsi with the Illinois step, a few evaluations where halving
 // takes seven or more.
 template <class G>
-double crossS(G g, float target, double a, double b, float ga, float gb) {
+float crossS(G g, float target, float a, float b, float ga, float gb) {
     ga -= target;
     gb -= target;
     int side = 0;
-    for (int i = 0; i < 40 && b - a > 0.5; ++i) {
-        double x = (ga == gb) ? 0.5 * (a + b) : b - gb * (b - a) / (gb - ga);
+    for (int i = 0; i < 40 && b - a > 0.5f; ++i) {
+        float x = (ga == gb) ? 0.5f * (a + b) : b - gb * (b - a) / (gb - ga);
         // Keep each step a quarter of a second inside the bracket, so it always shrinks.
-        x = std::min(std::max(x, a + 0.25), b - 0.25);
+        x = std::min(std::max(x, a + 0.25f), b - 0.25f);
         const float gx = g(x) - target;
         if ((gx < 0) == (ga < 0)) {
             a = x;
@@ -218,44 +227,71 @@ double crossS(G g, float target, double a, double b, float ga, float gb) {
             side = 1;
         }
     }
-    return 0.5 * (a + b);
+    return 0.5f * (a + b);
 }
 
-// Float twins of magnitude(), extinction() and skyLimit() (astro.cpp) for the search's inner
-// loop: in double on the Tab5 they doubled the whole search (pow and log10 in software).
-inline float magnitudeF(float stdMag, float rangeKm, float phase) {
-    const float f = sinf(phase) + (static_cast<float>(kPi) - phase) * cosf(phase);
-    if (std::isnan(stdMag) || f <= 1e-9f) return NAN;
-    return stdMag + 5.0f * log10f(rangeKm / 1000.0f) - 2.5f * log10f(f);
-}
+// The satellite's path through one pass: positions from the float model every h seconds
+// (h at most 60; each knot worked out when first wanted) and between them by cubic
+// interpolation through the nearest four. Against double SGP4 over the visual group's 48
+// hours it is as close as each position worked out outright (0.21 km at worst, 0.042 km
+// rms, both: the float model's own error), for a fraction of the work: everything the search
+// asks about a pass it has found - its edges, peak, visibility, shadow - comes from it.
+class PassPath {
+public:
+    explicit PassPath(const FastOrbit& orbit) : orbit_(orbit) {}
 
-inline float extinctionF(float elDeg) {
-    if (elDeg < 0.5f) elDeg = 0.5f;
-    const float airmass = 1.0f / (sinf(elDeg * static_cast<float>(kDeg)) + 0.50572f * powf(elDeg + 6.07995f, -1.6364f));
-    return 0.25f * (airmass - 1.0f);
-}
-
-inline float skyLimitF(int bortle, float sunElDeg, float moonElDeg, float moonLit) {
-    const float dark = static_cast<float>(bortleLimit(bortle));
-    float limit = dark;
-    if (sunElDeg > -18.0f) {
-        const float twilight = sunElDeg >= -6.0f ? 1.0f : sunElDeg >= -12.0f ? 1.0f + (-6.0f - sunElDeg) * (4.0f / 6.0f)
-                                                                           : 5.0f + (-12.0f - sunElDeg) * (2.6f / 6.0f);
-        limit = std::min(limit, twilight);
+    // Knots from `from` to `to` (seconds), at least four.
+    void reset(float from, float to) {
+        const float span = to - from;
+        n_ = std::max(3, static_cast<int>(span / 60.0f) + 1);
+        h_ = span / static_cast<float>(n_);
+        t0_ = from;
+        r_.resize(n_ + 1);
+        state_.assign(n_ + 1, 0);
+        ready_.assign(n_ - 2, 0);
     }
-    if (moonElDeg > 0 && moonLit > 0) {
-        const float darkness = std::min(1.0f, std::max(0.0f, (dark - 4.0f) / 3.6f));
-        limit -= 1.5f * moonLit * sinf(moonElDeg * static_cast<float>(kDeg)) * darkness;
-    }
-    return limit;
-}
 
-bool litF(const Vec3f& r, const Vec3f& s) {
-    const float along = r.x * s.x + r.y * s.y + r.z * s.z;
-    if (along > 0) return true;
-    const float x = r.x - s.x * along, y = r.y - s.y * along, z = r.z - s.z * along;
-    return x * x + y * y + z * z > static_cast<float>(kEarthRadiusKm * kEarthRadiusKm);
-}
+    // The position at x (within the knots); where the model refuses a knot it needs (an
+    // orbit decaying, or nonsense elements), the model's own position there instead.
+    bool at(float x, Vec3f& r) {
+        // The four knots i..i+3 around x, x between i+1 and i+2 bar the ends; s from knot i+1.
+        const float u = (x - t0_) / h_;
+        const int i = std::min(std::max(static_cast<int>(floorF(u)) - 1, 0), n_ - 3);
+        if (!ready_[i]) return fillThenAt(i, x, r);  // (a tail call: the rest needs no frame)
+        const Vec3f* p = &r_[i];
+        const float s = u - static_cast<float>(i + 1);
+        // Lagrange's weights for knots at s = -1, 0, 1, 2.
+        const float a = s + 1.0f, c = s - 1.0f, d = s - 2.0f;
+        const float sc = s * c, ad = a * d;
+        const float w0 = (sc * d) * (-1.0f / 6.0f), w1 = (ad * c) * 0.5f, w2 = (ad * s) * -0.5f, w3 = (sc * a) * (1.0f / 6.0f);
+        r.x = fmaF(w3, p[3].x, fmaF(w2, p[2].x, fmaF(w1, p[1].x, w0 * p[0].x)));
+        r.y = fmaF(w3, p[3].y, fmaF(w2, p[2].y, fmaF(w1, p[1].y, w0 * p[0].y)));
+        r.z = fmaF(w3, p[3].z, fmaF(w2, p[2].z, fmaF(w1, p[1].z, w0 * p[0].z)));
+        return true;
+    }
+
+private:
+    // Works out knots i..i+3 not yet worked out: false if the model refuses any. Each run of
+    // four placed knots marks its start ready.
+    __attribute__((noinline)) bool fill(int i) {
+        for (int j = i; j < i + 4; ++j) {
+            if (state_[j] == 0) state_[j] = orbit_.positionFrom(fmaF(static_cast<float>(j), h_, t0_) / 60.0f, r_[j]) ? 1 : 2;
+            if (state_[j] != 1) return false;
+        }
+        ready_[i] = 1;
+        return true;
+    }
+    __attribute__((noinline)) bool fillThenAt(int i, float x, Vec3f& r) {
+        return fill(i) ? at(x, r) : orbit_.positionFrom(x / 60.0f, r);
+    }
+
+    const FastOrbit& orbit_;
+    float t0_ = 0, h_ = 60;
+    int n_ = 3;
+    std::vector<Vec3f> r_;
+    std::vector<uint8_t> state_;  // each knot's: 0 not worked out yet, 1 placed, 2 refused
+    std::vector<uint8_t> ready_;  // 1 where knots i..i+3 are all placed
+};
 
 }  // namespace
 
@@ -266,10 +302,16 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
     orbit.startAt((jdStart - sat.epochJd()) * 1440.0);
     const FastSky sky(o, jdStart);
     const FastSearch f{orbit, sky};
-    auto elAt = [&](double x) { return f.el(x); };
+    // A pass once found: its path (PassPath), and the elevation along it.
+    PassPath path(orbit);
+    auto elAt = [&](float x) {
+        ++g_passStats.elCalls;
+        Vec3f r;
+        return path.at(x, r) ? sky.elevation(r, x) : -90.0f;
+    };
     const float minEl = static_cast<float>(set.minElevationDeg);
     const float sunMax = static_cast<float>(set.sunMaxElevationDeg);
-    auto jdAt = [&](double t) { return jdStart + t / kSecondsPerDay; };
+    auto jdAt = [&](float t) { return jdStart + static_cast<double>(t) * (1.0 / kSecondsPerDay); };
 
     // Steps: near the horizon, a third of the shortest pass that reaches the minimum elevation
     // (so each such pass has samples above the horizon), from the lowest the orbit goes: a pass
@@ -277,41 +319,86 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
     // L0 and Lm the central angles at which the satellite is at 0 and at m; the ISS's lasts
     // 6.7 minutes at 5 degrees. Below the horizon, as far as the elevation can't climb back
     // in the time (its rate under 1.5 v / range, the range shrinking by at most v a second).
-    const double hLow = std::max(sat.perigeeKm(), 150.0);
-    const double ratio = kEarthRadiusKm / (kEarthRadiusKm + hLow);
-    const double m = std::max(set.minElevationDeg, 0.0) * kDeg;
-    const double l0 = std::acos(ratio);
-    const double lm = kPi / 2 - m - std::asin(ratio * std::cos(m));
-    const double shortest = sat.periodMinutes() * 60.0 * std::acos(std::cos(l0) / std::cos(lm)) / kPi;
-    const double base = std::min(std::max(shortest / 3.0, 20.0), 150.0);
-    const double rp = kEarthRadiusKm + std::max(sat.perigeeKm(), 100.0);
-    const double a = kEarthRadiusKm + 0.5 * (sat.perigeeKm() + sat.apogeeKm());
-    const double vMax = std::sqrt(398600.4418 * (2.0 / rp - 1.0 / a));
-    const double end = (jdEnd - jdStart) * kSecondsPerDay;
-    const double hardEnd = end + kSecondsPerDay;
+    // Worked out once, in float (step sizes need no more).
+    constexpr float kDegF = static_cast<float>(kDeg);
+    constexpr float kPiF = static_cast<float>(kPi);
+    constexpr float kReF = static_cast<float>(kEarthRadiusKm);
+    const float perigee = static_cast<float>(sat.perigeeKm()), apogee = static_cast<float>(sat.apogeeKm());
+    const float ratio = kReF / (kReF + std::max(perigee, 150.0f));
+    const float mEl = std::max(minEl, 0.0f) * kDegF;
+    float sinM, cosM, sinLm, cosLm;
+    fastSinCos(mEl, sinM, cosM);
+    const float lm = (0.5f * kPiF - mEl) - fastAsin(ratio * cosM);
+    fastSinCos(lm, sinLm, cosLm);
+    // (cos L0 is the ratio itself.)
+    const float shortest = (static_cast<float>(sat.periodMinutes()) * 60.0f) * fastAcos(std::min(1.0f, ratio / cosLm)) / kPiF;
+    const float base = std::min(std::max(shortest / 3.0f, 20.0f), 150.0f);
+    const float rp = kReF + std::max(perigee, 100.0f);
+    const float aSemi = fmaF(0.5f, perigee + apogee, kReF);
+    const float vMax = __builtin_sqrtf(398600.4418f * (2.0f / rp - 1.0f / aSemi));
+    const float end = static_cast<float>((jdEnd - jdStart) * kSecondsPerDay);
+    const float hardEnd = end + static_cast<float>(kSecondsPerDay);
+    constexpr float kStepK = static_cast<float>(kDeg / 1.5);
+    // And as far as the satellite's direction from the Earth's centre can't turn to within
+    // the observer's horizon in the time: it is at angle psi from the observer's (geodetic)
+    // up, seen when r cos psi >= h0 (the observer's height along up from the centre), so never
+    // while psi exceeds acos(h0 / r) for its highest r; and psi changes at most at v / r + the
+    // Earth's rate (taken 1.2 times its perigee's, and 2 degrees kept in hand, as above).
+    const FastSkyConsts& sk = sky.consts();
+    const float h0 = -fmaF(sk.nObsX, sk.u0, fmaF(sk.nObsY, sk.u1, sk.nObsZ * sk.u2));
+    const float psiMax = fastAcos(std::min(1.0f, h0 / ((kReF + 50.0f) + apogee))) + 2.0f * kDegF;
+    const float perTurn = 1.0f / fmaF(1.2f, vMax / rp, static_cast<float>(kEarthRotation));
+    // psi from a sample's elevation, range and distance from the centre (pi if not placed).
+    auto psiOf = [&](float e, float rg, float ctr) {
+        if (!(ctr > 0)) return kPiF;
+        return fastAcos(std::min(1.0f, std::max(-1.0f, fmaF(rg, fastSin(e * kDegF), h0) / ctr)));
+    };
+    // Whether a pass reaches the minimum elevation, from its samples: psi can be no less than
+    // (psi1 + psi2) / 2 - (the rate above) dt / 2 between two samples dt apart, and the
+    // satellite at r is at the minimum elevation m when psi = acos((h0 / r) cos m) - m (half a
+    // degree kept in hand for the observer's geodetic up, r its highest). Elevation itself
+    // can't say: from a low orbit it peaks too sharply between samples.
+    const float halfTurn = 0.5f / perTurn;
+    float sinMinEl, cosMinEl;
+    fastSinCos(minEl * kDegF, sinMinEl, cosMinEl);
+    const float psiSeen = fastAcos(std::min(1.0f, (h0 / ((kReF + 50.0f) + apogee)) * cosMinEl)) - minEl * kDegF + 0.5f * kDegF;
+    auto lowest = [&](float psi1, float psi2, float dt) { return fmaF(-halfTurn, dt, 0.5f * (psi1 + psi2)); };
+
+    // The Sun and the Moon, in float from jdStart (made at the first pass that needs them).
+    std::optional<FastSunMoon> bodies;
+    const bool judge = set.bortle > 0 && !std::isnan(set.stdMag);
+    const float dark = static_cast<float>(bortleLimit(set.bortle));
+    const float darkness = std::min(1.0f, std::max(0.0f, (dark - 4.0f) / 3.6f));
 
     std::vector<Pass> passes;
-    double t = 0;
-    float range = 0;
-    float el = f.el(t, &range);
+    float t = 0;
+    float range = 0, centre = 0;
+    float el = f.el(t, &range, &centre);
     bool inPass = el >= 0.0f;
     // The samples either side of the rise (refined only for a pass worth keeping), and the
     // highest sample, for the peak's bracket.
-    double riseA = 0, riseB = 0;
+    float riseA = 0, riseB = 0;
     float riseElA = el, riseElB = el;
     bool upAtStart = inPass;
-    double tSampledMax = 0;
+    float tSampledMax = 0;
     float sampledMax = el;
+    // psi at the pass's last sample, and the least it can have been since the rise.
+    float psiLast = inPass ? psiOf(el, range, centre) : kPiF, psiLeast = inPass ? psiLast : kPiF;
     while (t < hardEnd) {
         if (!inPass && t >= end) break;
-        double step = base;
+        float step = base;
         if (el < -2.0f) {
-            const double k = (-el - 2.0) * kDeg / 1.5;
-            step = std::max(base, k * range / (vMax * (1.0 + k)));
+            // k = (-el - 2) deg / 1.5; step = k range / (v (1 + k)).
+            const float below = -el - 2.0f;
+            step = std::max(base, (below * kStepK * range) / (vMax * fmaF(below, kStepK, 1.0f)));
+            if (centre > 0) {
+                const float cosPsi = fmaF(range, fastSin(el * kDegF), h0) / centre;
+                step = std::max(step, (fastAcos(cosPsi) - psiMax) * perTurn);
+            }
         }
-        const double next = t + step;
-        float nextRange = 0;
-        const float elNext = f.el(next, &nextRange);
+        const float next = t + step;
+        float nextRange = 0, nextCentre = 0;
+        const float elNext = f.el(next, &nextRange, &nextCentre);
         if (!inPass && elNext >= 0.0f) {
             riseA = t;
             riseB = next;
@@ -321,30 +408,37 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
             inPass = true;
             sampledMax = elNext;
             tSampledMax = next;
+            psiLast = psiOf(elNext, nextRange, nextCentre);
+            psiLeast = lowest(psiOf(el, range, centre), psiLast, step);
         } else if (inPass && elNext >= 0.0f) {
             if (elNext > sampledMax) {
                 sampledMax = elNext;
                 tSampledMax = next;
             }
+            const float psiNext = psiOf(elNext, nextRange, nextCentre);
+            psiLeast = std::min(psiLeast, lowest(psiLast, psiNext, step));
+            psiLast = psiNext;
         } else if (inPass) {
             inPass = false;
-            // Low passes: the curve is flat at its top, within a degree or so of the samples.
-            if (sampledMax >= minEl - 2.0f) {
-                const double aos = upAtStart ? 0.0 : crossS(elAt, 0.0f, riseA, riseB, riseElA, riseElB);
-                const double los = crossS(elAt, 0.0f, t, next, el, elNext);
+            psiLeast = std::min(psiLeast, lowest(psiLast, psiOf(elNext, nextRange, nextCentre), step));
+            // Refined if it may reach the minimum elevation (or its samples come within 2 degrees).
+            if (sampledMax >= minEl - 2.0f || psiLeast <= psiSeen) {
+                path.reset(upAtStart ? 0.0f : riseA, next);
+                const float aos = upAtStart ? 0.0f : crossS(elAt, 0.0f, riseA, riseB, riseElA, riseElB);
+                const float los = crossS(elAt, 0.0f, t, next, el, elNext);
                 // The peak lies within a step of the highest sample.
-                double lo = std::max(aos, tSampledMax - base), hi = std::min(los, tSampledMax + base);
-                const double g = 0.5 * (std::sqrt(5.0) - 1.0);
-                double c = hi - g * (hi - lo), d = lo + g * (hi - lo);
-                float fc = f.el(c), fd = f.el(d);
-                while (hi - lo > 1.0) {
-                    if (fc > fd) { hi = d; d = c; fd = fc; c = hi - g * (hi - lo); fc = f.el(c); }
-                    else { lo = c; c = d; fc = fd; d = lo + g * (hi - lo); fd = f.el(d); }
+                float lo = std::max(aos, tSampledMax - base), hi = std::min(los, tSampledMax + base);
+                constexpr float g = 0.6180339887498949f;  // (sqrt(5) - 1) / 2
+                float c = fmaF(-g, hi - lo, hi), d = fmaF(g, hi - lo, lo);
+                float fc = elAt(c), fd = elAt(d);
+                while (hi - lo > 1.0f) {
+                    if (fc > fd) { hi = d; d = c; fd = fc; c = fmaF(-g, hi - lo, hi); fc = elAt(c); }
+                    else { lo = c; c = d; fc = fd; d = fmaF(g, hi - lo, lo); fd = elAt(d); }
                 }
-                const double tMax = 0.5 * (lo + hi);
+                const float tMax = 0.5f * (lo + hi);
                 Vec3f r;
                 float azM = 0, elM = -90, rgM = 0;
-                if (f.pos(tMax, r)) sky.lookAt(r, static_cast<float>(tMax), azM, elM, rgM);
+                if (path.at(tMax, r)) sky.lookAt(r, tMax, azM, elM, rgM);
                 if (elM >= minEl) {
                     Pass p;
                     p.norad = sat.norad();
@@ -354,69 +448,59 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
                     p.maxEl = elM;
                     p.maxAz = azM;
                     float az, e2, rg;
-                    if (f.pos(aos, r)) { sky.lookAt(r, static_cast<float>(aos), az, e2, rg); p.aosAz = az; }
-                    if (f.pos(los, r)) { sky.lookAt(r, static_cast<float>(los), az, e2, rg); p.losAz = az; }
+                    if (path.at(aos, r)) { sky.lookAt(r, aos, az, e2, rg); p.aosAz = az; }
+                    if (path.at(los, r)) { sky.lookAt(r, los, az, e2, rg); p.losAz = az; }
                     // The Sun for the pass, fixed in space for its few minutes; the Earth's
-                    // turning under it gives the twilight.
-                    const Vec3 sunD = sunPosition(p.maxJd);
-                    const Vec3f sunKm{static_cast<float>(sunD.x), static_cast<float>(sunD.y), static_cast<float>(sunD.z)};
-                    const float sn = 1.0f / sqrtf(sunKm.x * sunKm.x + sunKm.y * sunKm.y + sunKm.z * sunKm.z);
+                    // turning under it gives the twilight. The Moon too, for the naked-eye limit.
+                    if (!bodies) bodies.emplace(jdStart);
+                    const Vec3f sunKm = bodies->sun(tMax);
+                    const float sn = 1.0f / sqrtf(fmaF(sunKm.x, sunKm.x, fmaF(sunKm.y, sunKm.y, sunKm.z * sunKm.z)));
                     const Vec3f sunDir{sunKm.x * sn, sunKm.y * sn, sunKm.z * sn};
-                    auto sunEl = [&](double x) { return sky.elevation(sunKm, static_cast<float>(x)); };
-                    // The Moon too, fixed in space for the pass, for the naked-eye limit.
-                    const bool judge = set.bortle > 0 && !std::isnan(set.stdMag);
-                    Vec3f moonKm{};
-                    float moonLit = 0;
+                    FastPassConsts v{};
+                    v.sunX = sunKm.x, v.sunY = sunKm.y, v.sunZ = sunKm.z;
+                    v.sunDirX = sunDir.x, v.sunDirY = sunDir.y, v.sunDirZ = sunDir.z;
+                    v.minEl = minEl;
+                    v.sunMax = sunMax;
+                    v.stdMag = static_cast<float>(set.stdMag);
+                    v.judge = judge ? 1 : 0;
                     if (judge) {
-                        const Vec3 m = moonPosition(p.maxJd);
-                        moonKm = {static_cast<float>(m.x), static_cast<float>(m.y), static_cast<float>(m.z)};
-                        moonLit = static_cast<float>(moonIlluminated(p.maxJd));
+                        const Vec3f moonKm = bodies->moon(tMax);
+                        v.moonX = moonKm.x, v.moonY = moonKm.y, v.moonZ = moonKm.z;
+                        v.dark = dark;
+                        v.moonK = 1.5f * FastSunMoon::moonLit(sunKm, moonKm) * darkness;
                     }
+                    auto sunEl = [&](float x) { return sky.elevation(sunKm, x); };
+                    auto seen = [&](float x, int level, float* out) {
+                        ++g_passStats.pointCalls;
+                        Vec3f q;
+                        return path.at(x, q) && sky.seen(q, v, x, level, out) != 0;
+                    };
+                    auto seenOnly = [&](float x) { return seen(x, 0, nullptr); };
                     // Above the minimum elevation from u0 to u1.
                     // (A pass already above it at the window's start, or still above it at the
                     // end, has no edge to find there.)
-                    const float elAos = f.el(aos), elLos = f.el(los);
-                    const double u0 = elAos >= minEl ? aos : crossS(elAt, minEl, aos, tMax, elAos, elM);
-                    const double u1 = elLos >= minEl ? los : crossS(elAt, minEl, tMax, los, elM, elLos);
-                    auto seenAt = [&](double x, float* mag, float* margin = nullptr) {
-                        ++g_passStats.pointCalls;
-                        Vec3f q;
-                        if (!f.pos(x, q)) return false;
-                        float rgX = 0;
-                        const float elX = sky.elevation(q, static_cast<float>(x), &rgX);
-                        if (elX < minEl) return false;
-                        const float sunX = sunEl(x);
-                        if (sunX > sunMax || !litF(q, sunDir)) return false;
-                        if (mag) {
-                            const Vec3f ob = sky.observerTeme(static_cast<float>(x));
-                            const float tx = ob.x - q.x, ty = ob.y - q.y, tz = ob.z - q.z;
-                            const float tn = sqrtf(tx * tx + ty * ty + tz * tz);
-                            float c = (tx * sunDir.x + ty * sunDir.y + tz * sunDir.z) / tn;
-                            c = c > 1 ? 1 : (c < -1 ? -1 : c);
-                            *mag = magnitudeF(static_cast<float>(set.stdMag), tn, acosf(c));
-                            if (margin && judge && !std::isnan(*mag)) {
-                                const float moonEl = sky.elevation(moonKm, static_cast<float>(x));
-                                *margin = skyLimitF(set.bortle, sunX, moonEl, moonLit) - (*mag + extinctionF(elX));
-                            }
-                        }
-                        return true;
-                    };
+                    const float elAos = elAt(aos), elLos = elAt(los);
+                    const float u0 = elAos >= minEl ? aos : crossS(elAt, minEl, aos, tMax, elAos, elM);
+                    const float u1 = elLos >= minEl ? los : crossS(elAt, minEl, tMax, los, elM, elLos);
                     // A daytime pass is never seen: the Sun moves less than 4 degrees in a pass.
-                    if (!(sunEl(u0) > sunMax && sunEl(u1) > sunMax)) {
-                        double first = -1, last = -1;
-                        double prev = u0;
+                    const bool daytime = sunEl(u0) > sunMax && sunEl(u1) > sunMax;
+                    if (!daytime) {
+                        // Seen or not every 10 s, and the brightness and the naked-eye margin there.
+                        float first = -1, last = -1;
+                        float prev = u0;
                         bool prevSeen = false;
-                        for (double x = u0;; x += 10.0) {
+                        for (float x = u0;; x += 10.0f) {
                             if (x > u1) x = u1;
-                            float m = NAN, margin = NAN;
-                            const bool s = seenAt(x, &m, &margin);
+                            float out[2] = {NAN, NAN};
+                            const bool s = seen(x, 2, out);
+                            const float m = out[0], margin = out[1];
                             if (!std::isnan(margin) && (std::isnan(p.bestMargin) || margin > p.bestMargin)) p.bestMargin = margin;
                             if (s) {
-                                if (first < 0) first = x > u0 && !prevSeen ? edgeS([&](double y) { return seenAt(y, nullptr); }, prev, x) : x;
+                                if (first < 0) first = x > u0 && !prevSeen ? edgeS(seenOnly, prev, x) : x;
                                 last = x;
                                 if (!std::isnan(m) && (std::isnan(p.peakMag) || m < p.peakMag)) p.peakMag = m;
                             } else if (prevSeen) {
-                                last = edgeS([&](double y) { return seenAt(y, nullptr); }, prev, x);
+                                last = edgeS(seenOnly, prev, x);
                             }
                             prevSeen = s;
                             prev = x;
@@ -427,51 +511,50 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
                             p.nakedEye = !std::isnan(p.bestMargin) && p.bestMargin > 0;
                             p.visStartJd = jdAt(first);
                             p.visEndJd = jdAt(last);
-                            if (f.pos(first, r)) { sky.lookAt(r, static_cast<float>(first), az, e2, rg); p.visStartAz = az; p.visStartEl = e2; }
-                            if (f.pos(last, r)) { sky.lookAt(r, static_cast<float>(last), az, e2, rg); p.visEndAz = az; p.visEndEl = e2; }
+                            if (path.at(first, r)) { sky.lookAt(r, first, az, e2, rg); p.visStartAz = az; p.visStartEl = e2; }
+                            if (path.at(last, r)) { sky.lookAt(r, last, az, e2, rg); p.visEndAz = az; p.visEndEl = e2; }
                         }
-                    }
-                    // Into and out of the Earth's shadow while up (only where it can be seen: not
-                    // in daylight): sunlight checked every 15 s, each change found to half a second.
-                    if (!(sunEl(u0) > sunMax && sunEl(u1) > sunMax)) {
-                        auto lit = [&](double x) {
+                        // Into and out of the Earth's shadow while up (only where it can be
+                        // seen: not in daylight): sunlight checked every 15 s, each change found
+                        // to half a second.
+                        auto lit = [&](float x) {
                             Vec3f q;
-                            return f.pos(x, q) && litF(q, sunDir);
+                            return path.at(x, q) && sunlitF(q, sunDir);
                         };
                         bool was = lit(aos);
-                        double prev = aos;
-                        for (double x = aos + 15.0;; x += 15.0) {
+                        float prevL = aos;
+                        for (float x = aos + 15.0f;; x += 15.0f) {
                             if (x > los) x = los;
                             const bool now = lit(x);
                             if (now != was) {
-                                const double at = edgeS(lit, prev, x);
+                                const float at = edgeS(lit, prevL, x);
                                 if (was && p.shadowInJd == 0) p.shadowInJd = jdAt(at);
                                 if (!was && p.shadowOutJd == 0) p.shadowOutJd = jdAt(at);
                             }
                             was = now;
-                            prev = x;
+                            prevL = x;
                             if (x >= los) break;
                         }
-                    }
-                    if (p.visible) {
-                        // Why the visible part ends: what fails just after it.
-                        const double after = (p.visEndJd - jdStart) * kSecondsPerDay + 1.0;
-                        Vec3f q;
-                        if (after >= (los - 0.5)) p.visibleEnds = Pass::End::Set;
-                        else if (!f.pos(after, q) || !litF(q, sunDir)) p.visibleEnds = Pass::End::Shadow;
-                        else if (f.el(after) < minEl) p.visibleEnds = Pass::End::Low;
-                        else p.visibleEnds = Pass::End::Twilight;
+                        if (p.visible) {
+                            // Why the visible part ends: what fails just after it.
+                            const float after = last + 1.0f;
+                            Vec3f q;
+                            if (after >= los - 0.5f) p.visibleEnds = Pass::End::Set;
+                            else if (!path.at(after, q) || !sunlitF(q, sunDir)) p.visibleEnds = Pass::End::Shadow;
+                            else if (elAt(after) < minEl) p.visibleEnds = Pass::End::Low;
+                            else p.visibleEnds = Pass::End::Twilight;
+                        }
                     }
                     if (set.keepTrack) {
-                        for (double x = aos;; x += 5.0) {
+                        for (float x = aos;; x += 5.0f) {
                             if (x > los) x = los;
                             PassPoint q{jdAt(x), 0, -90, NAN, false};
-                            if (f.pos(x, r)) {
+                            if (path.at(x, r)) {
                                 float rg2;
-                                sky.lookAt(r, static_cast<float>(x), q.az, q.el, rg2);
-                                q.sunlit = litF(r, sunDir);
-                                float m = NAN;
-                                if (q.sunlit && seenAt(x, &m)) q.mag = m;
+                                sky.lookAt(r, x, q.az, q.el, rg2);
+                                q.sunlit = sunlitF(r, sunDir);
+                                float out[2] = {NAN, NAN};
+                                if (q.sunlit && seen(x, 1, out)) q.mag = out[0];
                             }
                             p.track.push_back(q);
                             if (x >= los) break;
@@ -484,6 +567,7 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
         t = next;
         el = elNext;
         range = nextRange;
+        centre = nextCentre;
     }
     return passes;
 }
@@ -495,19 +579,26 @@ std::vector<PassPoint> passTrack(const Satellite& sat, const Observer& o, double
     const bool fast = orbit.init(sat);
     if (fast) orbit.startAt((jdFrom - sat.epochJd()) * 1440.0);
     const FastSky sky(o, jdFrom);
-    const Vec3 sunD = sunPosition(0.5 * (jdFrom + jdTo));
-    const Vec3f sunKm{static_cast<float>(sunD.x), static_cast<float>(sunD.y), static_cast<float>(sunD.z)};
-    const float sn = 1.0f / sqrtf(sunKm.x * sunKm.x + sunKm.y * sunKm.y + sunKm.z * sunKm.z);
+    const float span = static_cast<float>((jdTo - jdFrom) * kSecondsPerDay);
+    const Vec3f sunKm = FastSunMoon(jdFrom, false).sun(0.5f * span);
+    const float sn = 1.0f / sqrtf(fmaF(sunKm.x, sunKm.x, fmaF(sunKm.y, sunKm.y, sunKm.z * sunKm.z)));
     const Vec3f sunDir{sunKm.x * sn, sunKm.y * sn, sunKm.z * sn};
-    const double span = (jdTo - jdFrom) * kSecondsPerDay;
-    track.reserve(static_cast<size_t>(span / stepSeconds) + 2);
-    for (double x = 0;; x += stepSeconds) {
-        if (x > span) x = span;
-        PassPoint q{jdFrom + x / kSecondsPerDay, 0, -90, NAN, false};
+    const float stdMag = static_cast<float>(set.stdMag);
+    const float step = static_cast<float>(stepSeconds);
+    track.reserve(static_cast<size_t>(span / step) + 2);
+    // The positions along the pass's path, as the search's; each point's Julian Date one
+    // step on from the last (one double addition), the last point's jdTo.
+    PassPath path(orbit);
+    if (fast) path.reset(0.0f, span);
+    const double stepDays = stepSeconds / kSecondsPerDay;
+    double jd = jdFrom;
+    for (float x = 0;; x += step, jd += stepDays) {
+        if (x >= span) x = span, jd = jdTo;
+        PassPoint q{jd, 0, -90, NAN, false};
         Vec3f r;
         bool ok;
         if (fast) {
-            ok = orbit.positionFrom(static_cast<float>(x / 60.0), r);
+            ok = path.at(x, r);
         } else {
             Vec3 rd, vd;
             ok = sat.at(q.jd, rd, vd);
@@ -515,15 +606,13 @@ std::vector<PassPoint> passTrack(const Satellite& sat, const Observer& o, double
         }
         if (ok) {
             float rg;
-            sky.lookAt(r, static_cast<float>(x), q.az, q.el, rg);
-            q.sunlit = litF(r, sunDir);
+            sky.lookAt(r, x, q.az, q.el, rg);
+            q.sunlit = sunlitF(r, sunDir);
             if (q.sunlit) {
-                const Vec3f ob = sky.observerTeme(static_cast<float>(x));
+                // The phase angle as FastSky::seen has it: the observer less the satellite.
+                const Vec3f ob = sky.observerTeme(x);
                 const float tx = ob.x - r.x, ty = ob.y - r.y, tz = ob.z - r.z;
-                const float tn = sqrtf(tx * tx + ty * ty + tz * tz);
-                float c = (tx * sunDir.x + ty * sunDir.y + tz * sunDir.z) / tn;
-                c = c > 1 ? 1 : (c < -1 ? -1 : c);
-                q.mag = magnitudeF(static_cast<float>(set.stdMag), tn, acosf(c));
+                q.mag = magnitudeFromCos(stdMag, rg, fmaF(tx, sunDir.x, fmaF(ty, sunDir.y, tz * sunDir.z)) / rg);
             }
         }
         track.push_back(q);

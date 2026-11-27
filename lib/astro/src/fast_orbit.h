@@ -50,6 +50,19 @@ struct FastSkyConsts {
     float u0, u1, u2;
 };
 
+// What a visibility sample (FastSky::seen) reads for one pass, besides the orbit and the
+// sky; shared with the assembly (FP_* offsets) as the others are.
+struct FastPassConsts {
+    float sunX, sunY, sunZ;           // the Sun (km, TEME), fixed in space for the pass
+    float sunDirX, sunDirY, sunDirZ;  // its direction
+    float moonX, moonY, moonZ;        // the Moon (km), fixed too
+    float minEl, sunMax;              // degrees: the lowest it's looked for, the Sun's highest
+    float stdMag;                     // its standard magnitude; NAN when unknown
+    float dark;                       // the sky's limiting magnitude for its Bortle class
+    float moonK;                      // 1.5 x the Moon's lit fraction x the dark sky's share
+    int32_t judge;                    // 1: the naked-eye margin wanted
+};
+
 // Assembly on, where it's built (-DASTRO_ASM, the Tab5): false for the C.
 extern bool useAsm;
 
@@ -102,6 +115,17 @@ public:
     // The observer's TEME position at `seconds` (km).
     Vec3f observerTeme(float seconds) const;
 
+    // One look at a pass (passes.cpp's visibility scan): the satellite at TEME position r,
+    // `seconds` after jd0. 1 when it is seen there - at or above v.minEl, in sunlight (a
+    // cylindrical shadow), the Sun at or below v.sunMax - else 0. When seen and level >= 1,
+    // out[0] = its magnitude (NAN when v.stdMag is, or on the unlit side); with level 2,
+    // v.judge and a magnitude, out[1] = the naked-eye margin: the sky's limit there and then
+    // (twilight, the Moon) less the magnitude and its extinction. out[] is left alone
+    // otherwise. The satellite, the Sun, the Moon and the observer share one turn of the Earth.
+    int seen(const Vec3f& r, const FastPassConsts& v, float seconds, int level, float out[2]) const;
+    // The C, whatever useAsm says (for the checks).
+    int seenC(const Vec3f& r, const FastPassConsts& v, float seconds, int level, float out[2]) const;
+
     const FastSkyConsts& consts() const { return k_; }
 
 private:
@@ -109,6 +133,34 @@ private:
     double jd0_;
     FastSkyConsts k_;
 };
+
+// The Sun and the Moon by astro.cpp's series (sunPosition, moonPosition: the same terms), in
+// float for times within a few days of jd0: each angle's value at jd0 worked out once in
+// double, its growth after that in float, so no double arithmetic per position (each Moon
+// in double was about 30 software sines on the Tab5). Within 1e-4 degrees and 1e-5 of the
+// distance of the double ones over 3 days (test_astro fast_sun_moon_matches_double).
+class FastSunMoon {
+public:
+    // withMoon false: the Sun only (moon() isn't to be called).
+    explicit FastSunMoon(double jd0, bool withMoon = true);
+    Vec3f sun(float seconds) const;   // km, mean equator of date
+    Vec3f moon(float seconds) const;  // km
+    // The fraction of the Moon's disc lit, 0 to 1 (moonIlluminated), from the two above.
+    static float moonLit(const Vec3f& sunKm, const Vec3f& moonKm);
+
+private:
+    enum { kSunL, kSunM, kMoonL, kA1, kA2, kA3, kA4, kA5, kA6, kB1, kB2, kB3, kB4, kAngles };
+    float at0_[kAngles] = {}, rate_[kAngles] = {};  // radians at jd0, radians a second
+    float cosEps_, sinEps_;
+};
+
+// The magnitude (astro::magnitude: a diffuse sphere) from the standard magnitude, the range
+// and the cosine of the phase angle, in float: NAN when stdMag is or on the unlit side.
+float magnitudeFromCos(float stdMag, float rangeKm, float cosPhase);
+
+// Whether a TEME position is in sunlight (astro::sunlit: a cylindrical shadow), the Sun's
+// direction given.
+bool sunlitF(const Vec3f& r, const Vec3f& sunDir);
 
 }  // namespace astro
 

@@ -19,9 +19,14 @@
 //   check bench WHAT N ASM                for instruction counts (run.sh COUNT=1): WHAT is pos
 //                                         (positionFrom), el (elevation), search (48 hours of
 //                                         findPasses for an ISS-like orbit, N times), searchcsv
-//                                         (48 hours for N satellites on stdin, 0 all); ASM 0 or 1
+//                                         (48 hours for N satellites on stdin, 0 all), predict (the
+//                                         device's whole prediction for the satellites on stdin: their
+//                                         brightness, the naked eye at Bortle 5, the first 50
+//                                         naked-eye passes' tracks), parse (only reading them, to
+//                                         take off predict's count); ASM 0 or 1
 //
 // Exits 0 only if nothing differs.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -376,6 +381,55 @@ int main(int argc, char** argv) {
                 ++done;
                 acc += static_cast<float>(findPasses(*s, o, j0, j0 + 2.0, set).size());
             }
+        } else if (what == "parse") {
+            // What predict reads before its work (the device times it apart): its count is
+            // taken off predict's.
+            for (const std::string& line : stdinLines()) acc += Satellite::fromCsv(line) ? 1.0f : 0.0f;
+        } else if (what == "predict") {
+            // The device's whole prediction (src/data/Predictor.cpp): 48 hours for each
+            // satellite on stdin (N of them, 0 for all) with its standard magnitude (the ISS
+            // -1.8, the rest 4.0) and the naked-eye judgement (Bortle 5), then the tracks of the
+            // first 50 naked-eye passes in the order the pass list shows them.
+            const double j0 = jdFromUnix(1795797085.0);
+            std::vector<std::unique_ptr<Satellite>> sats;
+            for (const std::string& line : stdinLines()) {
+                if (n > 0 && static_cast<long>(sats.size()) >= n) break;
+                if (auto s = Satellite::fromCsv(line)) sats.push_back(std::move(s));
+            }
+            struct Row {
+                Pass p;
+                const Satellite* s;
+            };
+            std::vector<Row> rows;
+            int visible = 0, naked = 0;
+            for (const auto& s : sats) {
+                if (j0 - s->epochJd() > 14.0) continue;
+                PassSettings set;
+                set.stdMag = s->norad() == 25544 ? -1.8 : 4.0;
+                set.bortle = 5;
+                set.keepTrack = false;
+                for (Pass& p : findPasses(*s, o, j0, j0 + 2.0, set)) {
+                    visible += p.visible;
+                    naked += p.nakedEye;
+                    rows.push_back({std::move(p), s.get()});
+                }
+            }
+            std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+                return (a.p.visible ? a.p.visStartJd : a.p.aosJd) < (b.p.visible ? b.p.visStartJd : b.p.aosJd);
+            });
+            int tracks = 0;
+            long points = 0;
+            for (const Row& r : rows) {
+                if (tracks >= 50) break;
+                if (!r.p.nakedEye) continue;
+                PassSettings ts;
+                ts.stdMag = r.p.norad == 25544 ? -1.8 : 4.0;
+                points += static_cast<long>(passTrack(*r.s, o, r.p.aosJd, r.p.losJd, ts).size());
+                ++tracks;
+            }
+            acc += static_cast<float>(points);
+            std::fprintf(stderr, "%zu passes, %d visible, %d naked-eye; %d tracks, %ld points\n", rows.size(), visible, naked, tracks,
+                         points);
         }
         sink = acc;
         (void)sink;

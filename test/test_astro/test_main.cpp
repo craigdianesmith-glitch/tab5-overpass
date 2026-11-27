@@ -252,6 +252,112 @@ static void fast_math_accuracy() {
     TEST_ASSERT_EQUAL_FLOAT(-pio2, fastAsin(-1.0f));
     TEST_ASSERT_EQUAL_FLOAT(pio2, fastAsin(std::nextafter(1.0f, 2.0f)));
     TEST_ASSERT_EQUAL_FLOAT(0.0f, fastAsin(0.0f));
+    // The brightness's (fast_math.h): acos within 3e-7 rad, its ends exact; ln and exp within
+    // 1.5e-7 relative (ln: of its size or 1, whichever is more); atan2 within 3e-7 rad.
+    double worstAcos = 0, worstLn = 0, worstExp = 0, worstAtan2 = 0;
+    for (int i = 0; i < 200000; ++i) {
+        const float c = static_cast<float>(next() * 2.0 - 1.0);
+        worstAcos = std::max(worstAcos, std::fabs(fastAcos(c) - std::acos(double(c))));
+        const float x = static_cast<float>(std::ldexp(1.0 + next(), static_cast<int>(next() * 80) - 40));
+        worstLn = std::max(worstLn, std::fabs(fastLn(x) - std::log(double(x))) / std::max(1.0, std::fabs(std::log(double(x)))));
+        const float y = static_cast<float>(next() * 40.0 - 20.0);
+        worstExp = std::max(worstExp, std::fabs(fastExp(y) / std::exp(double(y)) - 1.0));
+        const float ay = static_cast<float>((next() - 0.5) * std::pow(10.0, next() * 6 - 3));
+        const float ax = static_cast<float>((next() - 0.5) * std::pow(10.0, next() * 6 - 3));
+        worstAtan2 = std::max(worstAtan2, std::fabs(fastAtan2(ay, ax) - std::atan2(double(ay), double(ax))));
+    }
+    std::snprintf(msg, sizeof msg, "acos %.3g, ln %.3g, exp %.3g, atan2 %.3g", worstAcos, worstLn, worstExp, worstAtan2);
+    TEST_ASSERT_TRUE_MESSAGE(worstAcos < 3e-7 && worstLn < 1.5e-7 && worstExp < 1.5e-7 && worstAtan2 < 3e-7, msg);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, fastAcos(1.0f));
+    TEST_ASSERT_EQUAL_FLOAT(static_cast<float>(kPi), fastAcos(-1.0f));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, fastLn(1.0f));
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, fastExp(0.0f));
+}
+
+static void fast_sun_moon_matches_double() {
+    // The Sun and the Moon in float (FastSunMoon: the search's) against the double series
+    // they copy, every half hour for 3 days from 27 starts over 27 years: within 1e-4
+    // degrees and 1e-5 of the distance (5e-5 and 3e-7 measured), the Moon's lit fraction
+    // within 1e-5.
+    double worstSun = 0, worstMoon = 0, worstR = 0, worstLit = 0;
+    for (double jd0 = 2460000.5; jd0 < 2470000; jd0 += 371.3) {
+        const FastSunMoon b(jd0);
+        for (double sec = 0; sec <= 3 * 86400; sec += 1800) {
+            const double jd = jd0 + sec / 86400;
+            const Vec3 sd = sunPosition(jd), md = moonPosition(jd);
+            const Vec3f sf = b.sun(static_cast<float>(sec)), mf = b.moon(static_cast<float>(sec));
+            auto angle = [](Vec3 a, Vec3f f) {
+                const Vec3 g{f.x, f.y, f.z};
+                return std::acos(std::min(1.0, dot(a, g) / (norm(a) * norm(g)))) / kDeg;
+            };
+            worstSun = std::max(worstSun, angle(sd, sf));
+            worstMoon = std::max(worstMoon, angle(md, mf));
+            worstR = std::max(worstR, std::fabs(norm(Vec3{sf.x, sf.y, sf.z}) / norm(sd) - 1));
+            worstR = std::max(worstR, std::fabs(norm(Vec3{mf.x, mf.y, mf.z}) / norm(md) - 1));
+            worstLit = std::max(worstLit, std::fabs(FastSunMoon::moonLit(sf, mf) - moonIlluminated(jd)));
+        }
+        // The Sun alone, as passTrack makes it.
+        const Vec3f s1 = FastSunMoon(jd0, false).sun(3600.0f), s2 = b.sun(3600.0f);
+        TEST_ASSERT_TRUE(s1.x == s2.x && s1.y == s2.y && s1.z == s2.z);
+    }
+    char msg[120];
+    std::snprintf(msg, sizeof msg, "Sun %.3g deg, Moon %.3g deg, distance %.3g, lit %.3g", worstSun, worstMoon, worstR, worstLit);
+    TEST_ASSERT_TRUE_MESSAGE(worstSun < 1e-4 && worstMoon < 1e-4 && worstR < 1e-5 && worstLit < 1e-5, msg);
+}
+
+static void brightness_matches_double() {
+    // A visibility sample's magnitude and naked-eye margin (FastSky::seen, in float) against
+    // astro.cpp's double magnitude(), skyLimit() and extinction() of the same satellite, Sun
+    // and Moon: the test orbit through 3 days from Glasgow, every lit moment above 0.5
+    // degrees, Bortle 1 to 9, under twilight and the Moon: within 0.003 magnitudes. (Phase
+    // angles past 170 degrees are left out: backlit, magnitude 10 or fainter, where the phase
+    // from a float dot product has a few millionths of a radian left and the magnitude grows
+    // as its cube: 0.03 apart at 179.7 degrees, as it was with acosf.)
+    auto sat = Satellite::fromCsv(kTestStation);
+    const Observer o{55.8642, -4.2518, 40};
+    const double j0 = jdFromUnix(1795780800.0);
+    FastOrbit f;
+    TEST_ASSERT_TRUE(f.init(*sat));
+    f.startAt((j0 - sat->epochJd()) * 1440.0);
+    const FastSky sky(o, j0);
+    const FastSunMoon bodies(j0);
+    double worstMag = 0, worstMargin = 0;
+    int samples = 0;
+    for (float t = 0; t < 3 * 86400; t += 7) {
+        Vec3f q;
+        if (!f.positionFrom(t / 60.0f, q) || sky.elevation(q, t) < 0.5f) continue;
+        // The Sun and Moon placed a little off the moment, so the twilight and the Moon vary.
+        const Vec3f sunKm = bodies.sun(t + 4000.0f), moonKm = bodies.moon(t);
+        const float sn = 1.0f / std::sqrt(sunKm.x * sunKm.x + sunKm.y * sunKm.y + sunKm.z * sunKm.z);
+        const int bortle = 1 + samples % 9;
+        FastPassConsts v{};
+        v.sunX = sunKm.x, v.sunY = sunKm.y, v.sunZ = sunKm.z;
+        v.sunDirX = sunKm.x * sn, v.sunDirY = sunKm.y * sn, v.sunDirZ = sunKm.z * sn;
+        v.moonX = moonKm.x, v.moonY = moonKm.y, v.moonZ = moonKm.z;
+        v.minEl = 0.0f;
+        v.sunMax = 90.0f;
+        v.stdMag = -1.8f;
+        v.dark = static_cast<float>(bortleLimit(bortle));
+        const float lit = FastSunMoon::moonLit(sunKm, moonKm);
+        v.moonK = 1.5f * lit * std::min(1.0f, std::max(0.0f, (v.dark - 4.0f) / 3.6f));
+        v.judge = 1;
+        float out[2] = {NAN, NAN};
+        if (!sky.seenC(q, v, t, 2, out)) continue;
+        // The same in double.
+        const double jd = j0 + t / 86400.0;
+        const Vec3 r{q.x, q.y, q.z}, sun{sunKm.x, sunKm.y, sunKm.z}, moon{moonKm.x, moonKm.y, moonKm.z};
+        const Look l = look(o, jd, r);
+        const double mag = magnitude(-1.8, l.rangeKm, phaseAngle(o, jd, r, sun));
+        const double margin = skyLimit(bortle, look(o, jd, sun).elDeg, look(o, jd, moon).elDeg, lit) - (mag + extinction(l.elDeg));
+        if (phaseAngle(o, jd, r, sun) > 170 * kDeg) continue;
+        worstMag = std::max(worstMag, std::fabs(out[0] - mag));
+        worstMargin = std::max(worstMargin, std::fabs(out[1] - margin));
+        ++samples;
+    }
+    char msg[120];
+    std::snprintf(msg, sizeof msg, "%d samples: magnitude %.3g, margin %.3g", samples, worstMag, worstMargin);
+    TEST_ASSERT_GREATER_THAN_INT_MESSAGE(1000, samples, msg);
+    TEST_ASSERT_TRUE_MESSAGE(worstMag < 0.003 && worstMargin < 0.003, msg);
 }
 
 static void bad_csv_is_refused() {
@@ -362,6 +468,8 @@ int main(int, char**) {
     RUN_TEST(passes_match_skyfield);
     RUN_TEST(fast_orbit_matches_sgp4);
     RUN_TEST(fast_math_accuracy);
+    RUN_TEST(fast_sun_moon_matches_double);
+    RUN_TEST(brightness_matches_double);
     RUN_TEST(bad_csv_is_refused);
     RUN_TEST(moon_matches_meeus);
     RUN_TEST(sky_limits);

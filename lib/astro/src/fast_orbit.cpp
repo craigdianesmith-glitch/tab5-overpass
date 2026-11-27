@@ -18,6 +18,7 @@ namespace {
 const float kCk2F = static_cast<float>(libsgp4::kCK2);
 const float kXkmperF = static_cast<float>(libsgp4::kXKMPER);
 constexpr float kRadToDegF = static_cast<float>(1.0 / kDeg);
+constexpr float kDegF = static_cast<float>(kDeg);
 
 // An angle summed in double, wrapped to [0, 2 pi) before it becomes float.
 inline float wrapped(double a) {
@@ -47,7 +48,34 @@ ASTRO_AT(FastSkyConsts, e0, 20);
 ASTRO_AT(FastSkyConsts, n0, 28);
 ASTRO_AT(FastSkyConsts, u0, 40);
 static_assert(sizeof(FastSkyConsts) == 52, "FastSkyConsts changed: fix fast_orbit_p4.S");
+ASTRO_AT(FastPassConsts, sunDirX, 12);
+ASTRO_AT(FastPassConsts, moonX, 24);
+ASTRO_AT(FastPassConsts, minEl, 36);
+ASTRO_AT(FastPassConsts, stdMag, 44);
+ASTRO_AT(FastPassConsts, moonK, 52);
+ASTRO_AT(FastPassConsts, judge, 56);
+static_assert(sizeof(FastPassConsts) == 60, "FastPassConsts changed: fix fast_orbit_p4.S");
 #undef ASTRO_AT
+
+const float kEarthR2F = static_cast<float>(kEarthRadiusKm * kEarthRadiusKm);
+
+// The Earth's turn `seconds` after the sky's jd0: its sine and cosine. The Earth turns at the
+// sidereal rate from GMST at jd0 (within a few days, the rate's own drift is microseconds).
+inline void earthTurn(const FastSkyConsts& k, float seconds, float& s, float& c) {
+    fastSinCos(wrapTwoPi(fmaF(k.rot, seconds, k.gmst0)), s, c);
+}
+
+// A TEME position as east, north and up from the observer, the Earth's turn given.
+inline void enu(const FastSkyConsts& k, float s, float c, float rx, float ry, float rz, float& e, float& n, float& u) {
+    const float x = fmaF(c, rx, fmaF(s, ry, k.nObsX));
+    const float y = fmaF(c, ry, fmaF(-s, rx, k.nObsY));
+    const float z = rz + k.nObsZ;
+    e = fmaF(k.e1, y, k.e0 * x);
+    n = fmaF(k.n2, z, fmaF(k.n1, y, k.n0 * x));
+    u = fmaF(k.u2, z, fmaF(k.u1, y, k.u0 * x));
+}
+
+inline float rangeOf(float e, float n, float u) { return __builtin_sqrtf(fmaF(e, e, fmaF(n, n, u * u))); }
 
 // FindPositionSGP4 and CalculateFinalPositionVelocity from `ts` minutes after the epoch, the
 // growing angles given. Written so no compiler can contract it (fast_math.h): each fused
@@ -227,45 +255,192 @@ bool FastOrbit::positionFrom(float dt, Vec3f& out) const {
 }
 
 FastSky::FastSky(const Observer& o, double jd0) : jd0_(jd0) {
-    const Vec3 p = observerEcef(o);
-    const double sLat = std::sin(o.latDeg * kDeg), cLat = std::cos(o.latDeg * kDeg);
-    const double sLon = std::sin(o.lonDeg * kDeg), cLon = std::cos(o.lonDeg * kDeg);
-    auto f = [](double x) { return static_cast<float>(x); };
-    k_.gmst0 = f(gmst(jd0));
-    k_.rot = f(kEarthRotation);
-    k_.nObsX = f(-p.x);
-    k_.nObsY = f(-p.y);
-    k_.nObsZ = f(-p.z);
-    k_.e0 = f(-sLon);
-    k_.e1 = f(cLon);
-    k_.n0 = f(-sLat * cLon);
-    k_.n1 = f(-sLat * sLon);
-    k_.n2 = f(cLat);
-    k_.u0 = f(cLat * cLon);
-    k_.u1 = f(cLat * sLon);
-    k_.u2 = f(sLat);
+    // GMST at jd0 in double (from the Julian Date); the observer's frame in float, a float
+    // being half a metre at the Earth's radius (observerEcef's sums: WGS-84).
+    k_.gmst0 = static_cast<float>(gmst(jd0));
+    k_.rot = static_cast<float>(kEarthRotation);
+    float sLat, cLat, sLon, cLon;
+    fastSinCos(static_cast<float>(o.latDeg) * kDegF, sLat, cLat);
+    fastSinCos(static_cast<float>(o.lonDeg) * kDegF, sLon, cLon);
+    constexpr float e2 = static_cast<float>(kWgs84F * (2.0 - kWgs84F));
+    const float n = static_cast<float>(kEarthRadiusKm) / __builtin_sqrtf(fmaF(-e2 * sLat, sLat, 1.0f));
+    const float h = static_cast<float>(o.altM) / 1000.0f;
+    const float nh = (n + h) * cLat;
+    k_.nObsX = -(nh * cLon);
+    k_.nObsY = -(nh * sLon);
+    k_.nObsZ = -(fmaF(n, 1.0f - e2, h) * sLat);
+    k_.e0 = -sLon;
+    k_.e1 = cLon;
+    k_.n0 = -(sLat * cLon);
+    k_.n1 = -(sLat * sLon);
+    k_.n2 = cLat;
+    k_.u0 = cLat * cLon;
+    k_.u1 = cLat * sLon;
+    k_.u2 = sLat;
 }
 
 void FastSky::topocentric(const Vec3f& r, float seconds, float& e, float& n, float& u) const {
-    // The Earth turns at the sidereal rate from GMST at jd0 (within a few days, the rate's own
-    // drift is microseconds).
-    const FastSkyConsts& k = k_;
     float c, s;
-    fastSinCos(wrapTwoPi(fmaF(k.rot, seconds, k.gmst0)), s, c);
-    const float x = fmaF(c, r.x, fmaF(s, r.y, k.nObsX));
-    const float y = fmaF(c, r.y, fmaF(-s, r.x, k.nObsY));
-    const float z = r.z + k.nObsZ;
-    e = fmaF(k.e1, y, k.e0 * x);
-    n = fmaF(k.n2, z, fmaF(k.n1, y, k.n0 * x));
-    u = fmaF(k.u2, z, fmaF(k.u1, y, k.u0 * x));
+    earthTurn(k_, seconds, s, c);
+    enu(k_, s, c, r.x, r.y, r.z, e, n, u);
 }
 
 float FastSky::elevationC(const Vec3f& r, float seconds, float* rangeKm) const {
     float e, n, u;
     topocentric(r, seconds, e, n, u);
-    const float range = __builtin_sqrtf(fmaF(e, e, fmaF(n, n, u * u)));
+    const float range = rangeOf(e, n, u);
     if (rangeKm) *rangeKm = range;
     return fastAsin(u / range) * kRadToDegF;
+}
+
+// --- The visibility sample ----------------------------------------------------------------
+
+float magnitudeFromCos(float stdMag, float rangeKm, float cosPhase) {
+    if (std::isnan(stdMag)) return NAN;
+    // F = sin phi + (pi - phi) cos phi (astro::magnitude's pi F), with sin phi = sqrt(1 - c^2)
+    // and pi - phi = acos(-c); then stdMag + 5 log10(range / 1000) - 2.5 log10(F) as one
+    // logarithm: stdMag - 2.5 log10(F 1e6 / range^2).
+    const float c = __builtin_fminf(__builtin_fmaxf(cosPhase, -1.0f), 1.0f);
+    const float f = fmaF(fastAcos(-c), c, __builtin_sqrtf(fmaF(-c, c, 1.0f)));
+    if (!(f > 1e-9f)) return NAN;  // the unlit side, all but invisible
+    constexpr float kMinus2p5OverLn10 = -1.08573620475812959f;
+    return fmaF(kMinus2p5OverLn10, fastLn((f * 1.0e6f) / (rangeKm * rangeKm)), stdMag);
+}
+
+bool sunlitF(const Vec3f& r, const Vec3f& s) {
+    const float along = fmaF(r.x, s.x, fmaF(r.y, s.y, r.z * s.z));
+    if (along > 0) return true;  // on the Sun's side of the Earth
+    const float x = fmaF(-s.x, along, r.x), y = fmaF(-s.y, along, r.y), z = fmaF(-s.z, along, r.z);
+    return fmaF(x, x, fmaF(y, y, z * z)) > kEarthR2F;
+}
+
+int FastSky::seenC(const Vec3f& q, const FastPassConsts& v, float seconds, int level, float out[2]) const {
+    const FastSkyConsts& k = k_;
+    float s, c;
+    earthTurn(k, seconds, s, c);
+    // The satellite: elevation() exactly.
+    float e, n, u;
+    enu(k, s, c, q.x, q.y, q.z, e, n, u);
+    const float range = rangeOf(e, n, u);
+    const float sinEl = u / range;
+    const float el = fastAsin(sinEl) * kRadToDegF;
+    if (el < v.minEl) return 0;
+    // The Sun, from the same turn of the Earth.
+    float se, sn, su;
+    enu(k, s, c, v.sunX, v.sunY, v.sunZ, se, sn, su);
+    const float sunEl = fastAsin(su / rangeOf(se, sn, su)) * kRadToDegF;
+    if (sunEl > v.sunMax || !sunlitF(q, {v.sunDirX, v.sunDirY, v.sunDirZ})) return 0;
+    if (level < 1) return 1;
+    // The phase angle at the satellite between the Sun and the observer: the observer's TEME
+    // position (observerTeme()) less the satellite's, against the Sun's direction.
+    const float tx = fmaF(-c, k.nObsX, s * k.nObsY) - q.x;
+    const float ty = fmaF(-s, k.nObsX, -(c * k.nObsY)) - q.y;
+    const float tz = -k.nObsZ - q.z;
+    const float cosPhase = fmaF(tx, v.sunDirX, fmaF(ty, v.sunDirY, tz * v.sunDirZ)) / range;
+    const float mag = magnitudeFromCos(v.stdMag, range, cosPhase);
+    out[0] = mag;
+    if (level < 2 || !v.judge || std::isnan(mag)) return 1;
+    // The naked-eye margin (astro::skyLimit and astro::extinction). Twilight: with the Sun 6
+    // degrees down only first-magnitude stars show, by 12 most of the bright constellations,
+    // from 18 the sky is as dark as it gets; linear between.
+    float limit = v.dark;
+    if (sunEl > -18.0f) {
+        const float twilight = sunEl >= -6.0f    ? 1.0f
+                               : sunEl >= -12.0f ? fmaF(-6.0f - sunEl, 4.0f / 6.0f, 1.0f)
+                                                 : fmaF(-12.0f - sunEl, 2.6f / 6.0f, 5.0f);
+        limit = __builtin_fminf(limit, twilight);
+    }
+    // The Moon above the horizon takes moonK sin(its elevation) off.
+    float me, mn, mu;
+    enu(k, s, c, v.moonX, v.moonY, v.moonZ, me, mn, mu);
+    if (mu > 0 && v.moonK > 0) limit = fmaF(-v.moonK, mu / rangeOf(me, mn, mu), limit);
+    // Extinction, 0.25 magnitudes an extra airmass (Kasten and Young's): the elevation's sine
+    // is up / range, (el + 6.07995)^-1.6364 is exp(-1.6364 ln(..)).
+    constexpr float kSinHalfDeg = 8.72653549837393496e-3f;
+    const bool low = el < 0.5f;
+    const float elC = low ? 0.5f : el;
+    const float sinC = low ? kSinHalfDeg : sinEl;
+    const float pw = fastExp(-1.6364f * fastLn(elC + 6.07995f));
+    const float airmass = 1.0f / fmaF(0.50572f, pw, sinC);
+    const float ext = fmaF(0.25f, airmass, -0.25f);
+    out[1] = limit - (mag + ext);
+    return 1;
+}
+
+int FastSky::seen(const Vec3f& q, const FastPassConsts& v, float seconds, int level, float out[2]) const {
+    return seenC(q, v, seconds, level, out);
+}
+
+// --- The Sun and the Moon in float ---------------------------------------------------------
+
+FastSunMoon::FastSunMoon(double jd0, bool withMoon) {
+    const double t0 = (jd0 - 2451545.0) / 36525.0;
+    // Each angle is A + B t, degrees, t in Julian centuries (astro.cpp's series): its value at
+    // jd0 (wrapped) and its rate in radians a second.
+    static const double kAB[kAngles][2] = {
+        {280.460, 36000.771},        // the Sun's mean longitude
+        {357.5291092, 35999.05034},  // and mean anomaly
+        {218.32, 481267.881},        // the Moon's mean longitude, then its terms
+        {134.9, 477198.85},  {259.2, -413335.38}, {235.7, 890534.23}, {269.9, 954397.70},
+        {357.5, 35999.05},   {186.6, 966404.05},  {93.3, 483202.03},  {228.2, 960400.87},
+        {318.3, 6003.18},    {217.6, -407332.20}};
+    for (int i = 0; i < (withMoon ? kAngles : kMoonL); ++i) {
+        at0_[i] = wrapped((kAB[i][0] + kAB[i][1] * t0) * kDeg);
+        rate_[i] = static_cast<float>(kAB[i][1] * kDeg / (36525.0 * kSecondsPerDay));
+    }
+    fastSinCos(static_cast<float>((23.439291 - 0.0130042 * t0) * kDeg), sinEps_, cosEps_);
+}
+
+Vec3f FastSunMoon::sun(float s) const {
+    float sm, cm;
+    fastSinCos(fmaF(rate_[kSunM], s, at0_[kSunM]), sm, cm);
+    const float s2 = sm + sm;
+    const float sin2m = s2 * cm, cos2m = fmaF(-s2, sm, 1.0f);
+    const float lon = fmaF(0.019994643f * kDegF, sin2m, fmaF(1.914666471f * kDegF, sm, fmaF(rate_[kSunL], s, at0_[kSunL])));
+    float sl, cl;
+    fastSinCos(lon, sl, cl);
+    const float r = fmaF(-0.000139589f, cos2m, fmaF(-0.016708617f, cm, 1.000140612f)) * static_cast<float>(kAuKm);
+    const float rs = r * sl;
+    return {r * cl, rs * cosEps_, rs * sinEps_};
+}
+
+Vec3f FastSunMoon::moon(float s) const {
+    auto angle = [&](int i) { return fmaF(rate_[i], s, at0_[i]); };
+    float s1, c1, s2, c2, s3, c3, s4, c4, s5, s6, b1, b2, b3, b4, unused;
+    fastSinCos(angle(kA1), s1, c1);
+    fastSinCos(angle(kA2), s2, c2);
+    fastSinCos(angle(kA3), s3, c3);
+    fastSinCos(angle(kA4), s4, c4);
+    fastSinCos(angle(kA5), s5, unused);
+    fastSinCos(angle(kA6), s6, unused);
+    fastSinCos(angle(kB1), b1, unused);
+    fastSinCos(angle(kB2), b2, unused);
+    fastSinCos(angle(kB3), b3, unused);
+    fastSinCos(angle(kB4), b4, unused);
+    float lambda = angle(kMoonL);
+    lambda = fmaF(6.29f * kDegF, s1, lambda);
+    lambda = fmaF(-1.27f * kDegF, s2, lambda);
+    lambda = fmaF(0.66f * kDegF, s3, lambda);
+    lambda = fmaF(0.21f * kDegF, s4, lambda);
+    lambda = fmaF(-0.19f * kDegF, s5, lambda);
+    lambda = fmaF(-0.11f * kDegF, s6, lambda);
+    const float beta = fmaF(5.13f * kDegF, b1, fmaF(0.28f * kDegF, b2, fmaF(-0.28f * kDegF, b3, (-0.17f * kDegF) * b4)));
+    const float parallax =
+        fmaF(0.0518f * kDegF, c1, fmaF(0.0095f * kDegF, c2, fmaF(0.0078f * kDegF, c3, fmaF(0.0028f * kDegF, c4, 0.9508f * kDegF))));
+    const float r = static_cast<float>(kEarthRadiusKm) / fastSin(parallax);
+    float sl, cl, sb, cb;
+    fastSinCos(lambda, sl, cl);
+    fastSinCos(beta, sb, cb);
+    const float x = cb * cl, y = cb * sl;
+    return {r * x, r * fmaF(cosEps_, y, -(sinEps_ * sb)), r * fmaF(sinEps_, y, cosEps_ * sb)};
+}
+
+float FastSunMoon::moonLit(const Vec3f& sun, const Vec3f& m) {
+    // The phase angle at the Moon, between the Sun and the Earth.
+    const float sx = sun.x - m.x, sy = sun.y - m.y, sz = sun.z - m.z;
+    const float d = -fmaF(sx, m.x, fmaF(sy, m.y, sz * m.z));
+    const float c = d / (rangeOf(sx, sy, sz) * rangeOf(m.x, m.y, m.z));
+    return fmaF(0.5f, __builtin_fminf(__builtin_fmaxf(c, -1.0f), 1.0f), 0.5f);
 }
 
 float FastSky::elevation(const Vec3f& r, float seconds, float* rangeKm) const {
@@ -281,7 +456,7 @@ void FastSky::lookAt(const Vec3f& r, float seconds, float& azDeg, float& elDeg, 
     topocentric(r, seconds, e, n, u);
     rangeKm = __builtin_sqrtf(fmaF(e, e, fmaF(n, n, u * u)));
     elDeg = fastAsin(u / rangeKm) * kRadToDegF;
-    float az = atan2f(e, n) * kRadToDegF;
+    const float az = fastAtan2(e, n) * kRadToDegF;
     azDeg = az < 0 ? az + 360.0f : az;
 }
 
