@@ -1,0 +1,11 @@
+{
+  "name": "overhead_shared",
+  "version": "0.1.0",
+  "description": "Modules copied from the overhead Tab5 firmware (MIT): screen canvas + PPA push, keyboard, WiFi and location screens, geocoding, time zones, ESP-Hosted RX rescue.",
+  "license": "MIT",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "libArchive": false
+  }
+}
