@@ -39,3 +39,15 @@ so nothing GPL or non-commercial goes in it.
   subscription or another geocoder. Its place data is from GeoNames (CC BY 4.0: credit due).
 - **NTP**: pool.ntp.org and time.google.com.
 - Natural Earth is not used yet (the globe, M7).
+
+## Globe (lib/globe, M7)
+- **lib/globe/src/coastlines.inc and landmask.inc: Natural Earth 1:110m** coastline and land
+  (naturalearthdata.com), **public domain** (Natural Earth's terms: no permission needed, credit
+  optional; a "Made with Natural Earth" line in About would be a courtesy). Taken from the GeoJSON
+  copies in github.com/nvkelso/natural-earth-vector at ca96624a56bd078437bca8184e78163e5039ad19
+  (data v4.1.0) by tools/gen_coastlines.py, which converts the coastlines to unit vectors and
+  rasterises the land into a cube map. 31 KB + 48 KB of flash. This replaces the line above
+  that says Natural Earth is not used yet.
+- The renderer itself (lib/globe) is Overpass's own, written from scratch; none of overhead's
+  3D code (scene3d/view3d, partly PolyForm Noncommercial) is in it.
+- The star field behind the globe is generated (a fixed pseudo-random scatter), not a catalogue.
