@@ -20,7 +20,10 @@
 namespace {
 
 constexpr int W = 1280, H = 720;
-constexpr int SPLIT = 360;  // core 0 shades rows [SPLIT, H): a multiple of 12, as globe.h asks
+// The Earth is shaded in bands of rows, alternate bands on each core, so each gets a fair
+// share whatever part of the screen the Earth fills (a top/bottom split left core 0 with
+// 94 ms and core 1 with 27 in the view from outside). A multiple of 12, as globe.h asks.
+constexpr int BAND = 48, BANDS = H / BAND;
 // The bottom bar's buttons: the two views, then the speeds.
 constexpr int BAR_Y = 650, BTN_H = 56, BTN_GAP = 12;
 constexpr int MODE_X = 24, MODE_W = 300;
@@ -44,6 +47,7 @@ int g_lastX = 0, g_lastY = 0, g_startX = 0, g_startY = 0;
 float g_pinchDist = 0;
 // Timing, logged now and then.
 uint32_t g_frames = 0, g_sumUs = 0, g_sumEarthUs = 0, g_worstUs = 0;
+uint32_t g_sumOverlayUs = 0, g_sumFlushUs = 0, g_sumSceneUs = 0;
 
 // Core 0's half of the Earth.
 TaskHandle_t g_worker = nullptr;
@@ -57,7 +61,8 @@ void worker(void *) {
     for (;;) {
         xSemaphoreTake(g_go, portMAX_DELAY);
         const uint32_t t0 = micros();
-        globe::renderEarth(*g_scene, g_view, g_frame, SPLIT, H, g_frameStyle, g_scratch0);
+        for (int b = 1; b < BANDS; b += 2)
+            globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, (b + 1) * BAND, g_frameStyle, g_scratch0);
         g_workerUs = micros() - t0;
         xSemaphoreGive(g_done);
     }
@@ -104,16 +109,19 @@ void drawFrame(bool quick) {
     // The lower half on core 0, the upper half here, then the lines and markers.
     xSemaphoreGive(g_go);
     const uint32_t t1 = micros();
-    globe::renderEarth(*g_scene, g_view, g_frame, 0, SPLIT, g_frameStyle, g_scratch1);
+    for (int b = 0; b < BANDS; b += 2)
+        globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, (b + 1) * BAND, g_frameStyle, g_scratch1);
     const uint32_t ownUs = micros() - t1;
     xSemaphoreTake(g_done, portMAX_DELAY);
     const uint32_t earthUs = micros() - t1;
+    const uint32_t t2 = micros();
     globe::RenderInfo info;
     globe::renderOverlay(*g_scene, g_view, g_frame, &info, g_frameStyle);
+    const uint32_t overlayUs = micros() - t2;
 
     // The words and buttons over it.
     label(info.home, "Home", theme::WHITE);
-    label(info.subPoint, "Below " + String(g_sat->name().c_str()), theme::AMBER);
+    if (info.subPoint.y < BAR_Y - 20) label(info.subPoint, "Below " + String(g_sat->name().c_str()), theme::AMBER);
     c.setFont(&fonts::Font0);
     c.setTextSize(3);
     c.setTextDatum(TL_DATUM);
@@ -121,7 +129,7 @@ void drawFrame(bool quick) {
     c.drawString(g_sat->name().c_str(), 20, 16);
     float lat, lon;
     globe::toLatLon(globe::normalize(g_scene->sat), lat, lon);
-    const float heightKm = globe::length(g_scene->sat) - globe::kEarthRadiusKm;
+    const float heightKm = (globe::length(g_scene->sat) - 1.0f) * globe::kEarthRadiusKm;  // the scene is in Earth radii
     char t[96];
     snprintf(t, sizeof t, "%.0f km up, over %.1f %c %.1f %c", heightKm, fabsf(lat), lat >= 0 ? 'N' : 'S', fabsf(lon),
              lon >= 0 ? 'E' : 'W');
@@ -142,8 +150,13 @@ void drawFrame(bool quick) {
     button(MODE_X + MODE_W + BTN_GAP, BAR_Y, MODE_W, BTN_H, "From outside", g_view.mode == globe::ViewMode::Chase);
     for (int i = 0; i < 3; ++i)
         button(SPEED_X + i * (SPEED_W + BTN_GAP), BAR_Y, SPEED_W, BTN_H, kSpeedNames[i], g_speed == i);
+    const uint32_t t3 = micros();
     screen::markAllDirty();
     screen::flush();
+    const uint32_t flushUs = micros() - t3;
+    g_sumOverlayUs += overlayUs;
+    g_sumFlushUs += flushUs;
+    g_sumSceneUs += t1 - t0;
 
     const uint32_t us = micros() - t0;
     g_frames++;
@@ -151,11 +164,14 @@ void drawFrame(bool quick) {
     g_sumEarthUs += earthUs;
     if (us > g_worstUs) g_worstUs = us;
     if (g_frames % 30 == 0) {
-        Serial.printf("[globe] %s %s: %u frames, average %u us (Earth %u us: here %u, core 0 %u), worst %u us\n",
+        Serial.printf("[globe] %s %s: %u frames, average %u us: scene %u, Earth %u (here %u, core 0 %u), lines %u, "
+                      "words and push %u (push %u); worst %u us\n",
                       g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase", quick ? "quick" : "full",
-                      (unsigned)g_frames, (unsigned)(g_sumUs / 30), (unsigned)(g_sumEarthUs / 30), (unsigned)ownUs,
-                      (unsigned)g_workerUs, (unsigned)g_worstUs);
-        g_sumUs = g_sumEarthUs = g_worstUs = 0;
+                      (unsigned)g_frames, (unsigned)(g_sumUs / 30), (unsigned)(g_sumSceneUs / 30), (unsigned)(g_sumEarthUs / 30),
+                      (unsigned)ownUs, (unsigned)g_workerUs, (unsigned)(g_sumOverlayUs / 30),
+                      (unsigned)((g_sumUs - g_sumSceneUs - g_sumEarthUs - g_sumOverlayUs) / 30), (unsigned)(g_sumFlushUs / 30),
+                      (unsigned)g_worstUs);
+        g_sumUs = g_sumEarthUs = g_worstUs = g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = 0;
     }
     g_lastDrawMs = millis();
 }
@@ -263,3 +279,10 @@ GlobeAction globeLoop() {
 }
 
 void globeLeave() { g_sat.reset(); }
+
+void globeSet(int mode, int speed) {
+    g_view = {};
+    g_view.mode = mode == 1 ? globe::ViewMode::Chase : globe::ViewMode::Satellite;
+    g_speed = speed;
+    g_redraw = true;
+}

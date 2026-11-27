@@ -159,6 +159,7 @@ void checkRotation() {
 // echoing log lines back as the port opens.
 //   ##S  screenshot for tools/screenshot.py (refused with a password shown)
 //   ##P  run the pass prediction again (development builds only: soak tests)
+//   ##V  the ISS's view from the satellite, ##O from outside at 60x (development builds only)
 void serialCommands() {
     static int hashes = 0;
     while (Serial.available()) {
@@ -173,6 +174,17 @@ void serialCommands() {
             continue;
         }
 #ifndef RELEASE_BUILD
+        // ##V the ISS from the satellite's view, ##O from outside at 60x: testing the globe
+        // with no finger on the screen.
+        if (c == 'V' || c == 'O') {
+            g_detailFrom = Screen::HOME;
+            if (g_screen == Screen::VIEW) globeLeave();
+            openDetail(25544);
+            if (g_screen == Screen::DETAIL) {
+                openView();
+                if (g_screen == Screen::VIEW) globeSet(c == 'O' ? 1 : 0, c == 'O' ? 2 : 0);
+            }
+        }
         if (c == 'P') {
             Serial.println("[predict] run asked for (##P)");
             predictor::requestRun();

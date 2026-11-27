@@ -145,10 +145,11 @@ void drawCard(time_t now) {
     c.setTextColor(now >= start ? theme::ON : theme::AMBER);
     c.drawString(now >= start ? (now <= end ? String("up now") : String("just ended")) : inHowLong(now, start),
                  CARD_X + CARD_W - 24, CARD_Y + 48);
+    // (Brightness only when it's known: the line has to fit the card.)
     char line[160];
-    snprintf(line, sizeof line, "%s %s  -  %s to %s  -  highest %.0f deg  -  %s", timetext::date(start, zone).c_str(),
+    snprintf(line, sizeof line, "%s %s  -  %s to %s  -  highest %.0f deg%s%s", timetext::date(start, zone).c_str(),
              timetext::clock(start, zone, false).c_str(), compass(next->visStartAz), compass(next->visEndAz), next->maxEl,
-             brightness(next->peakMag).c_str());
+             isnan(next->peakMag) ? "" : "  -  ", isnan(next->peakMag) ? "" : brightness(next->peakMag).c_str());
     c.setTextDatum(TL_DATUM);
     c.setTextSize(3);
     c.setTextColor(theme::GREY);

@@ -13,3 +13,5 @@ bool globeEnter(uint32_t norad);
 // Every loop while the screen is up: reads the touch itself (drag, pinch, buttons) and draws.
 GlobeAction globeLoop();
 void globeLeave();
+// Development builds' serial commands: 0 the satellite's view, 1 from outside; speed 0 live, 1 10x, 2 60x.
+void globeSet(int mode, int speed);
