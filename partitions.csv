@@ -1,0 +1,11 @@
+# Overpass partition table, 16 MB flash.
+# The app has 10 MB (the M0 image is well under 2 MB; the globe's coastlines,
+# the star catalogue and sounds are to come). The coredump follows it, as in
+# overhead. "storage" is LittleFS: the CelesTrak element cache and the facts
+# file. The flash past it is left free.
+# Name,   Type, SubType,  Offset,   Size,     Flags
+nvs,      data, nvs,      0x9000,   0x5000,
+otadata,  data, ota,      0xe000,   0x2000,
+app0,     app,  factory,  0x10000,  0xA00000,
+coredump, data, coredump, 0xA10000, 0x10000,
+storage,  data, spiffs,   0xA20000, 0x100000,
