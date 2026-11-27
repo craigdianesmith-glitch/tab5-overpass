@@ -80,9 +80,14 @@ double phaseAngle(const Observer& o, double jd, Vec3 rTeme, Vec3 sun) {
 
 double magnitude(double stdMag, double rangeKm, double phase) {
     if (std::isnan(stdMag)) return NAN;
-    const double f = (std::sin(phase) + (kPi - phase) * std::cos(phase)) / kPi;
+    // A diffuse sphere's brightness against phase, F(phi) = (sin phi + (pi - phi) cos phi) / pi,
+    // taken relative to its value at the standard magnitude's own 90 degrees (1 / pi), and the
+    // inverse square of the range against the standard 1,000 km. (DESIGN.md 6.5's formula,
+    // -15.75 + 2.5 log10(range^2 / F), comes out 0.49 too faint at that reference point:
+    // docs/DECISIONS.md.)
+    const double f = std::sin(phase) + (kPi - phase) * std::cos(phase);  // pi * F(phi)
     if (f <= 1e-9) return NAN;  // the unlit side, all but invisible
-    return stdMag - 15.75 + 2.5 * std::log10(rangeKm * rangeKm / f);
+    return stdMag + 5.0 * std::log10(rangeKm / 1000.0) - 2.5 * std::log10(f);
 }
 
 }  // namespace astro

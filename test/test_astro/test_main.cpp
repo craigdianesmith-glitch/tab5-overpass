@@ -1,0 +1,188 @@
+// Host unit tests for lib/astro and lib/sgp4 (DESIGN.md milestone M2):
+//   ~/.platformio/penv/bin/pio test -e native
+// SGP4 against Vallado's published results, GMST, the Sun, the frames, the Earth's shadow,
+// the magnitude formula and the pass search against Skyfield for an invented orbit.
+#include <unity.h>
+
+#include <cmath>
+#include <string>
+
+#include "../support/vallado.h"
+#include "astro.h"
+#include "passes.h"
+#include "satellite.h"
+
+using namespace astro;
+
+void setUp() {}
+void tearDown() {}
+
+// --- SGP4 -------------------------------------------------------------------------------
+
+static void sgp4_matches_vallado() {
+    const ValladoResult r = runVallado();
+    char msg[200];
+    std::snprintf(msg, sizeof msg, "%d cases, %d rows, %d failed (%s); near %.6f km, deep %.3f km", r.cases, r.rows,
+                  r.failedRows, r.problem.c_str(), r.worstNearKm, r.worstDeepKm);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(31, r.cases, msg);
+    TEST_ASSERT_GREATER_THAN_INT_MESSAGE(700, r.rows, msg);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, r.failedRows, msg);
+    // Near-Earth orbits (every satellite a person can see) within a centimetre; deep-space
+    // ones within 2 km (dnwrnr's deep-space terms differ from Vallado's latest by up to ~1 km,
+    // 0.003 degrees seen from the ground at those ranges).
+    TEST_ASSERT_TRUE_MESSAGE(r.worstNearKm < 1e-5, msg);
+    TEST_ASSERT_TRUE_MESSAGE(r.worstDeepKm < 2.0, msg);
+}
+
+static void sgp4_error_cases_fail_safely() {
+    // Vallado's error-code checks: they must throw (caught by Satellite::at), never crash.
+    const char* cases[][2] = {
+        {"1 33333U 05037B   05333.02012661  .25992681  00000-0  24476-3 0  1534",
+         "2 33333  96.4736 157.9986 9950000 244.0492 110.6523  4.00004038 10708"},
+        {"1 33334U 78066F   06174.85818871  .00000620  00000-0  10000-3 0  6809",
+         "2 33334  68.4714 236.1303 5602877 123.7484 302.5767  0.00001000 67521"},
+    };
+    for (auto& c : cases) {
+        bool threw = false;
+        try {
+            libsgp4::Tle tle(c[0], c[1]);
+            libsgp4::SGP4 model(tle);
+            for (double t = 0; t <= 1440; t += 5) model.FindPosition(t);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        TEST_ASSERT_TRUE_MESSAGE(threw, c[0]);
+    }
+}
+
+// --- Time and frames ----------------------------------------------------------------------
+
+static void gmst_known_values() {
+    // J2000.0: 280.46061837 degrees.
+    TEST_ASSERT_DOUBLE_WITHIN(1e-6, 280.46061837, gmst(2451545.0) / kDeg);
+    // Vallado example 3-5: 20 Aug 1992 12:14 UT1, 152.578787886 degrees.
+    TEST_ASSERT_DOUBLE_WITHIN(1e-5, 152.578787886, gmst(2448855.009722222) / kDeg);
+    TEST_ASSERT_DOUBLE_WITHIN(1e-9, 2440587.5, jdFromUnix(0));
+    TEST_ASSERT_DOUBLE_WITHIN(1e-3, 1795780800.0, unixFromJd(jdFromUnix(1795780800.0)));
+}
+
+static void observer_on_the_ellipsoid() {
+    const Vec3 a = observerEcef({0, 0, 0});
+    TEST_ASSERT_DOUBLE_WITHIN(1e-6, 6378.137, a.x);
+    const Vec3 p = observerEcef({90, 0, 0});
+    TEST_ASSERT_DOUBLE_WITHIN(1e-3, 6356.752, p.z);
+    const Vec3 h = observerEcef({0, 90, 1000});
+    TEST_ASSERT_DOUBLE_WITHIN(1e-6, 6379.137, h.y);
+}
+
+static void look_overhead_and_north() {
+    const Observer o{55.8642, -4.2518, 40};
+    const double jd = 2461000.5;
+    const Vec3 here = observerEcef(o);
+    const double lat = o.latDeg * kDeg, lon = o.lonDeg * kDeg;
+    const Vec3 up{std::cos(lat) * std::cos(lon), std::cos(lat) * std::sin(lon), std::sin(lat)};
+    // 400 km straight up the local vertical: elevation 90, range 400.
+    const Look l = look(o, jd, ecefToTeme(here + up * 400.0, jd));
+    TEST_ASSERT_DOUBLE_WITHIN(1e-6, 90.0, l.elDeg);
+    TEST_ASSERT_DOUBLE_WITHIN(1e-6, 400.0, l.rangeKm);
+    // Due north along the horizon: azimuth 0, elevation 0.
+    const Vec3 north{-std::sin(lat) * std::cos(lon), -std::sin(lat) * std::sin(lon), std::cos(lat)};
+    const Look n = look(o, jd, ecefToTeme(here + north * 100.0, jd));
+    TEST_ASSERT_DOUBLE_WITHIN(1e-6, 0.0, n.elDeg);
+    TEST_ASSERT_TRUE(n.azDeg < 1e-6 || n.azDeg > 360.0 - 1e-6);
+}
+
+// --- Sun, shadow, brightness --------------------------------------------------------------
+
+static void sun_vallado_example() {
+    // Vallado example 5-1: 2 Apr 2006 0h UT1, (0.9771945, 0.1924424, 0.0834308) AU.
+    const Vec3 s = sunPosition(2453827.5) * (1.0 / kAuKm);
+    TEST_ASSERT_DOUBLE_WITHIN(2e-5, 0.9771945, s.x);
+    TEST_ASSERT_DOUBLE_WITHIN(2e-5, 0.1924424, s.y);
+    TEST_ASSERT_DOUBLE_WITHIN(2e-5, 0.0834308, s.z);
+}
+
+static void earth_shadow() {
+    const Vec3 sun{kAuKm, 0, 0};
+    TEST_ASSERT_TRUE(sunlit({7000, 0, 0}, sun));             // on the day side
+    TEST_ASSERT_FALSE(sunlit({-7000, 0, 0}, sun));           // straight behind the Earth
+    TEST_ASSERT_FALSE(sunlit({-7000, 0, 6000}, sun));        // behind, inside the shadow
+    TEST_ASSERT_TRUE(sunlit({-7000, 0, 6500}, sun));         // behind, outside it
+}
+
+static void magnitude_formula() {
+    // The standard magnitude is at 1,000 km, half lit.
+    TEST_ASSERT_DOUBLE_WITHIN(1e-9, -1.8, magnitude(-1.8, 1000, kPi / 2));
+    // Twice as far, four times fainter: 1.505 magnitudes.
+    TEST_ASSERT_DOUBLE_WITHIN(1e-6, -1.8 + 5 * std::log10(2.0), magnitude(-1.8, 2000, kPi / 2));
+    // Fully lit (phase 0) is pi times brighter than half lit: 1.243 magnitudes.
+    TEST_ASSERT_DOUBLE_WITHIN(1e-6, -1.8 - 2.5 * std::log10(kPi), magnitude(-1.8, 1000, 0));
+    TEST_ASSERT_TRUE(std::isnan(magnitude(NAN, 1000, 1)));
+    TEST_ASSERT_TRUE(std::isnan(magnitude(-1.8, 1000, kPi)));
+}
+
+// --- Pass search ----------------------------------------------------------------------------
+
+// An invented ISS-like orbit (not real elements) and, for it, Skyfield 1.55's rise, highest
+// and set times (Unix seconds) and highest elevation over the Glasgow test point from
+// 27 Nov 2026 12:00 UTC for 48 hours (docs/VALIDATION.md says how they were made).
+static const char* kTestStation =
+    "TEST STATION,2000-001A,2026-11-27T03:00:00.000000,15.5,.0007,51.6,200.0,70.0,100.0,0,U,99999,999,1000,.0001,.00006,0";
+struct Expect { double rise, max, set, maxEl; };
+static const Expect kSkyfield[] = {
+    {1795785642.29, 1795785949.55, 1795786257.76, 26.655}, {1795791410.84, 1795791728.50, 1795792046.47, 39.456},
+    {1795797199.59, 1795797507.24, 1795797814.40, 26.191}, {1795803012.86, 1795803261.98, 1795803510.91, 9.122},
+    {1795863492.35, 1795863709.17, 1795863926.45, 6.025},  {1795869156.17, 1795869455.56, 1795869756.09, 21.640},
+    {1795874913.54, 1795875230.55, 1795875548.01, 38.427}, {1795880699.04, 1795881011.79, 1795881324.10, 31.165},
+    {1795886501.51, 1795886774.46, 1795887046.98, 12.888}, {1795892452.58, 1795892501.23, 1795892550.07, 0.227},
+    {1795947062.97, 1795947226.24, 1795947390.11, 2.944},  {1795952675.09, 1795952963.03, 1795953251.97, 16.952},
+};
+
+static void passes_match_skyfield() {
+    std::string why;
+    auto sat = Satellite::fromCsv(kTestStation, &why);
+    TEST_ASSERT_NOT_NULL_MESSAGE(sat.get(), why.c_str());
+    const Observer o{55.8642, -4.2518, 40};
+    const double j0 = jdFromUnix(1795780800.0);
+    PassSettings set;
+    set.stdMag = -1.8;
+    const auto passes = findPasses(*sat, o, j0, j0 + 2.0, set);
+    const int n = sizeof kSkyfield / sizeof kSkyfield[0];
+    TEST_ASSERT_EQUAL_INT(n, static_cast<int>(passes.size()));
+    for (int i = 0; i < n; ++i) {
+        TEST_ASSERT_DOUBLE_WITHIN(1.0, kSkyfield[i].rise, unixFromJd(passes[i].aosJd));
+        TEST_ASSERT_DOUBLE_WITHIN(1.0, kSkyfield[i].set, unixFromJd(passes[i].losJd));
+        TEST_ASSERT_DOUBLE_WITHIN(2.0, kSkyfield[i].max, unixFromJd(passes[i].maxJd));
+        TEST_ASSERT_DOUBLE_WITHIN(0.05, kSkyfield[i].maxEl, passes[i].maxEl);
+    }
+    // Twilight: the 16:33 pass is seen from 16:37:10, when the sky is dark enough, to 16:41:18
+    // (down to 10 degrees), the next evening's 17:21 pass from 17:24:39 to 17:27:50; no
+    // daytime pass is.
+    int seen = 0;
+    for (const auto& p : passes) seen += p.visible;
+    TEST_ASSERT_EQUAL_INT(2, seen);
+    TEST_ASSERT_TRUE(passes[2].visible && passes[8].visible);
+    // Each a track every 5 s, rise to set.
+    TEST_ASSERT_GREATER_THAN_INT(100, static_cast<int>(passes[1].track.size()));
+}
+
+static void bad_csv_is_refused() {
+    std::string why;
+    TEST_ASSERT_NULL(Satellite::fromCsv("not,a,satellite", &why).get());
+    TEST_ASSERT_FALSE(why.empty());
+}
+
+int main(int, char**) {
+    UNITY_BEGIN();
+    RUN_TEST(sgp4_matches_vallado);
+    RUN_TEST(sgp4_error_cases_fail_safely);
+    RUN_TEST(gmst_known_values);
+    RUN_TEST(observer_on_the_ellipsoid);
+    RUN_TEST(look_overhead_and_north);
+    RUN_TEST(sun_vallado_example);
+    RUN_TEST(earth_shadow);
+    RUN_TEST(magnitude_formula);
+    RUN_TEST(passes_match_skyfield);
+    RUN_TEST(bad_csv_is_refused);
+    return UNITY_END();
+}
