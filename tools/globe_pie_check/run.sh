@@ -67,6 +67,7 @@ for readings in "" "sat,add-wrap,usub-wrap,vsrd-logical,st-old"; do
     "$QEMU" "$OUT/check.elf" line 5 50000
     "$QEMU" "$OUT/check.elf" shade 1 20000
     "$QEMU" "$OUT/check.elf" shade 0x2545f491 20000
+    "$QEMU" "$OUT/check.elf" kat
     "$QEMU" "$OUT/check.elf" frames
 done
 echo "PASS"
