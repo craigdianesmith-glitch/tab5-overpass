@@ -79,3 +79,50 @@ or nonsense elements, invented on purpose), 6,418,027 elevations (satellites, th
 points at and near the observer and the zenith), and 306 satellites' whole findPasses runs
 (2,397 passes, 667 visible, every field and track point). And the host's C (x86) against the
 P4's C from the same constants: 86,300 positions and elevations, the same bits.
+
+## The whole prediction in float, the sample and the path in assembly (27 Nov 2026, host and qemu)
+
+docs/DECISIONS.md, "The whole prediction in float". The same elements, observer (Glasgow test
+point) and window as M1 (27 Nov 2026 16:31:25 UTC, 48 h), before -> after:
+
+| Check | Before | After |
+|---|---|---|
+| `pio test -e native` | all pass | all 63 pass (test_astro 18: new fast_sun_moon_matches_double, brightness_matches_double; fast_math_accuracy covers acos, ln, exp, atan2) |
+| compare_search: passes reaching 10 degrees found | 1,684 of 1,684 | 1,684 of 1,684 |
+| rise, set | 0.46, 0.46 s | 0.45, 0.44 s |
+| peak time, peak elevation | 0.89 s, 0.065 degrees | 0.76 s, 0.054 degrees |
+| visible start, end | 1.91, 0.86 s | 1.90, 0.87 s |
+| peak magnitude | 0.18 | 0.18 |
+| visibility differs | 5 slivers of 4-5 s | 7: the same 5, a 4 s sliver more (SPACEMOBILE-006) and a 2 s one the reference's 5 s track misses (SL-16 R/B) |
+| Skyfield, minimum 0: matched | 2,490 of 2,490 | 2,490 of 2,490 |
+| rise, highest, set, elevation | 0.75, 1.25, 0.76 s, 0.04 degrees | 0.79, 1.29, 0.81 s, 0.03 degrees |
+| Skyfield, minimum 10: matched | 1,669 | 1,669 |
+| rise, highest, set, elevation | 0.74, 1.12, 0.81 s, 0.04 degrees | 0.71, 1.09, 0.81 s, 0.06 degrees |
+| visible start, end; agreeing | 2.13, 2.29 s; 1,666 of 1,669 | 2.13, 2.29 s; 1,666 of 1,669 (one sliver for another) |
+| the device's prediction (ISS -1.8, others 4.0, Bortle 5): passes, visible, naked-eye | 1,685, 562, 241 | 1,685, 562, 241 |
+| watch_it_vanish (shadow entry vs Skyfield within 1 s) | passes | passes |
+
+Pass by pass against the old search (the device's settings): two visibility flips (the
+slivers above), no naked-eye flips; times within 0.48 s, peak magnitude within 0.11 and
+margin within 0.11 (a pass peaking at 10.07 degrees, its few samples moved by its edges'
+half-second shifts), the 50 tracks' magnitudes within 0.006.
+
+**Invented orbits** (a scratch tool on tools/astro_asm_check's generator: random observers,
+minimum elevations 0-30 degrees, the Sun's limit -18 to 0, 48 h, against findPassesReference),
+3 x 600 satellites: every reference pass reaching the minimum found, 3,971, 4,026 and 4,312
+(the old search missed 14, 19 and 6: low orbits peaking between samples); rise and set within
+0.47 s, peak within 2.4 s and 0.13 degrees (flat peaks of invented orbits).
+
+**The assembly against the C** (tools/astro_asm_check/run.sh with the visual group, both C
+builds): 0 differences, now also in FastSky::seen - every position, its points near the
+observer and one on the line through the Sun, at levels 0-2 with random Suns, Moons and
+settings (19M looks over the two invented runs and the visual group in each build, 3.3M seen, 0.67M with a margin)
+- and in 600,000 random path interpolations; whole findPasses runs (brightness and naked eye
+included) the same as before, 0 lists differ. Mutations of the new assembly (a polynomial's
+last coefficient's last bit, the exponent's rounding mode, a range's term, the Moon's sign and
+test, the judgement, the Sun's test, level 0's early return, the observer's sign, the twilight
+limit) are each caught; flips at exact equalities (sunEl = -12, the shadow's edge, el = 0.5)
+can't be hit by random inputs.
+
+**Instructions under qemu** (run.sh COUNT=1 with the OMM: Predictor's run, less reading it):
+1,061M -> 143M (assembly on; the C 157M); the search without brightness 585M -> 128M.

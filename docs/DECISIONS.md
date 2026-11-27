@@ -390,3 +390,68 @@ background kept once in the page's layout and copied in by the PPA, unturned, wh
 works - 18.7 ms (the DMA moves the same 1.4 MB at the same bandwidth). So the way forward is to
 touch fewer pixels a frame - erase only what the page had drawn on it two frames ago (stars,
 lines, labels, the track) instead of clearing the square - not to move them faster.
+
+## 2026-11-27: The whole prediction in float, the visibility sample and the path in assembly
+(Appended at the end, as it was written alongside other work.)
+- Measured on the Tab5: the full prediction (156 satellites, 48 h, brightness and the naked
+  eye, Bortle 5) took 6,153 ms (+189 ms for 50 tracks), the search without brightness 1,968
+  ms. Under qemu (tools/astro_asm_check `bench predict`, less `bench parse`) the prediction was
+  1,061M instructions: two thirds soft double (`__muldf3` alone 375M) - per pass the Sun and
+  Moon in double (moonPosition three times, about 70 software sines), per sample newlib's
+  acosf, log10f and powf (its powf and logf work in double), and the search's own seconds,
+  steps and conversions in double. Now 143M (assembly on; 157M the C), the search alone
+  585M -> 128M.
+- **Float, from one start.** FastSunMoon: astro.cpp's own Sun and Moon series in float, each
+  angle's value at the window's start worked out once in double and its growth in float
+  (within 7.5e-5 degrees and 4e-7 of the distance of the double ones). The search runs in
+  float seconds from the window's start (1/64 s three days on); each event's Julian Date is
+  worked out once. FastSky's observer frame and the step sizes are float too.
+- **Brightness without libm.** The magnitude straight from the phase angle's cosine c: F =
+  acos(-c) c + sqrt(1 - c^2) and one logarithm, stdMag - 2.5 log10(F 1e6 / range^2); the
+  extinction's power as exp(-1.6364 ln(el + 6.08)); the elevation's sine is up / range.
+  fastAcos, fastLn, fastExp and fastAtan2 are Cephes's float polynomials (public domain, as
+  the sines already used): 3e-7 rad, 1.2e-7, 1.5e-7, 3e-7. Against astro.cpp's double
+  magnitude(), skyLimit() and extinction(): within 0.0008 magnitudes.
+- **One visibility sample** (FastSky::seen): the satellite, the Sun, the Moon and the
+  observer from one turn of the Earth; whether it is seen, then its magnitude, then the
+  naked-eye margin, only as far as asked.
+- **The path through a pass.** Everything asked about a pass once found (its edges, peak,
+  visibility every 10 s, shadow every 15 s, the track) takes its positions from PassPath:
+  the float model every 60 s or less, each knot worked out when first wanted, cubic
+  (Lagrange) interpolation between. Against double SGP4 over the visual group's 48 hours it
+  is as close as each position worked out outright (0.21 km at worst, 0.042 km rms, both: the
+  float model's own error); at 90 s and 120 s the rms grows (0.044, 0.055), so 60. Where the
+  model refuses a knot (an orbit decaying), the model's own position. Model positions 295k ->
+  100k (62k scan, 38k knots).
+- **The scan steps further on the Earth's far side.** Beside the elevation's bound, a second:
+  the satellite's direction from the Earth's centre is at angle psi from the observer's
+  geodetic up and can be up only while psi < acos(h0 / r) (h0 the observer's height along up,
+  r at most apogee + 50 km); psi turns at most at v / r + the Earth's rate (taken 1.2 times the
+  perigee's, 2 degrees kept in hand). Scan samples 94k -> 62k.
+- **Every pass reaching the minimum is refined, by a bound, not a guess.** The old test (the
+  highest sample within 2 degrees of the minimum) assumed a flat top; a 200 km orbit peaks
+  11 degrees above its samples 137 s apart. Now also refined when psi could have come within
+  acos((h0 / r) cos m) - m of the up (m the minimum elevation) between two samples, from their
+  psi and its fastest rate. Invented orbits from tools/astro_asm_check's generator, random
+  observers and settings, 3 x 600 satellites, every reference pass reaching the minimum found
+  (3,971, 4,026, 4,312); the old search missed 14, 19 and 6. The visual group's results are
+  unchanged by it (575 more passes refined, none kept).
+- **Assembly** (fast_orbit_p4.S, -DASTRO_ASM, astro::useAsm): FastSky::seen as astro_seen_f
+  (the satellite's and the Sun's east-north-up chains interleaved from the one turn of the
+  Earth, then only as far as the C goes) and the path's interpolation as astro_path_f, beside
+  the existing astro_propagate_f and astro_elevation_f. The C is written as before so that no
+  compiler can contract it (explicit fmaF, no product feeding an addition); the assembly is its
+  operations in its order, bit for bit (docs/VALIDATION.md). An in-order model with the P4's
+  latencies puts the sample at 20% fewer cycles than its C, the path 16%.
+- **Tried and left in C: the scan's step in assembly** (astro_scan_f, with its calls to the
+  SGP4 step and the elevation). Bit for bit, but 1% fewer instructions and 0.5% fewer modelled
+  cycles: the step is one chain of dependent divisions, a sine and an arccosine, which GCC's
+  code already runs back to back.
+- **Where the time goes now** (instructions under qemu, the whole prediction): the SGP4 step
+  50M (35%), the visibility sample 17M, the path 16M, the scan and the rest of findPasses 16M,
+  the elevation 15M; soft double 8M (each satellite's start: the float model's constants,
+  FastSunMoon's angles, GMST; the Julian Dates). The in-order model (FP 4 cycles, divide and square root 14, loads 2,
+  one instruction a cycle) gives 218M cycles, 0.61 s at 360 MHz; it put the old bare search at
+  2.22 s where the Tab5 measured 1.97 s, so about 0.54 s on the Tab5. (The old full prediction
+  measured 2.15 cycles an instruction where the model said 1.32: if that was the soft double's
+  own cost, 0.54 s stands; if the predictor task lost the core to others, up to about 1 s.)
