@@ -431,6 +431,37 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
                             if (f.pos(last, r)) { sky.lookAt(r, static_cast<float>(last), az, e2, rg); p.visEndAz = az; p.visEndEl = e2; }
                         }
                     }
+                    // Into and out of the Earth's shadow while up (only where it can be seen: not
+                    // in daylight): sunlight checked every 15 s, each change found to half a second.
+                    if (!(sunEl(u0) > sunMax && sunEl(u1) > sunMax)) {
+                        auto lit = [&](double x) {
+                            Vec3f q;
+                            return f.pos(x, q) && litF(q, sunDir);
+                        };
+                        bool was = lit(aos);
+                        double prev = aos;
+                        for (double x = aos + 15.0;; x += 15.0) {
+                            if (x > los) x = los;
+                            const bool now = lit(x);
+                            if (now != was) {
+                                const double at = edgeS(lit, prev, x);
+                                if (was && p.shadowInJd == 0) p.shadowInJd = jdAt(at);
+                                if (!was && p.shadowOutJd == 0) p.shadowOutJd = jdAt(at);
+                            }
+                            was = now;
+                            prev = x;
+                            if (x >= los) break;
+                        }
+                    }
+                    if (p.visible) {
+                        // Why the visible part ends: what fails just after it.
+                        const double after = (p.visEndJd - jdStart) * kSecondsPerDay + 1.0;
+                        Vec3f q;
+                        if (after >= (los - 0.5)) p.visibleEnds = Pass::End::Set;
+                        else if (!f.pos(after, q) || !litF(q, sunDir)) p.visibleEnds = Pass::End::Shadow;
+                        else if (f.el(after) < minEl) p.visibleEnds = Pass::End::Low;
+                        else p.visibleEnds = Pass::End::Twilight;
+                    }
                     if (set.keepTrack) {
                         for (double x = aos;; x += 5.0) {
                             if (x > los) x = los;
@@ -455,6 +486,50 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
         range = nextRange;
     }
     return passes;
+}
+
+std::vector<PassPoint> passTrack(const Satellite& sat, const Observer& o, double jdFrom, double jdTo,
+                                 const PassSettings& set, double stepSeconds) {
+    std::vector<PassPoint> track;
+    FastOrbit orbit;
+    const bool fast = orbit.init(sat);
+    if (fast) orbit.startAt((jdFrom - sat.epochJd()) * 1440.0);
+    const FastSky sky(o, jdFrom);
+    const Vec3 sunD = sunPosition(0.5 * (jdFrom + jdTo));
+    const Vec3f sunKm{static_cast<float>(sunD.x), static_cast<float>(sunD.y), static_cast<float>(sunD.z)};
+    const float sn = 1.0f / sqrtf(sunKm.x * sunKm.x + sunKm.y * sunKm.y + sunKm.z * sunKm.z);
+    const Vec3f sunDir{sunKm.x * sn, sunKm.y * sn, sunKm.z * sn};
+    const double span = (jdTo - jdFrom) * kSecondsPerDay;
+    track.reserve(static_cast<size_t>(span / stepSeconds) + 2);
+    for (double x = 0;; x += stepSeconds) {
+        if (x > span) x = span;
+        PassPoint q{jdFrom + x / kSecondsPerDay, 0, -90, NAN, false};
+        Vec3f r;
+        bool ok;
+        if (fast) {
+            ok = orbit.positionFrom(static_cast<float>(x / 60.0), r);
+        } else {
+            Vec3 rd, vd;
+            ok = sat.at(q.jd, rd, vd);
+            r = {static_cast<float>(rd.x), static_cast<float>(rd.y), static_cast<float>(rd.z)};
+        }
+        if (ok) {
+            float rg;
+            sky.lookAt(r, static_cast<float>(x), q.az, q.el, rg);
+            q.sunlit = litF(r, sunDir);
+            if (q.sunlit) {
+                const Vec3f ob = sky.observerTeme(static_cast<float>(x));
+                const float tx = ob.x - r.x, ty = ob.y - r.y, tz = ob.z - r.z;
+                const float tn = sqrtf(tx * tx + ty * ty + tz * tz);
+                float c = (tx * sunDir.x + ty * sunDir.y + tz * sunDir.z) / tn;
+                c = c > 1 ? 1 : (c < -1 ? -1 : c);
+                q.mag = magnitudeF(static_cast<float>(set.stdMag), tn, acosf(c));
+            }
+        }
+        track.push_back(q);
+        if (x >= span) break;
+    }
+    return track;
 }
 
 }  // namespace astro

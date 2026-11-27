@@ -30,6 +30,11 @@ struct Pass {
     // allowed for; nakedEye when that's above zero.
     float bestMargin = NAN;
     bool nakedEye = false;
+    // Watch it vanish (DESIGN.md 7.7): the moment it enters the Earth's shadow while above the
+    // horizon, and the moment it comes out (0 for neither), to half a second; and why its
+    // visible part ends.
+    double shadowInJd = 0, shadowOutJd = 0;
+    enum class End : uint8_t { None, Shadow, Low, Twilight, Set } visibleEnds = End::None;
     std::vector<PassPoint> track;              // every 5 s from rise to set
 };
 
@@ -54,6 +59,12 @@ struct PassSettings {
 // for the Tab5; deep-space orbits use the reference search.
 std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdStart, double jdEnd,
                              const PassSettings& settings = {});
+
+// The track of a pass already found (rise to set, say), every `stepSeconds`: direction, height,
+// sunlit, brightness (settings.stdMag). Float SGP4, as findPasses; the Sun is taken at the
+// middle of the span. For caching the passes coming up, and for the sky dome.
+std::vector<PassPoint> passTrack(const Satellite& sat, const Observer& o, double jdFrom, double jdTo,
+                                 const PassSettings& settings = {}, double stepSeconds = 5.0);
 
 // The reference search: double precision throughout, every pass above the horizon, the
 // visible part from a track sampled every 5 s. Slow on the Tab5 (11 minutes for the visual

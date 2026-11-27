@@ -280,6 +280,36 @@ static void naked_eye_judgement() {
     for (const auto& p : passes) TEST_ASSERT_TRUE(std::isnan(p.bestMargin));
 }
 
+
+static void watch_it_vanish() {
+    // From a Madrid test point (40.4168 N, 3.7038 W, 650 m) the invented orbit's evening pass
+    // rising at 1795803097.6 fades out in mid-sky: it enters the Earth's shadow at
+    // 1795803543.0 by Skyfield 1.55 (is_sunlit, DE421). Its visible part ends there.
+    auto sat = Satellite::fromCsv(kTestStation);
+    const Observer o{40.4168, -3.7038, 650};
+    const double j0 = jdFromUnix(1795780800.0);
+    PassSettings set;
+    set.keepTrack = false;
+    const Pass* p = nullptr;
+    const auto passes = findPasses(*sat, o, j0, j0 + 2.0, set);
+    for (const auto& q : passes)
+        if (std::fabs(unixFromJd(q.aosJd) - 1795803097.6) < 5) p = &q;
+    TEST_ASSERT_NOT_NULL(p);
+    TEST_ASSERT_TRUE(p->visible);
+    TEST_ASSERT_TRUE(p->visibleEnds == Pass::End::Shadow);
+    TEST_ASSERT_DOUBLE_WITHIN(1.0, 1795803543.0, unixFromJd(p->shadowInJd));
+    TEST_ASSERT_DOUBLE_WITHIN(1.0, 1795803543.0, unixFromJd(p->visEndJd));
+    // Its track: every 5 s from rise to set, sunlit up to the vanishing and dark after it.
+    const auto track = passTrack(*sat, o, p->aosJd, p->losJd, set);
+    TEST_ASSERT_INT_WITHIN(2, (int)((p->losJd - p->aosJd) * 86400 / 5) + 1, (int)track.size());
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, track.front().el);
+    for (const auto& pt : track) {
+        const double t = unixFromJd(pt.jd);
+        if (t < 1795803540.0) TEST_ASSERT_TRUE(pt.sunlit);
+        if (t > 1795803546.0) TEST_ASSERT_FALSE(pt.sunlit);
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(sgp4_matches_vallado);
@@ -296,5 +326,6 @@ int main(int, char**) {
     RUN_TEST(moon_matches_meeus);
     RUN_TEST(sky_limits);
     RUN_TEST(naked_eye_judgement);
+    RUN_TEST(watch_it_vanish);
     return UNITY_END();
 }
