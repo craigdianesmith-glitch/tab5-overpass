@@ -2,9 +2,11 @@
 //   ~/.platformio/penv/bin/pio test -e native
 // The camera's geometry (where the sub-point, the limb and the far side land, which way a
 // pan moves things, east not mirrored), the footprint, the scene built from lib/astro for an
-// invented orbit, the land mask, the pixel blend, and whole renders in both view modes.
+// invented orbit, the land mask, the pixel blend, the shading's bits against the P4's, a
+// line's pixels, and whole renders in both view modes.
 #include <unity.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -15,6 +17,7 @@
 #include "globe_kernels.h"
 #include "globe_scene.h"
 #include "satellite.h"
+#include "shade_kat.h"
 
 using namespace globe;
 
@@ -328,6 +331,46 @@ static void blend565_matches_per_channel_maths() {
     TEST_ASSERT_EQUAL_HEX16(0x1234, kernels::blend565(0x1234, 0xBEEF, 0));
 }
 
+// The shading's C gives the P4's bits on this host too: globe_kernels.cpp spells out every
+// fused multiply-add and turns the compiler's own off, and sqrt and divide round the same
+// everywhere. tools/globe_pie_check (check kat) shades the same rays with the P4's C and its
+// assembly under qemu, and both give this hash.
+static void shading_gives_the_p4s_bits() {
+    static shade_kat::Span sp[shade_kat::kSpans];
+    shade_kat::spans(sp);
+    uint32_t h = 2166136261u;
+    for (const shade_kat::Span& s : sp) {
+        int16_t r[400], g[400], b[400];
+        kernels::shadeSpan(s.p, s.u0, s.du, s.n, r, g, b);
+        h = shade_kat::hash(r, g, b, s.n, h);
+    }
+    TEST_ASSERT_EQUAL_HEX32(shade_kat::kExpected, h);
+}
+
+// A line's pixels: a horizontal line 1 wide through the pixel centres of row 10 is that row
+// alone, at full strength; 2 wide on the boundary between rows 9 and 10, both rows; half
+// strength, half way. Columns [i0, i1) only, and nothing off the frame.
+static void line_pixels_cover_their_width() {
+    constexpr int w = 40, h = 30;
+    for (bool swap : {false, true}) {
+        std::vector<uint16_t> px(w * h, 0);
+        kernels::LineSpan l;
+        l.px = px.data(), l.stride = w, l.w = w, l.h = h;
+        l.i0 = -5, l.i1 = 20;
+        l.y0 = 10.5f, l.xoff = 0.0f, l.slope = 0.0f, l.hw = 0.5f, l.alpha32 = 32.0f;
+        l.colour = 0xFFFF, l.swap = swap, l.steep = false;
+        kernels::lineSpan(l);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) TEST_ASSERT_EQUAL_HEX16(y == 10 && x < 20 ? 0xFFFF : 0, px[y * w + x]);
+        std::fill(px.begin(), px.end(), 0);
+        l.y0 = 10.0f, l.hw = 1.0f, l.alpha32 = 16.0f, l.colour = 0xF800, l.i0 = 30, l.i1 = 99;
+        kernels::lineSpan(l);
+        const uint16_t half = swap ? 0x0078 : 0x7800;  // red 15 of 31
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) TEST_ASSERT_EQUAL_HEX16((y == 9 || y == 10) && x >= 30 ? half : 0, px[y * w + x]);
+    }
+}
+
 static uint16_t rgb565(uint32_t c) {
     return (uint16_t)((((c >> 16) & 0xf8) << 8) | (((c >> 8) & 0xfc) << 3) | ((c & 0xff) >> 3));
 }
@@ -407,6 +450,8 @@ int main(int, char**) {
     RUN_TEST(sun_over_the_right_place);
     RUN_TEST(land_mask_and_coastlines);
     RUN_TEST(blend565_matches_per_channel_maths);
+    RUN_TEST(shading_gives_the_p4s_bits);
+    RUN_TEST(line_pixels_cover_their_width);
     RUN_TEST(renders_every_pixel_in_both_modes_and_bands_agree);
     RUN_TEST(day_side_brighter_than_night_side);
     return UNITY_END();

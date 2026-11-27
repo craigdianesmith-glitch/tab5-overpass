@@ -1,0 +1,126 @@
+// Rays from a real frame (the ISS's view at 16:04:30 UTC on 27 Nov 2026, 1280x720, the grid's
+// rows at y = 40, 180, 360 and 680: space, glow, limb, land, coast and the terminator), their
+// ShadeParams
+// written as exact hex floats so that every compiler starts from the same bits. test_globe
+// shades them with the host's C and tools/globe_pie_check (check kat) with the P4's C and its
+// assembly under qemu: all three must give kExpected, the hash of the four spans' colours.
+#pragma once
+
+#include <cstdint>
+
+#include "globe_kernels.h"
+
+namespace shade_kat {
+
+struct Span {
+    globe::kernels::ShadeParams p;
+    float u0, du;
+    int n;
+};
+
+constexpr int kSpans = 4;
+constexpr uint32_t kExpected = 0x91282c44;
+
+inline void spans(Span out[kSpans]) {
+    {  // grid row 10 (y = 40): 41 rays
+        globe::kernels::ShadeParams& p = out[0].p;
+        float& u0 = out[0].u0;
+        float& du = out[0].du;
+        int& n = out[0].n;
+        p.E = {0x1.5218e8p-1, -0x1.6449c8p-5, 0x1.ab2028p-1};
+        p.right2 = {0x1.0d30cap-3, 0x1.fee4a4p+0, 0x0p+0};
+        p.fwd = {-0x1.3d826ap-1, 0x1.4e97b8p-5, -0x1.911dd4p-1};
+        p.sun = {0x1.9f5b5cp-2, -0x1.adcb54p-1, -0x1.725ab4p-2};
+        p.satDir = {0x1.3d826ap-1, -0x1.4e97b8p-5, 0x1.911dd4p-1};
+        p.A = {-0x1.6a3366p+0, 0x1.7db048p-4, 0x1.f034a8p-2};
+        p.K1 = 0x1.1233ep-3, p.invGlow = 0x1.192b46p+5, p.cosFoot = 0x1.e0d298p-1;
+        p.tw = 0x1.ac260ap-4, p.invTw = 0x1.3223p+2, p.landScale = 0x1p-16;
+        p.eR = 0x1p-27, p.eF = -0x1.109978p+0, p.eA = -0x1.1174c8p-1, p.v2 = 0x1.fe641ap-2;
+        p.nO = {0x1.757576p+0, 0x1.6babacp+2, 0x1.181818p+2};
+        p.dN = {0x1.565656p+0, 0x1.5bdbd8p+1, 0x1.37374p-1};
+        p.dO = {0x1.181818p+2, 0x1.5p+4, 0x1.ee0e0ep+3};
+        p.dD = {0x1.3effp+2, 0x1.5bdbd8p+2, -0x1.5e1e1cp+2};
+        p.atm = {0x1.afcfdp+3, 0x1.481818p+5, 0x1.a0404p+4};
+        p.space = {0x1.565656p+0, 0x1.da5a5ap+1, 0x1.27a7a8p+1};
+        p.footAdd = {0x1.f1f1f2p-2, 0x1.3c3c3cp+0, 0x1.757576p-1};
+        u0 = -0x1.697828p-3, du = 0x1.212cecp-7, n = 41;
+    }
+    {  // grid row 45 (y = 180): 139 rays
+        globe::kernels::ShadeParams& p = out[1].p;
+        float& u0 = out[1].u0;
+        float& du = out[1].du;
+        int& n = out[1].n;
+        p.E = {0x1.5218e8p-1, -0x1.6449c8p-5, 0x1.ab2028p-1};
+        p.right2 = {0x1.0d30cap-3, 0x1.fee4a4p+0, 0x0p+0};
+        p.fwd = {-0x1.3d826ap-1, 0x1.4e97b8p-5, -0x1.911dd4p-1};
+        p.sun = {0x1.9f5b5cp-2, -0x1.adcb54p-1, -0x1.725ab4p-2};
+        p.satDir = {0x1.3d826ap-1, -0x1.4e97b8p-5, 0x1.911dd4p-1};
+        p.A = {-0x1.24aa8p+0, 0x1.3469ap-4, -0x1.5486d4p-3};
+        p.K1 = 0x1.1233ep-3, p.invGlow = 0x1.192b46p+5, p.cosFoot = 0x1.e0d298p-1;
+        p.tw = 0x1.ac260ap-4, p.invTw = 0x1.3223p+2, p.landScale = 0x1p-16;
+        p.eR = 0x1p-27, p.eF = -0x1.109978p+0, p.eA = -0x1.cb37c8p-1, p.v2 = 0x1.42fb56p-3;
+        p.nO = {0x1.757576p+0, 0x1.6babacp+2, 0x1.181818p+2};
+        p.dN = {0x1.565656p+0, 0x1.5bdbd8p+1, 0x1.37374p-1};
+        p.dO = {0x1.181818p+2, 0x1.5p+4, 0x1.ee0e0ep+3};
+        p.dD = {0x1.3effp+2, 0x1.5bdbd8p+2, -0x1.5e1e1cp+2};
+        p.atm = {0x1.afcfdp+3, 0x1.481818p+5, 0x1.a0404p+4};
+        p.space = {0x1.565656p+0, 0x1.da5a5ap+1, 0x1.27a7a8p+1};
+        p.footAdd = {0x1.f1f1f2p-2, 0x1.3c3c3cp+0, 0x1.757576p-1};
+        u0 = -0x1.37c46ep-1, du = 0x1.212cecp-7, n = 139;
+    }
+    {  // grid row 90 (y = 360): 165 rays
+        globe::kernels::ShadeParams& p = out[2].p;
+        float& u0 = out[2].u0;
+        float& du = out[2].du;
+        int& n = out[2].n;
+        p.E = {0x1.5218e8p-1, -0x1.6449c8p-5, 0x1.ab2028p-1};
+        p.right2 = {0x1.0d30cap-3, 0x1.fee4a4p+0, 0x0p+0};
+        p.fwd = {-0x1.3d826ap-1, 0x1.4e97b8p-5, -0x1.911dd4p-1};
+        p.sun = {0x1.9f5b5cp-2, -0x1.adcb54p-1, -0x1.725ab4p-2};
+        p.satDir = {0x1.3d826ap-1, -0x1.4e97b8p-5, 0x1.911dd4p-1};
+        p.A = {-0x1.3d826ap-1, 0x1.4e97b8p-5, -0x1.911dd4p-1};
+        p.K1 = 0x1.1233ep-3, p.invGlow = 0x1.192b46p+5, p.cosFoot = 0x1.e0d298p-1;
+        p.tw = 0x1.ac260ap-4, p.invTw = 0x1.3223p+2, p.landScale = 0x1p-16;
+        p.eR = 0x1p-27, p.eF = -0x1.109978p+0, p.eA = -0x1.109978p+0, p.v2 = 0x0p+0;
+        p.nO = {0x1.757576p+0, 0x1.6babacp+2, 0x1.181818p+2};
+        p.dN = {0x1.565656p+0, 0x1.5bdbd8p+1, 0x1.37374p-1};
+        p.dO = {0x1.181818p+2, 0x1.5p+4, 0x1.ee0e0ep+3};
+        p.dD = {0x1.3effp+2, 0x1.5bdbd8p+2, -0x1.5e1e1cp+2};
+        p.atm = {0x1.afcfdp+3, 0x1.481818p+5, 0x1.a0404p+4};
+        p.space = {0x1.565656p+0, 0x1.da5a5ap+1, 0x1.27a7a8p+1};
+        p.footAdd = {0x1.f1f1f2p-2, 0x1.3c3c3cp+0, 0x1.757576p-1};
+        u0 = -0x1.72818ep-1, du = 0x1.212cecp-7, n = 165;
+    }
+    {  // grid row 170 (y = 680): 41 rays
+        globe::kernels::ShadeParams& p = out[3].p;
+        float& u0 = out[3].u0;
+        float& du = out[3].du;
+        int& n = out[3].n;
+        p.E = {0x1.5218e8p-1, -0x1.6449c8p-5, 0x1.ab2028p-1};
+        p.right2 = {0x1.0d30cap-3, 0x1.fee4a4p+0, 0x0p+0};
+        p.fwd = {-0x1.3d826ap-1, 0x1.4e97b8p-5, -0x1.911dd4p-1};
+        p.sun = {0x1.9f5b5cp-2, -0x1.adcb54p-1, -0x1.725ab4p-2};
+        p.satDir = {0x1.3d826ap-1, -0x1.4e97b8p-5, 0x1.911dd4p-1};
+        p.A = {0x1.95e4f4p-1, -0x1.abbba8p-5, -0x1.453d6ep+0};
+        p.K1 = 0x1.1233ep-3, p.invGlow = 0x1.192b46p+5, p.cosFoot = 0x1.e0d298p-1;
+        p.tw = 0x1.ac260ap-4, p.invTw = 0x1.3223p+2, p.landScale = 0x1p-16;
+        p.eR = 0x1p-27, p.eF = -0x1.109978p+0, p.eA = -0x1.1174c6p-1, p.v2 = 0x1.fe641ap-2;
+        p.nO = {0x1.757576p+0, 0x1.6babacp+2, 0x1.181818p+2};
+        p.dN = {0x1.565656p+0, 0x1.5bdbd8p+1, 0x1.37374p-1};
+        p.dO = {0x1.181818p+2, 0x1.5p+4, 0x1.ee0e0ep+3};
+        p.dD = {0x1.3effp+2, 0x1.5bdbd8p+2, -0x1.5e1e1cp+2};
+        p.atm = {0x1.afcfdp+3, 0x1.481818p+5, 0x1.a0404p+4};
+        p.space = {0x1.565656p+0, 0x1.da5a5ap+1, 0x1.27a7a8p+1};
+        p.footAdd = {0x1.f1f1f2p-2, 0x1.3c3c3cp+0, 0x1.757576p-1};
+        u0 = -0x1.697828p-3, du = 0x1.212cecp-7, n = 41;
+    }
+}
+
+// FNV-1a over the spans' r, g and b, in order.
+inline uint32_t hash(const int16_t* r, const int16_t* g, const int16_t* b, int n, uint32_t h = 2166136261u) {
+    for (int i = 0; i < n; ++i)
+        for (int16_t v : {r[i], g[i], b[i]}) h = (h ^ (uint16_t)v) * 16777619u;
+    return h;
+}
+
+}  // namespace shade_kat

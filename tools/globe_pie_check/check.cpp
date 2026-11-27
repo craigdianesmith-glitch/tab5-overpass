@@ -10,6 +10,8 @@
 //                           cameras, rows, colours and light, spans of 0..322 rays at any
 //                           alignment, outputs and their guards compared
 //   check fill [seed]       fill565 against fill565C: every length to 1292, every alignment
+//   check line [seed [n]]   lineSpan against lineSpanC: random frames and lines, edges and all
+//   check kat               test/test_globe/shade_kat.h's rays: C and assembly give its hash
 //   check frames            whole frames of both views, PIE on and off
 //   check bench WHAT REPS PIE   for instruction counts (run.sh COUNT=1): WHAT is expand4,
 //                           expand2, lerp (a row), or sat, chase, sat2 (S = 2): the Earth of a
@@ -29,6 +31,7 @@
 #include "globe_kernels.h"
 #include "globe_scene.h"
 #include "satellite.h"
+#include "../../test/test_globe/shade_kat.h"
 
 using namespace globe;
 using kernels::expandRow565;
@@ -311,6 +314,72 @@ int checkFill() {
     return bad == 0 ? 0 : 1;
 }
 
+// Lines' pixels: random frames (stride past the width, either byte order), random lines as
+// drawLine sets them up and beyond (columns and rows off every edge, slopes to +-1, widths to
+// 8, any alpha), the whole buffer and its guards compared.
+int checkLine(int lines) {
+    constexpr int G = 64;
+    constexpr size_t kTotal = (size_t)1290 * 720 + 2 * G;
+    std::vector<uint16_t> ref(kTotal), got(kTotal);
+    for (size_t i = 0; i < kTotal; ++i) ref[i] = got[i] = (uint16_t)rnd();  // kept equal while all agree
+    long bad = 0, pixels = 0;
+    for (int k = 0; k < lines; ++k) {
+        const bool big = (k % 1000) == 0;
+        const int w = big ? 1280 : range(1, 300), h = big ? 720 : range(1, 200), stride = w + ((rnd() & 1) ? 0 : range(1, 9));
+        const size_t total = (size_t)stride * h + 2 * G;
+        kernels::LineSpan l;
+        l.px = nullptr, l.stride = stride, l.w = w, l.h = h;
+        l.steep = (rnd() & 1) != 0;
+        const int limI = l.steep ? h : w, limJ = l.steep ? w : h;
+        const float x0 = frand(-20, limI + 20), x1 = x0 + frand(0, limI + 20);
+        l.i0 = (int)std::ceil(x0 - 0.5f), l.i1 = (int)std::ceil(x1 - 0.5f);
+        l.slope = (rnd() & 3) ? frand(-1, 1) : (float)range(-1, 1);
+        l.y0 = frand(-12, limJ + 12);
+        l.xoff = 0.5f - x0;
+        const float width = (rnd() & 3) ? frand(0.6f, 3) : frand(0, 8);
+        l.hw = 0.5f * width * std::sqrt(1 + l.slope * l.slope);
+        l.alpha32 = ((rnd() & 3) ? frand(0.05f, 1) : frand(0, 1.5f)) * 32.0f;
+        l.colour = (uint16_t)rnd();
+        l.swap = (rnd() & 1) != 0;
+        l.px = ref.data() + G;
+        kernels::lineSpanC(l);
+        l.px = got.data() + G;
+        kernels::usePie = true;
+        kernels::lineSpan(l);
+        pixels += std::max(0, l.i1 - l.i0) * (int)(2 * l.hw + 2);
+        if (memcmp(ref.data(), got.data(), total * 2) != 0) {
+            if (bad < 10) {
+                size_t i = 0;
+                while (ref[i] == got[i]) ++i;
+                printf("MISMATCH line %d (%dx%d steep %d swap %d): first at %ld (C %04x asm %04x)\n", k, w, h, l.steep,
+                       l.swap, (long)i - G, ref[i], got[i]);
+            }
+            ++bad;
+            got = ref;
+        }
+    }
+    printf("line: %d lines, about %ld pixels covered: %ld differ\n", lines, pixels, bad);
+    return bad == 0 ? 0 : 1;
+}
+
+// The known answer (test/test_globe/shade_kat.h): the P4's C and its assembly against the hash
+// test_globe expects of the host's C.
+int checkKat() {
+    static shade_kat::Span sp[shade_kat::kSpans];
+    shade_kat::spans(sp);
+    uint32_t hc = 2166136261u, ha = hc;
+    for (const shade_kat::Span& s : sp) {
+        int16_t r[400], g[400], b[400];
+        kernels::shadeSpanC(s.p, s.u0, s.du, s.n, r, g, b);
+        hc = shade_kat::hash(r, g, b, s.n, hc);
+        kernels::usePie = true;
+        kernels::shadeSpan(s.p, s.u0, s.du, s.n, r, g, b);
+        ha = shade_kat::hash(r, g, b, s.n, ha);
+    }
+    printf("kat: C %08x, assembly %08x, expected %08x\n", hc, ha, shade_kat::kExpected);
+    return hc == shade_kat::kExpected && ha == shade_kat::kExpected ? 0 : 1;
+}
+
 // --- Whole frames -----------------------------------------------------------------------------
 const char* kIss =
     "ISS (ZARYA),1998-067A,2026-11-27T03:17:57.838272,15.49629659,.00073816,51.6313,213.6849,69.8495,290.3287,0,U,"
@@ -460,8 +529,10 @@ int main(int argc, char** argv) {
     if (!strcmp(what, "lerp")) return checkLerp();
     if (!strcmp(what, "shade")) return checkShade(argc > 3 ? atoi(argv[3]) : 20000);
     if (!strcmp(what, "fill")) return checkFill();
+    if (!strcmp(what, "kat")) return checkKat();
+    if (!strcmp(what, "line")) return checkLine(argc > 3 ? atoi(argv[3]) : 200000);
     if (!strcmp(what, "frames")) return checkFrames();
     if (!strcmp(what, "bench") && argc > 4) return bench(argv[2], atoi(argv[3]), atoi(argv[4]) != 0);
-    printf("check rows|lerp|shade|fill|frames [seed] | check bench WHAT REPS PIE\n");
+    printf("check rows|lerp|shade|fill|line|kat|frames [seed] | check bench WHAT REPS PIE\n");
     return 2;
 }
