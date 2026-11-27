@@ -5,7 +5,7 @@
 
 #include <stdint.h>
 
-enum class SettingsAction { NONE, BACK, OPEN_WIFI, OPEN_LOCATION };
+enum class SettingsAction { NONE, BACK, OPEN_WIFI, OPEN_LOCATION, OPEN_CREDITS };
 
 void settingsEnter();  // reads the current settings from AppState and draws
 void settingsDraw();

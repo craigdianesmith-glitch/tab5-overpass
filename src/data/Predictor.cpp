@@ -106,6 +106,7 @@ void run(const String &csv, time_t fetchedAt) {
             row.nakedEye = p.nakedEye;
             row.magApprox = !known;
             row.shadowInJd = p.shadowInJd;
+            row.shadowOutJd = p.shadowOutJd;
             row.visibleEnds = (uint8_t)p.visibleEnds;
             table->rows.push_back(row);
             if (s->norad() == kIss) {

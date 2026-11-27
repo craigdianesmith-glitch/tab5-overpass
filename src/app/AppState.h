@@ -32,6 +32,7 @@ struct PassRow {
     bool nakedEye;        // brighter than the sky's limit at its best
     bool magApprox;       // its brightness from a typical standard magnitude, not its own
     double shadowInJd;    // the moment it vanishes into the Earth's shadow while up (0: doesn't)
+    double shadowOutJd;   // the moment it comes out of the shadow while up (0: doesn't)
     uint8_t visibleEnds;  // astro::Pass::End: why its visible part ends
 };
 

@@ -28,6 +28,8 @@ constexpr int CAPS_Y = 228;
 constexpr int MIN_PCT = 10, MAX_PCT = 100;
 
 constexpr int ZONE_LABEL_Y = 290, ZONE_Y = 316, ZONE_H = 160;
+// Then About: the credits and licences.
+constexpr int ABOUT_LABEL_Y = 530, ABOUT_Y = 556, ABOUT_H = 90;
 
 // Right column: where to, and the network.
 constexpr int NAV_H = 90;
@@ -186,6 +188,8 @@ void settingsDraw() {
     drawBrightness();
     sectionLabel("TIME ZONE", COL1_X, ZONE_LABEL_Y);
     drawZone();
+    sectionLabel("ABOUT", COL1_X, ABOUT_LABEL_Y);
+    drawNavButton(COL1_X, ABOUT_Y, COL_W, ABOUT_H, "Credits and licences", "The data and code Overpass is built on");
 
     sectionLabel("LOCATION", COL2_X, LOC_LABEL_Y);
     drawLocation();
@@ -241,6 +245,9 @@ SettingsAction settingsHandleTouch(int x, int y, bool pressed, bool clicked) {
     }
     if (inside(x, y, COL2_X, WIFI_Y, COL_W, NAV_H)) {
         return SettingsAction::OPEN_WIFI;
+    }
+    if (inside(x, y, COL1_X, ABOUT_Y, COL_W, ABOUT_H)) {
+        return SettingsAction::OPEN_CREDITS;
     }
     // The sky's class, a step at a time; saved and the passes worked out again.
     const int b = AppState::settings().bortle;

@@ -274,11 +274,19 @@ M5Canvas *pageCanvas(uint16_t *page) {
 std::vector<Label> g_labels;
 
 // A label where it doesn't cover another (tried right, then left, then below).
-void placeLabel(const char *text, int x, int y, uint16_t colour, int size = 2) {
+// While a page's old marker box is drawn again from the model (drawDome), the box: what lies
+// wholly outside it is skipped rather than drawn through the clip (w 0: nothing skipped).
+Label g_cull{0, 0, 0, 0};
+bool culled(int x0, int y0, int x1, int y1) {
+    return g_cull.w > 0 && (x1 < g_cull.x || x0 >= g_cull.x + g_cull.w || y1 < g_cull.y || y0 >= g_cull.y + g_cull.h);
+}
+
+// gap: from the point to the label's near edge (more round a ring).
+void placeLabel(const char *text, int x, int y, uint16_t colour, int size = 2, int gap = 10) {
     auto &c = *g_dc;
     c.setTextSize(size);
     const int w = c.textWidth(text), h = 8 * size;
-    const int tries[4][2] = {{x + 10, y - h / 2}, {x - 10 - w, y - h / 2}, {x - w / 2, y + 10}, {x - w / 2, y - 10 - h}};
+    const int tries[4][2] = {{x + gap, y - h / 2}, {x - gap - w, y - h / 2}, {x - w / 2, y + gap}, {x - w / 2, y - gap - h}};
     for (auto &t : tries) {
         const Label r{t[0], t[1], w, h};
         // Inside the dome's area, never across the edge of the screen or the panel.
@@ -287,10 +295,12 @@ void placeLabel(const char *text, int x, int y, uint16_t colour, int size = 2) {
         for (const auto &l : g_labels)
             if (r.x < l.x + l.w && l.x < r.x + r.w && r.y < l.y + l.h && l.y < r.y + r.h) clash = true;
         if (clash) continue;
-        c.setTextDatum(TL_DATUM);
-        c.setTextColor(colour);
-        c.drawString(text, r.x, r.y);
-        g_labels.push_back(r);
+        if (!culled(r.x, r.y, r.x + r.w, r.y + r.h)) {
+            c.setTextDatum(TL_DATUM);
+            c.setTextColor(colour);
+            c.drawString(text, r.x, r.y);
+        }
+        g_labels.push_back(r);  // placed all the same, so the labels after land where they did
         return;
     }
 }
@@ -311,6 +321,7 @@ void drawMoon(const sky::MoonView &mv, uint16_t bg) {
     const float off = 2.0f * R * mv.illuminated;
     const float sx = x - cosf(ang) * off, sy = y - sinf(ang) * off;
     const uint16_t lit = theme::rgb(0xee, 0xea, 0xd8), dark = mix(bg, theme::rgb(0x50, 0x50, 0x58), 0.5f);
+    if (!culled((int)x - R - 1, (int)y - R - 1, (int)x + R + 1, (int)y + R + 1))
     for (int dy = -R; dy <= R; ++dy)
         for (int dx = -R; dx <= R; ++dx) {
             if (dx * dx + dy * dy > R * R) continue;
@@ -466,7 +477,7 @@ void drawStatic() {
         const auto &p = g->track[i];
         float x, y;
         const bool ok = p.el > -0.5f && project(sky::fromAltAz(std::max(p.el, 0.0f), p.az), x, y);
-        if (ok && lok) {
+        if (ok && lok && !culled((int)std::min(lx, x) - 3, (int)std::min(ly, y) - 3, (int)std::max(lx, x) + 3, (int)std::max(ly, y) + 3)) {
             const auto &a = g->track[i - 1];
             if (inVisible(a.jd) && inVisible(p.jd)) c.drawWideLine(lx, ly, x, y, 2.0f, theme::WHITE);
             else if (a.sunlit) c.drawLine((int)lx, (int)ly, (int)x, (int)y, theme::GREY);
@@ -481,11 +492,16 @@ void drawStatic() {
         bool lit;
         float x, y;
         if (!satAt(when, az, el, lit, mag) || !project(sky::fromAltAz(std::max(el, 0.0f), az), x, y)) return;
-        c.drawCircle((int)x, (int)y, 7, col);
-        c.drawCircle((int)x, (int)y, 8, col);
-        placeLabel(word, (int)x, (int)y, col);
+        if (!culled((int)x - 9, (int)y - 9, (int)x + 9, (int)y + 9)) {
+            c.drawCircle((int)x, (int)y, 7, col);
+            c.drawCircle((int)x, (int)y, 8, col);
+        }
+        placeLabel(word, (int)x, (int)y, col, 2, 13);  // clear of the ring (radius 8)
     };
-    if (g->row.visible) ringAt(g->row.visStartJd, theme::ON, "appears");
+    // Its visible part starts as it comes out of the Earth's shadow (a pass before dawn), or
+    // as it rises high enough, or as the sky darkens enough.
+    const bool outOfShadow = g->row.shadowOutJd > 0 && fabs(g->row.visStartJd - g->row.shadowOutJd) * 86400.0 < 2.0;
+    if (g->row.visible) ringAt(g->row.visStartJd, theme::ON, outOfShadow ? "out of the shadow" : "appears");
     if (g->row.visibleEnds == (uint8_t)astro::Pass::End::Shadow) ringAt(g->row.visEndJd, theme::AMBER, "vanishes");
     for (const auto &p : g->planets) {
         float x, y;
@@ -500,7 +516,7 @@ void drawStatic() {
         if (!project(md.m.apply(p.dir), x, y)) continue;
         const int r = std::max(2, std::min(6, (int)lroundf(4.0f - (float)p.mag * 0.7f)));
         const uint16_t col = theme::rgb((p.rgb >> 16) & 255, (p.rgb >> 8) & 255, p.rgb & 255);
-        c.fillCircle((int)x, (int)y, r, col);
+        if (!culled((int)x - r - 1, (int)y - r - 1, (int)x + r + 1, (int)y + r + 1)) c.fillCircle((int)x, (int)y, r, col);
         char t[24];
         snprintf(t, sizeof t, "%s %.1f", p.name, p.mag);
         placeLabel(t, (int)x + 2, (int)y, theme::AMBER);
@@ -573,7 +589,9 @@ void drawDome() {
         if (x1 > x0 && y1 > y0) {
             drawSky(x0, y0, x1, y1);
             c.setClipRect(x0, y0, x1 - x0, y1 - y0);
+            g_cull = {x0, y0, x1 - x0, y1 - y0};
             drawStatic();
+            g_cull = {0, 0, 0, 0};
             c.setClipRect(DOME_X, DOME_Y, DOME_W, DOME_H);
         }
     }

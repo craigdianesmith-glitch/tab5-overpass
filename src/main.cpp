@@ -24,6 +24,7 @@
 #include "overhead_shared_config.h"
 #include "overpass_config.h"
 #include "screen.h"
+#include "ui/CreditsScreen.h"
 #include "ui/DetailScreen.h"
 #include "ui/GlobeScreen.h"
 #include "ui/SkyDomeScreen.h"
@@ -51,7 +52,7 @@
 
 namespace {
 
-enum class Screen { HOME, SETTINGS, WIFI, LOCATION, SEARCH, DETAIL, VIEW, DOME };
+enum class Screen { HOME, SETTINGS, WIFI, LOCATION, SEARCH, DETAIL, VIEW, DOME, CREDITS };
 Screen g_screen = Screen::HOME;
 // Where the WiFi screen's Back goes: Settings, or home when it was put up at
 // boot for want of a network.
@@ -252,7 +253,9 @@ void asmSearchCheck() {
 //   ##S  screenshot for tools/screenshot.py (refused with a password shown)
 //   ##P  run the pass prediction again (development builds only: soak tests)
 //   ##V  the ISS's view from the satellite, ##O from outside at 60x (development builds only)
-//   ##D  the next naked-eye pass's sky dome, ##E the next that vanishes, ##I the ISS's details
+//   ##D  the next naked-eye pass's sky dome, ##E the next that vanishes, ##F the next that comes
+//        out of the Earth's shadow, ##I the ISS's details
+//   ##C  the credits (again: the next page), ##T Settings, ##H home
 void serialCommands() {
     static int hashes = 0;
     while (Serial.available()) {
@@ -285,7 +288,7 @@ void serialCommands() {
         if (c == 'A') asmSearchCheck();
         // ##D the sky dome of the next naked-eye pass, ##E of the next one that vanishes into
         // shadow, ##I the ISS's details.
-        if (c == 'D' || c == 'E') {
+        if (c == 'D' || c == 'E' || c == 'F') {
             if (g_screen == Screen::VIEW) globeLeave();
             if (g_screen == Screen::DOME) skyDomeLeave();
             const auto table = AppState::passes();
@@ -294,6 +297,7 @@ void serialCommands() {
                 for (const auto &r : table->rows) {
                     if (!r.nakedEye || r.losJd < now) continue;
                     if (c == 'E' && r.visibleEnds != (uint8_t)astro::Pass::End::Shadow) continue;
+                    if (c == 'F' && !(r.shadowOutJd > 0 && fabs(r.visStartJd - r.shadowOutJd) * 86400.0 < 2.0)) continue;
                     openDome(r.norad, r.aosJd);
                     break;
                 }
@@ -304,6 +308,16 @@ void serialCommands() {
             if (g_screen == Screen::DOME) skyDomeLeave();
             g_detailFrom = Screen::HOME;
             openDetail(25544);
+        }
+        if (c == 'C') {  // the credits, for a screenshot (##C again: the next page)
+            if (g_screen == Screen::VIEW) globeLeave();
+            if (g_screen == Screen::DOME) skyDomeLeave();
+            if (g_screen == Screen::CREDITS) {
+                creditsHandleTouch(60, 670);  // the page button
+            } else {
+                g_screen = Screen::CREDITS;
+                creditsEnter();
+            }
         }
         if (c == 'T') {  // Settings, for a screenshot
             if (g_screen == Screen::VIEW) globeLeave();
@@ -522,10 +536,18 @@ void loop() {
         case SettingsAction::OPEN_LOCATION:
             openLocation();
             break;
+        case SettingsAction::OPEN_CREDITS:
+            g_screen = Screen::CREDITS;
+            creditsEnter();
+            break;
         case SettingsAction::NONE:
             settingsTick();
             break;
         }
+        break;
+
+    case Screen::CREDITS:
+        if (clicked && creditsHandleTouch(tx, ty) == CreditsAction::BACK) goSettings();
         break;
 
     case Screen::WIFI:
