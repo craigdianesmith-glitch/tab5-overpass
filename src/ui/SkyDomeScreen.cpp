@@ -13,6 +13,7 @@
 #include "passes.h"
 #include "screen.h"
 #include "sky.h"
+#include "sky_kernels.h"
 #include "ui/Theme.h"
 #include "ui/TimeText.h"
 #include "ui/Widgets.h"
@@ -334,81 +335,101 @@ void drawMoon(const sky::MoonView &mv, uint16_t bg) {
     placeLabel(t, (int)x + 6, (int)y, theme::GREY);  // keepClear made room round the disc
 }
 
+// The sky layer's kernels (lib/sky/sky_kernels: assembly on the P4, bit for bit with their C):
+// the square, the disc, its rings, the constellation lines and the stars, straight into the
+// hidden page. Made once; its tables in the chip's own RAM.
+sky::DomeRenderer *g_renderer = nullptr;
+uint16_t *g_backPage = nullptr;  // the page being drawn into this frame (page mode), else null
+
 void drawDome() {
     auto &c = *g_dc;
     const astro::Observer o = observer();
     const double jd = g->simJd;
-    c.fillRect(DOME_X, DOME_Y, DOME_W, DOME_H, theme::BG);
     g_labels.clear();
-    // Keep the satellite's own label spot free: it's placed first.
 
     float sunAlt, sunAz;
     sky::altAz(sky::sunHorizon(jd, o), sunAlt, sunAz);
     const uint16_t bg = skyColour(sunAlt);
     const int cx = (int)kDome.cx, cy = (int)kDome.cy, R = (int)kDome.radius;
-    c.fillCircle(cx, cy, R, bg);
-    c.drawCircle(cx, cy, R, theme::BORDER);
-    c.drawCircle(cx, cy, R * 2 / 3, mix(bg, RING_COL, 0.7f));   // 30 degrees up
-    c.drawCircle(cx, cy, R / 3, mix(bg, RING_COL, 0.7f));       // 60 degrees up
-    c.setFont(&fonts::Font0);
-
     const sky::Mat3f m = sky::j2000ToHorizon(jd, o);
-    // Constellation lines, bent along great circles and cut at the horizon.
-    const int nv = sky::lineVertexCount();
-    static std::vector<sky::Vec3f> v;
-    v.resize(nv);
-    sky::lineVerticesToFrame(m, v.data());
-    const uint16_t lineCol = mix(bg, LINE_COL, sunAlt < -12 ? 1.0f : 0.5f);
-    for (int s = 0; s < sky::lineSegmentCount(); ++s) {
-        int a, b;
-        sky::lineSegment(s, a, b);
-        const sky::Vec3f p = v[a], q = v[b];
-        if (p.z < 0 && q.z < 0) continue;
-        const float ang = acosf(std::max(-1.0f, std::min(1.0f, sky::dot(p, q))));
-        const int k = 1 + (int)(ang / (4.0f * (float)astro::kDeg));
-        float px = 0, py = 0;
-        bool prevOk = false;
-        for (int i = 0; i <= k; ++i) {
-            const float t = (float)i / k;
-            sky::Vec3f r{p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.z + (q.z - p.z) * t};
-            const float n = 1.0f / sqrtf(sky::dot(r, r));
-            r = {r.x * n, r.y * n, r.z * n};
-            float x, y;
-            const bool ok = project(r, x, y);
-            if (ok && prevOk) c.drawLine((int)px, (int)py, (int)x, (int)y, lineCol);
-            px = x;
-            py = y;
-            prevOk = ok;
-        }
-    }
-    // Stars, as bright as the sky lets them be (none until a catalogue is cleared: lib/sky).
     const Settings st = AppState::settings();
     const float limit = (float)astro::skyLimit(st.bortle, sunAlt, g->moon.altDeg, g->moon.illuminated);
-    const int ns = sky::starsBrighterThan(limit);
-    if (ns > 0) {
-        static std::vector<sky::Vec3f> sv;
-        sv.resize(ns);
-        sky::starsToFrame(m, ns, sv.data());
-        for (int i = 0; i < ns; ++i) {
-            float x, y;
-            if (!project(sv[i], x, y)) continue;
-            // Every star the eye could see gets at least a clear pixel; brighter ones a cross,
-            // then a disc (the Tab5's pixels are fine: a lone dim pixel is lost).
-            const float mag = sky::starMag(i);
-            const uint16_t col = sky::starColor565(i);
-            const int px = (int)x, py = (int)y;
-            if (mag < 2.5f) {
-                // The bright ones, the ones people find the way by: discs.
-                c.fillCircle(px, py, mag < 0.5f ? 4 : (mag < 1.5f ? 3 : 2), col);
-            } else if (mag < limit - 1.2f) {
-                const uint16_t edge = mix(bg, col, 0.5f);
-                c.drawPixel(px, py, col);
-                c.drawPixel(px - 1, py, edge);
-                c.drawPixel(px + 1, py, edge);
-                c.drawPixel(px, py - 1, edge);
-                c.drawPixel(px, py + 1, edge);
-            } else {
-                c.drawPixel(px, py, mix(bg, col, 0.7f + 0.3f * sky::starLevel(mag, limit)));
+    const uint16_t lineCol = mix(bg, LINE_COL, sunAlt < -12 ? 1.0f : 0.5f);
+    c.setFont(&fonts::Font0);
+
+    if (g_backPage) {
+        if (!g_renderer) {
+            g_renderer = new sky::DomeRenderer(
+                kDome, DOME_X, DOME_Y, DOME_W, DOME_H, true,
+                [](size_t n) { return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }, heap_caps_free);
+        }
+    }
+    if (g_backPage && g_renderer && g_renderer->ok()) {
+        const sky::DomeColours col{theme::BG, bg, theme::BORDER, mix(bg, RING_COL, 0.7f), lineCol};
+        g_renderer->prepare(m, limit, col);
+        uint16_t *base;
+        int xs, ys;
+        screen::pageLayout(g_backPage, base, xs, ys);
+        const sky::kernels::Target t{base, xs, ys, DOME_X, DOME_Y, DOME_X + DOME_W, DOME_Y + DOME_H};
+        g_renderer->draw(t);
+    } else {
+        // Through M5GFX into the canvas (no page mode).
+        c.fillRect(DOME_X, DOME_Y, DOME_W, DOME_H, theme::BG);
+        c.fillCircle(cx, cy, R, bg);
+        c.drawCircle(cx, cy, R, theme::BORDER);
+        c.drawCircle(cx, cy, R * 2 / 3, mix(bg, RING_COL, 0.7f));   // 30 degrees up
+        c.drawCircle(cx, cy, R / 3, mix(bg, RING_COL, 0.7f));       // 60 degrees up
+        // Constellation lines, bent along great circles and cut at the horizon.
+        const int nv = sky::lineVertexCount();
+        static std::vector<sky::Vec3f> v;
+        v.resize(nv);
+        sky::lineVerticesToFrame(m, v.data());
+        for (int s = 0; s < sky::lineSegmentCount(); ++s) {
+            int a, b;
+            sky::lineSegment(s, a, b);
+            const sky::Vec3f p = v[a], q = v[b];
+            if (p.z < 0 && q.z < 0) continue;
+            const float ang = acosf(std::max(-1.0f, std::min(1.0f, sky::dot(p, q))));
+            const int k = 1 + (int)(ang / (4.0f * (float)astro::kDeg));
+            float px = 0, py = 0;
+            bool prevOk = false;
+            for (int i = 0; i <= k; ++i) {
+                const float t = (float)i / k;
+                sky::Vec3f r{p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.z + (q.z - p.z) * t};
+                const float n = 1.0f / sqrtf(sky::dot(r, r));
+                r = {r.x * n, r.y * n, r.z * n};
+                float x, y;
+                const bool ok = project(r, x, y);
+                if (ok && prevOk) c.drawLine((int)px, (int)py, (int)x, (int)y, lineCol);
+                px = x;
+                py = y;
+                prevOk = ok;
+            }
+        }
+        // Stars: discs for the bright, crosses, then clear pixels down to the sky's limit.
+        const int ns = sky::starsBrighterThan(limit);
+        if (ns > 0) {
+            static std::vector<sky::Vec3f> sv;
+            sv.resize(ns);
+            sky::starsToFrame(m, ns, sv.data());
+            for (int i = 0; i < ns; ++i) {
+                float x, y;
+                if (!project(sv[i], x, y)) continue;
+                const float mag = sky::starMag(i);
+                const uint16_t col = sky::starColor565(i);
+                const int px = (int)x, py = (int)y;
+                if (mag < 2.5f) {
+                    c.fillCircle(px, py, mag < 0.5f ? 4 : (mag < 1.5f ? 3 : 2), col);
+                } else if (mag < limit - 1.2f) {
+                    const uint16_t edge = mix(bg, col, 0.5f);
+                    c.drawPixel(px, py, col);
+                    c.drawPixel(px - 1, py, edge);
+                    c.drawPixel(px + 1, py, edge);
+                    c.drawPixel(px, py - 1, edge);
+                    c.drawPixel(px, py + 1, edge);
+                } else {
+                    c.drawPixel(px, py, mix(bg, col, 0.7f + 0.3f * sky::starLevel(mag, limit)));
+                }
             }
         }
     }
@@ -655,9 +676,11 @@ void redraw() {
     const uint32_t t1 = micros();
     // Page mode: the dome straight into the hidden page; otherwise into the canvas.
     M5Canvas *page = nullptr;
+    g_backPage = nullptr;
     if (screen::pagesActive()) {
         uint16_t *back = screen::pageBack();
         if (back) page = pageCanvas(back);
+        if (page) g_backPage = back;
     }
     g_dc = page ? page : &screen::canvas();
     drawDome();
