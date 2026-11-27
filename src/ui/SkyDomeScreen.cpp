@@ -57,10 +57,18 @@ struct State {
     int startX = 0, startY = 0, lastX = 0, lastY = 0;
     float markerX = -1, markerY = -1;
     // What the panel's parts last showed (redrawn only on a change).
-    String panelKey, vanishKey;
-    int knobKey = -1, buttonsKey = -1;
-    bool panelStatic = false;
+    // Per target: [0] the canvas, [1] and [2] the panel's two pages (page mode), each keeping
+    // what it last showed, as each page is drawn into every other frame.
+    String panelKey[3], vanishKey[3];
+    int knobKey[3] = {-1, -1, -1}, buttonsKey[3] = {-1, -1, -1};
+    bool panelStatic[3] = {false, false, false};
 };
+
+// Where the panel is drawn this frame: the canvas (pushed by flush), or in page mode the hidden
+// page itself through the page sprite (no rotating copy), and which of the three targets.
+M5Canvas *g_pc = nullptr;
+int g_pt = 0;
+uint16_t *g_pagesSeen[2] = {nullptr, nullptr};
 std::unique_ptr<State> g;
 
 astro::Observer observer() {
@@ -527,7 +535,7 @@ void drawDome() {
 // --- The panel ------------------------------------------------------------------------------------
 // Words wrapped into lines of `chars` at most.
 int drawWrapped(const String &text, int x, int y, int chars, int lineH, int maxLines) {
-    auto &c = screen::canvas();
+    auto &c = *g_pc;
     int line = 0, start = 0;
     const int len = text.length();
     while (start < len && line < maxLines) {
@@ -545,7 +553,7 @@ int drawWrapped(const String &text, int x, int y, int chars, int lineH, int maxL
 }
 
 void button(int x, int y, int w, int h, const char *text, bool on) {
-    auto &c = screen::canvas();
+    auto &c = *g_pc;
     c.fillRoundRect(x, y, w, h, 8, on ? theme::KNOB : theme::BTN);
     c.setTextSize(2);
     c.setTextDatum(MC_DATUM);
@@ -561,12 +569,12 @@ bool live() {
 // The panel in parts, each redrawn only when what it shows changes (the threads text and the
 // scrub bar's fixed marks once; the clock and position as the time moves).
 void panelPart(int y, int h) {
-    screen::canvas().fillRect(PANEL_X, y, PANEL_W + 20, h, theme::BG);
-    screen::markDirty(PANEL_X, y, PANEL_W + 20, h);
+    g_pc->fillRect(PANEL_X, y, PANEL_W + 20, h, theme::BG);
+    if (g_pt == 0) screen::markDirty(PANEL_X, y, PANEL_W + 20, h);
 }
 
 void drawPanel() {
-    auto &c = screen::canvas();
+    auto &c = *g_pc;
     c.setFont(&fonts::Font0);
     c.setTextDatum(TL_DATUM);
     const int z = zone();
@@ -589,8 +597,8 @@ void drawPanel() {
     }
     const String clockText = timetext::clock(t, z);
     const String key = clockText + pos + sub + String(posCol);
-    if (key != g->panelKey) {
-        g->panelKey = key;
+    if (key != g->panelKey[g_pt]) {
+        g->panelKey[g_pt] = key;
         panelPart(70, 150);
         c.setTextSize(2);
         c.setTextColor(theme::DIM);
@@ -606,7 +614,7 @@ void drawPanel() {
         c.drawString(sub, PANEL_X, 184);
     }
     // Threads the stars (fixed for the pass).
-    if (!g->panelStatic) {
+    if (!g->panelStatic[g_pt]) {
         panelPart(224, 150);
         c.setTextSize(2);
         c.setTextColor(theme::DIM);
@@ -624,8 +632,8 @@ void drawPanel() {
         } else if (t >= gone && t < gone + 20) {
             v = "Gone: into the Earth's shadow";
         }
-        if (v != g->vanishKey) {
-            g->vanishKey = v;
+        if (v != g->vanishKey[g_pt]) {
+            g->vanishKey[g_pt] = v;
             panelPart(380, 30);
             c.setTextColor(theme::AMBER);
             c.setTextSize(2);
@@ -637,8 +645,8 @@ void drawPanel() {
     auto xAt = [&](double when) { return SCRUB_X + (int)((when - g->row.aosJd) / span * SCRUB_W); };
     const double clamped = std::max(g->row.aosJd, std::min(g->row.losJd, jd));
     const int knob = xAt(clamped);
-    if (knob != g->knobKey || !g->panelStatic) {
-        g->knobKey = knob;
+    if (knob != g->knobKey[g_pt] || !g->panelStatic[g_pt]) {
+        g->knobKey[g_pt] = knob;
         const int ty = SCRUB_Y + SCRUB_H / 2;
         panelPart(SCRUB_Y - 6, SCRUB_H + 18);
         c.fillRoundRect(SCRUB_X, ty - 5, SCRUB_W, 10, 5, theme::TRACK);
@@ -656,8 +664,8 @@ void drawPanel() {
     // Controls: redrawn when their state changes.
     const bool liveOn = live() && g->playing && g->speed == 0 && fabs(g->simJd - astro::jdFromUnix((double)time(nullptr))) < 3.0 / 86400;
     const int buttons = (g->playing ? 1 : 0) | (g->speed << 1) | (liveOn ? 8 : 0);
-    if (buttons != g->buttonsKey || !g->panelStatic) {
-        g->buttonsKey = buttons;
+    if (buttons != g->buttonsKey[g_pt] || !g->panelStatic[g_pt]) {
+        g->buttonsKey[g_pt] = buttons;
         panelPart(BTN_Y - 4, 720 - BTN_Y + 4);
         button(PLAY_X, BTN_Y, PLAY_W, BTN_H, g->playing ? "Pause" : "Play", g->playing);
         static const char *const names[3] = {"1x", "10x", "60x"};
@@ -665,7 +673,7 @@ void drawPanel() {
         button(LIVE_X, ROW2_Y, LIVE_W, BTN_H, "Live", liveOn);
         button(DETAILS_X, ROW2_Y, DETAILS_W, BTN_H, "Satellite details", false);
     }
-    g->panelStatic = true;
+    g->panelStatic[g_pt] = true;
 }
 
 void bodiesFor(double jd) {
@@ -688,8 +696,20 @@ void redraw() {
         if (page) g_backPage = back;
     }
     g_dc = page ? page : &screen::canvas();
+    g_pc = &screen::canvas();
+    g_pt = 0;
+    if (page) {
+        uint16_t *back = g_backPage;
+        if (g_pagesSeen[0] != back && g_pagesSeen[1] != back) (g_pagesSeen[0] ? g_pagesSeen[1] : g_pagesSeen[0]) = back;
+        g_pt = back == g_pagesSeen[0] ? 1 : 2;
+    }
     drawDome();
     const uint32_t t2 = micros();
+    if (page) {
+        // The panel into the same page: the sprite's clip opened from the dome's square to it.
+        page->setClipRect(PANEL_X, 66, PANEL_W + 20, 720 - 66);
+        g_pc = page;
+    }
     drawPanel();
     const uint32_t t3 = micros();
     screen::flush();  // the panel's parts (into both pages in page mode)
@@ -774,7 +794,7 @@ bool skyDomeEnter(uint32_t norad, double aosJd) {
     screen::markAllDirty();
     screen::flush();
     // Page mode when the panel has two pages: the dome drawn into the hidden one and flipped.
-    if (screen::pagesBegin()) screen::setLiveRect(DOME_X, DOME_Y, DOME_W, DOME_H);
+    if (screen::pagesBegin()) screen::setLiveRect(0, 0, 1280, 720);  // screenshots from the page shown
     redraw();
     return true;
 }
