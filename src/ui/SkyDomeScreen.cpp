@@ -340,6 +340,7 @@ void drawMoon(const sky::MoonView &mv, uint16_t bg) {
 // hidden page. Made once; its tables in the chip's own RAM.
 sky::DomeRenderer *g_renderer = nullptr;
 uint16_t *g_backPage = nullptr;  // the page being drawn into this frame (page mode), else null
+uint32_t g_prepUs = 0, g_skyUs = 0;  // this frame's renderer prepare() and draw()
 
 void drawDome() {
     auto &c = *g_dc;
@@ -366,12 +367,16 @@ void drawDome() {
     }
     if (g_backPage && g_renderer && g_renderer->ok()) {
         const sky::DomeColours col{theme::BG, bg, theme::BORDER, mix(bg, RING_COL, 0.7f), lineCol};
+        const uint32_t k0 = micros();
         g_renderer->prepare(m, limit, col);
+        const uint32_t k1 = micros();
         uint16_t *base;
         int xs, ys;
         screen::pageLayout(g_backPage, base, xs, ys);
         const sky::kernels::Target t{base, xs, ys, DOME_X, DOME_Y, DOME_X + DOME_W, DOME_Y + DOME_H};
         g_renderer->draw(t);
+        g_prepUs = k1 - k0;
+        g_skyUs = micros() - k1;
     } else {
         // Through M5GFX into the canvas (no page mode).
         c.fillRect(DOME_X, DOME_Y, DOME_W, DOME_H, theme::BG);
@@ -692,13 +697,18 @@ void redraw() {
     const uint32_t t4 = micros();
     g->lastDrawMs = millis();
     // Means over 50 frames: the bodies, the dome, the panel, the push, the whole frame.
-    static uint32_t n = 0, sum[5] = {0};
+    static uint32_t n = 0, sum[5] = {0}, prep = 0, sky = 0;
     const uint32_t d[5] = {t1 - t0, t2 - t1, t3 - t2, t4 - t3, t4 - t0};
     for (int k = 0; k < 5; ++k) sum[k] += d[k];
+    prep += g_prepUs;
+    sky += g_skyUs;
     if (++n == 50) {
         Serial.printf("[dome] 50-frame means: bodies %u us, dome %u us, panel %u us, push %u us, frame %u us\n",
                       (unsigned)(sum[0] / n), (unsigned)(sum[1] / n), (unsigned)(sum[2] / n), (unsigned)(sum[3] / n),
                       (unsigned)(sum[4] / n));
+        Serial.printf("[dome] of the dome: sky kernels prepare %u us + draw %u us, the rest (labels, track, Moon) %u us\n",
+                      (unsigned)(prep / n), (unsigned)(sky / n), (unsigned)((sum[1] - prep - sky) / n));
+        prep = sky = 0;
         n = 0;
         for (auto &v : sum) v = 0;
     }

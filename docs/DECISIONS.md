@@ -380,3 +380,13 @@ simpler option, note it here, carry on).
   cores (draw() is const and any slicing gives the same pixels). To be measured.
 - The renderer holds 84 KB at Bortle 5, 101 KB in a dark sky, through allocation functions it
   is given (malloc by default): internal RAM saves its own PSRAM misses (under a millisecond).
+
+## The sky dome's frame on the Tab5: memory, not arithmetic, is the floor (27 Nov 2026)
+Measured (50-frame means, page mode, Glasgow, Bortle 5): the sky kernels' draw of the 600 x 600
+square is 11.5 ms on one core, almost all of it PSRAM traffic (each 64-byte line read in, then
+written back: about 1.4 MB a frame). Tried and dropped, both measured: (1) the square split
+between the two cores - 11.4 ms, no gain (the cores' PSRAM misses don't overlap); (2) a clean
+background kept once in the page's layout and copied in by the PPA, unturned, while the CPU
+works - 18.7 ms (the DMA moves the same 1.4 MB at the same bandwidth). So the way forward is to
+touch fewer pixels a frame - erase only what the page had drawn on it two frames ago (stars,
+lines, labels, the track) instead of clearing the square - not to move them faster.
