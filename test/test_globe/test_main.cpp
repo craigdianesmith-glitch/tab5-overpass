@@ -1,0 +1,413 @@
+// Host unit tests for lib/globe, the satellite's-view globe (DESIGN.md 7.4):
+//   ~/.platformio/penv/bin/pio test -e native
+// The camera's geometry (where the sub-point, the limb and the far side land, which way a
+// pan moves things, east not mirrored), the footprint, the scene built from lib/astro for an
+// invented orbit, the land mask, the pixel blend, and whole renders in both view modes.
+#include <unity.h>
+
+#include <cmath>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "astro.h"
+#include "globe.h"
+#include "globe_kernels.h"
+#include "globe_scene.h"
+#include "satellite.h"
+
+using namespace globe;
+
+void setUp() {}
+void tearDown() {}
+
+static constexpr int W = 1280, H = 720;
+
+// A scene with the satellite `altKm` above the given point and the Sun over 0N 0E.
+static Scene sceneOver(float lat, float lon, float altKm) {
+    Scene s;
+    s.satValid = true;
+    s.sat = fromLatLon(lat, lon) * (1.0f + altKm / kEarthRadiusKm);
+    s.satVel = normalize(cross(Vec3f{0, 0, 1}, s.sat));  // eastward
+    s.sun = {1, 0, 0};
+    s.hasHome = true;
+    s.home = fromLatLon(55.8642f, -4.2518f);
+    return s;
+}
+
+static float dist(float ax, float ay, float bx, float by) { return std::sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)); }
+
+// --- The satellite's view ------------------------------------------------------------------
+
+static void subpoint_at_screen_centre() {
+    const Scene s = sceneOver(51.5f, -3.8f, 420);
+    const Camera c = makeCamera(s, View{}, W, H);
+    float x, y;
+    TEST_ASSERT_TRUE(project(c, normalize(s.sat), x, y));
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, W / 2.0f, x);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, H / 2.0f, y);
+}
+
+static void disc_radius_matches_the_earths_angular_radius() {
+    for (float alt : {420.0f, 800.0f, 20200.0f, 35786.0f}) {
+        const Scene s = sceneOver(10, 20, alt);
+        const Camera c = makeCamera(s, View{}, W, H);
+        const float r = length(c.eye);
+        const float alpha = std::asin(1.0f / r);
+        TEST_ASSERT_FLOAT_WITHIN(1e-5f, alpha, earthAngularRadius(c));
+        TEST_ASSERT_FLOAT_WITHIN(0.01f, 2 * c.focal * std::tan(alpha / 2), discRadiusPx(c));
+        // At zoom 1 the disc fills 88% of the screen's height.
+        TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.44f * H, discRadiusPx(c));
+        // A point on the limb (where the line of sight grazes the sphere) lands on that circle.
+        const Vec3f sub = normalize(s.sat);
+        const Vec3f side = normalize(cross(sub, Vec3f{0, 0, 1}));
+        const float g = std::acos(1.0f / r);  // the limb's angle from the sub-point
+        const Vec3f limb = sub * std::cos(g) + side * std::sin(g);
+        float x, y;
+        TEST_ASSERT_TRUE(project(c, limb, x, y));
+        TEST_ASSERT_FLOAT_WITHIN(0.5f, discRadiusPx(c), dist(x, y, c.cx, c.cy));
+        // Just inside the circle is the Earth, just outside is not.
+        const float dx = (x - c.cx) / discRadiusPx(c), dy = (y - c.cy) / discRadiusPx(c);
+        Vec3f hit;
+        TEST_ASSERT_TRUE(screenToGlobe(c, c.cx + dx * (discRadiusPx(c) - 2), c.cy + dy * (discRadiusPx(c) - 2), hit));
+        TEST_ASSERT_FALSE(screenToGlobe(c, c.cx + dx * (discRadiusPx(c) + 2), c.cy + dy * (discRadiusPx(c) + 2), hit));
+    }
+}
+
+static void far_side_is_hidden() {
+    const Scene s = sceneOver(0, 0, 420);
+    const Camera c = makeCamera(s, View{}, W, H);
+    TEST_ASSERT_TRUE(facesEye(c, fromLatLon(0, 0)));
+    TEST_ASSERT_TRUE(facesEye(c, fromLatLon(15, 10)));
+    TEST_ASSERT_FALSE(facesEye(c, fromLatLon(0, 180)));
+    TEST_ASSERT_FALSE(facesEye(c, fromLatLon(0, 90)));
+    TEST_ASSERT_FALSE(facesEye(c, fromLatLon(45, 0)));  // beyond the ISS's 20-degree horizon
+}
+
+static void home_seen_from_overhead_not_from_the_far_side() {
+    Scene s = sceneOver(55.8642f, -4.2518f, 420);
+    TEST_ASSERT_TRUE(facesEye(makeCamera(s, View{}, W, H), s.home));
+    s = sceneOver(-55.8642f, 175.7482f, 420);  // the antipode
+    TEST_ASSERT_FALSE(facesEye(makeCamera(s, View{}, W, H), s.home));
+    // And in a render, the marker is reported (or not).
+    std::vector<uint16_t> px(320 * 180);
+    Frame f{px.data(), 320, 180, 320, false};
+    RenderInfo info;
+    render(sceneOver(55.8642f, -4.2518f, 420), View{}, f, &info);
+    TEST_ASSERT_TRUE(info.home.visible);
+    render(s, View{}, f, &info);
+    TEST_ASSERT_FALSE(info.home.visible);
+    TEST_ASSERT_TRUE(info.subPoint.visible);
+}
+
+static void footprint_radius_is_acos_r_over_r_sat() {
+    for (float alt : {420.0f, 1200.0f, 35786.0f}) {
+        const Scene s = sceneOver(30, -60, alt);
+        const float r = 1.0f + alt / kEarthRadiusKm;
+        TEST_ASSERT_FLOAT_WITHIN(1e-5f, std::acos(1.0f / r), footprintRadius(s));
+        // The footprint's edge is the satellite's horizon: inside it, the satellite sees the
+        // ground (the eye at zoom 1 is the satellite), beyond it, not.
+        const Camera c = makeCamera(s, View{}, W, H);
+        const Vec3f sub = normalize(s.sat), side = normalize(cross(sub, Vec3f{0, 0, 1}));
+        const float g = footprintRadius(s);
+        TEST_ASSERT_TRUE(facesEye(c, sub * std::cos(g - 0.002f) + side * std::sin(g - 0.002f)));
+        TEST_ASSERT_FALSE(facesEye(c, sub * std::cos(g + 0.002f) + side * std::sin(g + 0.002f)));
+    }
+}
+
+static void east_is_right_and_north_is_up() {
+    const Scene s = sceneOver(0, 0, 420);
+    const Camera c = makeCamera(s, View{}, W, H);
+    float x, y;
+    TEST_ASSERT_TRUE(project(c, fromLatLon(0, 5), x, y));
+    TEST_ASSERT_TRUE(x > c.cx + 10);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, c.cy, y);
+    TEST_ASSERT_TRUE(project(c, fromLatLon(5, 0), x, y));
+    TEST_ASSERT_TRUE(y < c.cy - 10);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, c.cx, x);
+}
+
+static void yaw_and_pitch_move_the_scene_consistently() {
+    const Scene s = sceneOver(51.5f, -3.8f, 420);
+    const Vec3f sub = normalize(s.sat);
+    float x0, y0, x, y;
+    const Camera c0 = makeCamera(s, View{}, W, H);
+    project(c0, sub, x0, y0);
+    View v;
+    float prev = x0;
+    for (float yaw : {10.0f, 20.0f, 40.0f}) {  // look further right: the sub-point further left
+        v.yawDeg = yaw;
+        TEST_ASSERT_TRUE(project(makeCamera(s, v, W, H), sub, x, y));
+        TEST_ASSERT_TRUE(x < prev);
+        TEST_ASSERT_FLOAT_WITHIN(0.5f, y0, y);
+        prev = x;
+    }
+    v.yawDeg = -20;
+    project(makeCamera(s, v, W, H), sub, x, y);
+    TEST_ASSERT_TRUE(x > x0);
+    v = View{};
+    v.pitchDeg = 20;  // look up: the Earth goes down the screen
+    project(makeCamera(s, v, W, H), sub, x, y);
+    TEST_ASSERT_TRUE(y > y0);
+    // A drag moves the scene with the finger, by about the drag near the centre.
+    v = View{};
+    panByDrag(v, c0, 40, 0);
+    TEST_ASSERT_TRUE(v.yawDeg < 0);
+    project(makeCamera(s, v, W, H), sub, x, y);
+    TEST_ASSERT_FLOAT_WITHIN(2.0f, x0 + 40, x);
+    // Pans are clamped.
+    v.yawDeg = 500;
+    clampView(v);
+    TEST_ASSERT_EQUAL_FLOAT(kMaxPanDeg, v.yawDeg);
+}
+
+static void pulling_back_shrinks_the_disc_and_shows_more() {
+    const Scene s = sceneOver(51.5f, -3.8f, 420);
+    View v;
+    float prevR = 1e9f, prevA = 0;
+    for (float z : {1.0f, 1.5f, 3.0f, 8.0f}) {
+        v.zoom = z;
+        const Camera c = makeCamera(s, v, W, H);
+        TEST_ASSERT_TRUE(discRadiusPx(c) < prevR + (z == 1.0f ? 0 : -1.0f));
+        // More of the Earth: the horizon's angle from the sub-point grows.
+        const float a = std::acos(1.0f / length(c.eye));
+        TEST_ASSERT_TRUE(a > prevA);
+        prevR = discRadiusPx(c), prevA = a;
+    }
+    // ... but not below 60% of the zoom-1 disc.
+    v.zoom = kMaxZoom;
+    TEST_ASSERT_TRUE(discRadiusPx(makeCamera(s, v, W, H)) > 0.55f * 0.44f * H);
+    v.zoom = 0.2f;  // clamped to 1
+    clampView(v);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, v.zoom);
+    zoomByPinch(v, 0.5f);  // fingers closer: pulled back
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, v.zoom);
+}
+
+// --- The chase view ---------------------------------------------------------------------
+
+static void chase_camera_behind_and_above() {
+    Scene s = sceneOver(0, 0, 420);
+    View v;
+    v.mode = ViewMode::Chase;
+    const Camera c = makeCamera(s, v, W, H);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, kChaseDistance, length(c.eye - s.sat));
+    // Behind (west of an eastbound satellite) and above it.
+    TEST_ASSERT_TRUE(c.eye.y < s.sat.y);
+    TEST_ASSERT_TRUE(length(c.eye) > length(s.sat));
+    // The satellite above the middle of the screen, its sub-point below it.
+    float x, y, sx, sy;
+    TEST_ASSERT_TRUE(project(c, s.sat, x, y));
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, c.cx, x);
+    TEST_ASSERT_TRUE(y < c.cy && y > 0);
+    TEST_ASSERT_TRUE(project(c, normalize(s.sat), sx, sy));
+    TEST_ASSERT_TRUE(sy > y);
+    // Turning: any yaw, wrapped; a drag across the screen's height is 180 degrees.
+    v.yawDeg = 270;
+    clampView(v);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, -90.0f, v.yawDeg);
+    v.yawDeg = 0;
+    panByDrag(v, c, -H / 2.0f, 0);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 90.0f, v.yawDeg);
+    // From the side (yaw 90: the eye off to one side of the track, north or south of it).
+    v.yawDeg = 90;
+    v.pitchDeg = 0;
+    const Camera side = makeCamera(s, v, W, H);
+    TEST_ASSERT_TRUE(side.eye.z < s.sat.z - 0.5f * kChaseDistance || side.eye.z > s.sat.z + 0.5f * kChaseDistance);
+}
+
+// Track points alike, field by field (their padding may differ).
+static void sameTrack(const TrackPoint* a, const TrackPoint* b, int n) {
+    for (int i = 0; i < n; ++i) {
+        TEST_ASSERT_EQUAL(a[i].valid, b[i].valid);
+        TEST_ASSERT_EQUAL_FLOAT(a[i].dir.x, b[i].dir.x);
+        TEST_ASSERT_EQUAL_FLOAT(a[i].dir.y, b[i].dir.y);
+        TEST_ASSERT_EQUAL_FLOAT(a[i].dir.z, b[i].dir.z);
+    }
+}
+
+// --- The scene from lib/astro --------------------------------------------------------------
+
+// The invented orbit of test/test_astro (not real elements).
+static const char* kTestStation =
+    "TEST STATION,2000-001A,2026-11-27T03:00:00.000000,15.5,.0007,51.6,200.0,70.0,100.0,0,U,99999,999,1000,.0001,.00006,0";
+
+static void scene_from_astro() {
+    std::string why;
+    auto sat = astro::Satellite::fromCsv(kTestStation, &why);
+    TEST_ASSERT_NOT_NULL_MESSAGE(sat.get(), why.c_str());
+    const astro::Observer glasgow{55.8642, -4.2518, 40};
+    static Scene s;
+    const double jd = astro::jdFromUnix(1795780800.0);  // 27 Nov 2026 12:00 UTC
+    TEST_ASSERT_TRUE(buildScene(*sat, glasgow, jd, s));
+    // The satellite where SGP4 puts it, in Earth radii, ECEF.
+    astro::Vec3 r, v;
+    sat->at(jd, r, v);
+    const astro::Vec3 e = astro::temeToEcef(r, jd);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, (float)(e.x / kEarthRadiusKm), s.sat.x);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, (float)(e.z / kEarthRadiusKm), s.sat.z);
+    TEST_ASSERT_TRUE(length(s.sat) > 1.05f && length(s.sat) < 1.08f);
+    // Home on the unit sphere at Glasgow's geocentric latitude (a little under 55.86).
+    float lat, lon;
+    toLatLon(s.home, lat, lon);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, -4.2518f, lon);
+    TEST_ASSERT_TRUE(lat < 55.8642f && lat > 55.6f);
+    // The track: -1 to +1 orbit, the satellite's sub-point between past and future.
+    TEST_ASSERT_EQUAL_INT(362, s.trackCount);
+    TEST_ASSERT_EQUAL_INT(181, s.trackNow);
+    const Vec3f now = normalize(s.sat);
+    TEST_ASSERT_TRUE(dot(s.track[s.trackNow - 1].dir, now) > std::cos(2.5f * kDeg));
+    TEST_ASSERT_TRUE(dot(s.track[s.trackNow].dir, now) > std::cos(2.5f * kDeg));
+    // A period later the satellite is back near (but west of) the same place: the Earth turned.
+    float lat0, lon0, lat1, lon1;
+    toLatLon(s.track[0].dir, lat0, lon0);
+    toLatLon(s.track[180].dir, lat1, lon1);
+    TEST_ASSERT_FLOAT_WITHIN(2.0f, lat0, lat1);
+    TEST_ASSERT_FLOAT_WITHIN(3.0f, 23.2f, std::remainder(lon0 - lon1, 360.0f));
+    // A second later the track is reused, point for point.
+    std::unique_ptr<Scene> copy(new Scene(s));
+    buildScene(*sat, glasgow, jd + 1.0 / 86400, s);
+    TEST_ASSERT_EQUAL_INT(copy->trackFirstIndex, s.trackFirstIndex);
+    sameTrack(copy->track, s.track, s.trackCount);
+    // Two minutes later it has moved on by whole steps; the shared points are the same.
+    buildScene(*sat, glasgow, jd + 120.0 / 86400, s);
+    const int64_t shift = s.trackFirstIndex - copy->trackFirstIndex;
+    TEST_ASSERT_TRUE(shift >= 3 && shift <= 5);
+    sameTrack(&copy->track[shift], s.track, (int)(s.trackCount - shift));
+    static Scene fresh;
+    buildScene(*sat, glasgow, jd + 120.0 / 86400, fresh);
+    sameTrack(fresh.track, s.track, s.trackCount);
+}
+
+static void sun_over_the_right_place() {
+    // March equinox 2026 (20 Mar 14:46 UTC): at 12:00 UTC the Sun is over about 0N, 0E (the
+    // equation of time puts it 2 degrees west), so the day side is the one facing 0E.
+    std::string why;
+    auto sat = astro::Satellite::fromCsv(kTestStation, &why);
+    static Scene s;
+    buildScene(*sat, astro::Observer{55.8642, -4.2518, 40}, astro::jdFromUnix(1774008000.0), s);
+    float lat, lon;
+    toLatLon(s.sun, lat, lon);
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, 0.0f, lat);
+    TEST_ASSERT_FLOAT_WITHIN(3.0f, 0.0f, lon);
+}
+
+// --- Data, pixels, renders ------------------------------------------------------------------
+
+static void land_mask_and_coastlines() {
+    TEST_ASSERT_TRUE(coastlineCount() > 100);
+    TEST_ASSERT_TRUE(coastlinePointCount() > 4000);
+    TEST_ASSERT_EQUAL_INT(1, landAt(fromLatLon(23, 13)));       // Sahara
+    TEST_ASSERT_EQUAL_INT(1, landAt(fromLatLon(-25, 135)));     // Australia
+    TEST_ASSERT_EQUAL_INT(1, landAt(fromLatLon(-85, 0)));       // Antarctica
+    TEST_ASSERT_EQUAL_INT(1, landAt(fromLatLon(56.5f, -4)));    // Scotland
+    TEST_ASSERT_EQUAL_INT(0, landAt(fromLatLon(0, -150)));      // the Pacific
+    TEST_ASSERT_EQUAL_INT(0, landAt(fromLatLon(30, -40)));      // the Atlantic
+    TEST_ASSERT_EQUAL_INT(0, landAt(fromLatLon(-60, 90)));      // the Southern Ocean
+    TEST_ASSERT_EQUAL_INT(65536, kernels::landCoverage(fromLatLon(23, 13)));
+    TEST_ASSERT_EQUAL_INT(0, kernels::landCoverage(fromLatLon(0, -150)));
+}
+
+static void blend565_matches_per_channel_maths() {
+    const uint16_t cs[] = {0x0000, 0xFFFF, 0xF800, 0x07E0, 0x001F, 0x1234, 0xBEEF, 0x8410, 0x7BEF};
+    for (uint16_t d : cs)
+        for (uint16_t s : cs)
+            for (uint32_t a = 0; a <= 32; ++a) {
+                const uint16_t got = kernels::blend565(d, s, a);
+                auto ch = [&](int shift, int mask) {
+                    const int dv = (d >> shift) & mask, sv = (s >> shift) & mask;
+                    return dv + (((sv - dv) * (int)a) >> 5);
+                };
+                // The packed form rounds like an arithmetic shift of each channel.
+                const int r = (got >> 11) & 31, g = (got >> 5) & 63, b = got & 31;
+                TEST_ASSERT_INT_WITHIN(1, ch(11, 31), r);
+                TEST_ASSERT_INT_WITHIN(1, ch(5, 63), g);
+                TEST_ASSERT_INT_WITHIN(1, ch(0, 31), b);
+            }
+    TEST_ASSERT_EQUAL_HEX16(0xBEEF, kernels::blend565(0x1234, 0xBEEF, 32));
+    TEST_ASSERT_EQUAL_HEX16(0x1234, kernels::blend565(0x1234, 0xBEEF, 0));
+}
+
+static uint16_t rgb565(uint32_t c) {
+    return (uint16_t)((((c >> 16) & 0xf8) << 8) | (((c >> 8) & 0xfc) << 3) | ((c & 0xff) >> 3));
+}
+
+static void renders_every_pixel_in_both_modes_and_bands_agree() {
+    const Scene s = sceneOver(51.5f, -3.8f, 420);
+    for (int mode = 0; mode < 2; ++mode) {
+        for (int step : {0, 1, 2, 3, 4}) {
+            View v;
+            v.mode = mode ? ViewMode::Chase : ViewMode::Satellite;
+            Style st;
+            st.shadeStep = step;
+            std::vector<uint16_t> a(W * H, 0xDEAD), b(W * H, 0xDEAD);
+            Frame fa{a.data(), W, H, W, false}, fb{b.data(), W, H, W, false};
+            // The Earth in one pass, and in two bands (as on two cores) with their own scratch.
+            renderEarth(s, v, fa, 0, H, &st);
+            static EarthScratch s0, s1;
+            renderEarth(s, v, fb, 0, 360, &st, &s0);
+            renderEarth(s, v, fb, 360, H, &st, &s1);
+            TEST_ASSERT_EQUAL_MEMORY(a.data(), b.data(), a.size() * 2);
+            int unwritten = 0;
+            for (uint16_t p : a) unwritten += p == 0xDEAD;
+            TEST_ASSERT_EQUAL_INT(0, unwritten);
+            // The corner is space; the middle (satellite mode) is the Earth, bluer than space.
+            TEST_ASSERT_EQUAL_HEX16(rgb565(st.space), a[0]);
+            if (!mode) TEST_ASSERT_TRUE((a[(H / 2) * W + W / 2] & 31) > (rgb565(st.space) & 31) + 4);
+        }
+    }
+    // Byte-swapped frames (M5Canvas) hold the same picture, high byte first.
+    View v;
+    std::vector<uint16_t> a(W * H), b(W * H);
+    Frame fa{a.data(), W, H, W, false}, fb{b.data(), W, H, W, true};
+    render(s, v, fa);
+    render(s, v, fb);
+    for (size_t i = 0; i < a.size(); i += 97) TEST_ASSERT_EQUAL_HEX16(a[i], (uint16_t)((b[i] >> 8) | (b[i] << 8)));
+    // A sub-rectangle through the stride: nothing written outside it.
+    std::vector<uint16_t> big(W * H, 0x1111);
+    Frame sub{big.data() + 100 * W + 200, 640, 360, W, false};
+    render(s, v, sub);
+    TEST_ASSERT_EQUAL_HEX16(0x1111, big[99 * W + 500]);
+    TEST_ASSERT_EQUAL_HEX16(0x1111, big[200 * W + 199]);
+    TEST_ASSERT_EQUAL_HEX16(0x1111, big[200 * W + 840]);
+    TEST_ASSERT_EQUAL_HEX16(0x1111, big[460 * W + 500]);
+    TEST_ASSERT_NOT_EQUAL(0x1111, big[280 * W + 520]);
+}
+
+static void day_side_brighter_than_night_side() {
+    // Sun over 0N 0E; the eye far out over 0N 90E sees the terminator down the middle:
+    // the day to the left (west), the night to the right (east).
+    Scene s = sceneOver(0, 90, 30000);
+    s.hasHome = false;
+    std::vector<uint16_t> px(W * H);
+    Frame f{px.data(), W, H, W, false};
+    Style st;
+    st.land = false;
+    st.graticule = false;
+    st.stars = false;
+    render(s, View{}, f, nullptr, &st);
+    const Camera c = makeCamera(s, View{}, W, H);
+    const int r = (int)discRadiusPx(c);
+    auto blue = [&](int x) { return px[(H / 2 - 40) * W + x] & 31; };
+    TEST_ASSERT_TRUE(blue(W / 2 - r / 2) > blue(W / 2 + r / 2) + 4);
+}
+
+int main(int, char**) {
+    UNITY_BEGIN();
+    RUN_TEST(subpoint_at_screen_centre);
+    RUN_TEST(disc_radius_matches_the_earths_angular_radius);
+    RUN_TEST(far_side_is_hidden);
+    RUN_TEST(home_seen_from_overhead_not_from_the_far_side);
+    RUN_TEST(footprint_radius_is_acos_r_over_r_sat);
+    RUN_TEST(east_is_right_and_north_is_up);
+    RUN_TEST(yaw_and_pitch_move_the_scene_consistently);
+    RUN_TEST(pulling_back_shrinks_the_disc_and_shows_more);
+    RUN_TEST(chase_camera_behind_and_above);
+    RUN_TEST(scene_from_astro);
+    RUN_TEST(sun_over_the_right_place);
+    RUN_TEST(land_mask_and_coastlines);
+    RUN_TEST(blend565_matches_per_channel_maths);
+    RUN_TEST(renders_every_pixel_in_both_modes_and_bands_agree);
+    RUN_TEST(day_side_brighter_than_night_side);
+    return UNITY_END();
+}

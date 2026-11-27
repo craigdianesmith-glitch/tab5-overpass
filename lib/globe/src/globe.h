@@ -1,0 +1,211 @@
+// The satellite's-view globe (docs/DESIGN.md 7.4): the Earth seen from a satellite, drawn
+// into an RGB565 frame buffer. Plain C++17 with no Arduino, M5 or ESP code, so it builds on
+// the host (tools/render_globe.cpp, test/test_globe) and on the Tab5.
+//
+// Two halves:
+//   - globe_scene.h: buildScene() turns lib/astro's satellite, observer and time (double
+//     precision) into a Scene, once a frame or once a second.
+//   - this header: render() draws a Scene through a View into a Frame, in single precision
+//     only (the ESP32-P4's FPU has no doubles), and the camera maths touch input needs.
+//
+// Frame: Earth-fixed (ECEF) axes, x to 0N 0E, y to 0N 90E, z to the north pole, lengths in
+// Earth radii (kEarthRadiusKm), the Earth drawn as a sphere of radius 1.
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+
+namespace globe {
+
+constexpr float kEarthRadiusKm = 6371.0f;  // the drawn sphere: the Earth's mean radius
+constexpr float kPi = 3.14159265358979f;
+constexpr float kDeg = kPi / 180.0f;
+
+struct Vec3f {
+    float x = 0, y = 0, z = 0;
+};
+inline Vec3f operator+(Vec3f a, Vec3f b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+inline Vec3f operator-(Vec3f a, Vec3f b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+inline Vec3f operator*(Vec3f a, float k) { return {a.x * k, a.y * k, a.z * k}; }
+inline float dot(Vec3f a, Vec3f b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline Vec3f cross(Vec3f a, Vec3f b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+inline float length(Vec3f a) { return std::sqrt(dot(a, a)); }
+inline Vec3f normalize(Vec3f a) {
+    const float l = length(a);
+    return l > 0 ? a * (1.0f / l) : a;
+}
+// A direction from geocentric latitude and longitude, degrees (east positive).
+Vec3f fromLatLon(float latDeg, float lonDeg);
+void toLatLon(Vec3f dir, float& latDeg, float& lonDeg);
+
+// --- What is drawn -------------------------------------------------------------------------
+constexpr int kMaxTrack = 512;
+
+struct TrackPoint {
+    Vec3f dir;          // the sub-point, a unit vector
+    bool valid = false; // false where SGP4 failed: the track has a gap there
+};
+
+struct Scene {
+    double jd = 0;           // the moment drawn (UTC Julian Date)
+    bool satValid = false;   // false when the satellite's position is unknown
+    Vec3f sat;               // the satellite, Earth radii (|sat| > 1)
+    Vec3f satVel;            // its direction of travel over the ground (unit, ECEF)
+    bool satSunlit = true;   // in sunlight (false: in the Earth's shadow)
+    Vec3f sun = {1, 0, 0};   // unit vector to the Sun
+    bool hasHome = false;
+    Vec3f home;              // the observer's direction (unit)
+    float gmstRad = 0;       // turns the star field with the sky
+
+    // The ground track, -1 orbit to +1 orbit at even steps. Points [0, trackNow) are in the
+    // past, [trackNow, trackCount) in the future; the line joins them through the current
+    // sub-point. Kept between frames by buildScene(), which only works out new points.
+    int trackCount = 0;
+    int trackNow = 0;
+    TrackPoint track[kMaxTrack];
+    // buildScene()'s bookkeeping for reusing the track.
+    uint32_t trackNorad = 0;
+    double trackStepDays = 0;
+    int64_t trackFirstIndex = 0;  // track[0] is at trackFirstIndex * trackStepDays
+};
+
+// How the user is looking.
+//   Satellite: the satellite's view. The eye at the satellite, looking at the Earth's centre;
+//     yaw and pitch turn the view about the satellite (positive yaw to the right, positive
+//     pitch up, up to kMaxPanDeg); zoom pulls the eye back along the satellite's radial line
+//     (1 = at the satellite, 3 = three times as far from the Earth's centre).
+//   Chase: from outside. The eye kChaseDistance * zoom Earth radii from the satellite,
+//     behind it and kChaseBasePitchDeg above, looking at it with the Earth turning below;
+//     yaw takes the eye round the satellite (any angle), pitch up and down over it. The
+//     satellite is drawn as a small model, lit by the Sun (dark in the Earth's shadow).
+enum class ViewMode : uint8_t { Satellite, Chase };
+struct View {
+    ViewMode mode = ViewMode::Satellite;
+    float yawDeg = 0, pitchDeg = 0, zoom = 1;
+};
+constexpr float kMaxPanDeg = 60.0f;
+constexpr float kMinZoom = 1.0f, kMaxZoom = 12.0f;
+constexpr float kChaseDistance = 0.06f;  // Earth radii at zoom 1, about 380 km
+constexpr float kChaseBasePitchDeg = 18.0f, kChaseMinPitchDeg = -23.0f, kChaseMaxPitchDeg = 67.0f;
+constexpr float kChaseHalfFovDeg = 32.0f;  // half the view across the shorter side
+void clampView(View& v);
+
+// Colours are RGB888 (0xRRGGBB); alphas 0..1.
+struct Style {
+    // The Earth is shaded by rays every S pixels and the pixels between blended (S 2 or 4), or
+    // every pixel (S 1); shadeStep 3 is flat 3 x 3 blocks. shadeStep 0 picks the smallest of
+    // 1, 2 and 4 that keeps the rays under maxEarthSamples (each a ray, land and light).
+    int shadeStep = 0;
+    int maxEarthSamples = 45000;
+    bool blend = true;          // false: flat S x S blocks instead (cheaper, for a finger drag)
+    bool stars = true, graticule = true, land = true, footprintFill = true;
+    uint32_t space = 0x0b0f13;
+    uint32_t oceanDay = 0x24557f, landDay = 0x4d6b52;
+    uint32_t oceanNight = 0x0c1724, landNight = 0x172229;
+    uint32_t atmosphere = 0x6fa6d6;
+    float atmosphereKm = 90.0f;     // the glow's thickness above the limb
+    float terminatorDeg = 6.0f;     // half the width of the soft day-night band
+    uint32_t coast = 0xc3dbe8;      float coastAlpha = 0.6f;
+    uint32_t grid = 0x9fb4c4;       float gridAlpha = 0.16f;
+    uint32_t track = 0xf39c12;      float trackPastAlpha = 0.38f, trackFutureAlpha = 0.95f;
+    uint32_t footprint = 0x7fd3ff;  float footprintAlpha = 0.75f;
+    uint32_t home = 0xffffff, homeDot = 0x27ae60;
+    uint32_t subPoint = 0xf39c12;
+    uint32_t satellite = 0xffffff;
+};
+
+// --- The camera ------------------------------------------------------------------------
+// The lens is stereographic (a fisheye that keeps shapes): a direction theta off the view's
+// axis lands 2 F tan(theta / 2) from the centre. From low orbits the Earth fills 140 degrees
+// of the sky, which a flat (rectilinear) lens can only show stretched several times over at
+// the edges, worse when panned; stereographic keeps the land's shapes, draws the Earth's
+// outline as a circle wherever the view is turned, and agrees with a flat lens for distant
+// views (high orbits, the eye pulled back).
+struct Camera {
+    Vec3f eye;                 // Earth radii, ECEF
+    Vec3f right, up, fwd;      // the view's axes (unit)
+    float focal = 1;           // F: pixels per radian at the centre
+    float cx = 0, cy = 0;      // the optical centre on the screen
+    int width = 0, height = 0;
+};
+
+// Satellite mode: the eye at the satellite (times the zoom), looking at the Earth's centre
+// turned by yaw and pitch, north up; the focal length fits the Earth's disc to the shorter
+// side of the screen at zoom 1 and shrinks the disc gently as the eye pulls back (to 60% at
+// the far end). Chase mode: see View; the satellite's "up" (away from the Earth) up.
+Camera makeCamera(const Scene& s, const View& v, int width, int height);
+
+// Screen position of a point (Earth radii, ECEF); false when it is right behind the eye.
+bool project(const Camera& c, Vec3f p, float& sx, float& sy);
+// Whether a point on the Earth's surface (a unit vector) is on the side facing the eye.
+bool facesEye(const Camera& c, Vec3f surface);
+// The Earth's angular radius seen from the eye, radians, and its disc's radius on the
+// screen, 2 F tan(angle / 2) (a circle of that size wherever the view is turned).
+float earthAngularRadius(const Camera& c);
+float discRadiusPx(const Camera& c);
+// The point on the Earth under a screen position (a unit vector); false off the Earth.
+bool screenToGlobe(const Camera& c, float sx, float sy, Vec3f& surface);
+
+// Touch: a drag of (dx, dy) pixels moves the scene with the finger (satellite mode: look the
+// other way; chase mode: the eye goes round the satellite, a screen's height of drag for
+// 180 degrees); a pinch whose finger spacing grew by `scale` (now / before) moves the eye in.
+void panByDrag(View& v, const Camera& c, float dxPx, float dyPx);
+void zoomByPinch(View& v, float scale);
+
+// --- Drawing ----------------------------------------------------------------------------
+// An RGB565 frame buffer. swapBytes: each pixel stored high byte first, as M5GFX's sprites
+// (M5Canvas) keep them. stride in pixels. Point `pixels` at a sub-rectangle to draw into one.
+struct Frame {
+    uint16_t* pixels = nullptr;
+    int width = 0, height = 0, stride = 0;
+    bool swapBytes = false;
+};
+
+struct Marker {
+    float x = 0, y = 0;
+    bool visible = false;
+};
+struct RenderInfo {
+    Marker home, subPoint, satellite;  // where the device can put labels
+    float focalPx = 0, discRadiusPx = 0;
+    int blockSize = 1;                 // the Earth's ray spacing this frame
+    uint32_t usEarth = 0, usStars = 0, usLines = 0, usTotal = 0;
+    uint32_t earthSamples = 0, segments = 0;
+};
+
+// Draws the whole frame: space and the shaded Earth (every pixel written), then stars,
+// graticule, coastlines, the coverage footprint, the ground track and the markers blended
+// over it. Nothing is allocated. render() is renderEarth() over all rows, then
+// renderOverlay().
+void render(const Scene& s, const View& v, const Frame& f, RenderInfo* info = nullptr, const Style* style = nullptr);
+
+// The two halves, for sharing the Earth between the P4's two cores: renderEarth() for rows
+// [0, h/2) on one core and [h/2, h) on the other (a block row belongs to the band holding
+// its first row; split at a multiple of 12 so that every spacing agrees), then, when
+// both are done, renderOverlay() on one. renderEarth() touches no shared state. Returns
+// the samples shaded.
+struct EarthScratch {
+    static constexpr int kCols = 1280 / 2 + 2;  // frames up to 1280 wide use the grid
+    struct Row {
+        int16_t r[kCols], g[kCols], b[kCols];
+        int lo, hi;
+    } rows[2];
+    int32_t r[kCols], g[kCols], b[kCols];  // the current pixel row's columns
+};
+// scratch: 15.4 KB of working rows, one per band drawn at once (null: a shared one, so one
+// call at a time).
+uint32_t renderEarth(const Scene& s, const View& v, const Frame& f, int rowBegin, int rowEnd,
+                     const Style* style = nullptr, EarthScratch* scratch = nullptr);
+void renderOverlay(const Scene& s, const View& v, const Frame& f, RenderInfo* info = nullptr,
+                   const Style* style = nullptr);
+
+// The footprint's angular radius (Earth central angle, radians): acos(1 / |sat|).
+float footprintRadius(const Scene& s);
+
+// The compiled-in data (Natural Earth 1:110m), for tests and tools.
+int coastlineCount();
+int coastlinePointCount();
+// Land (1) or sea (0) under a direction, from the land mask's nearest cell.
+int landAt(Vec3f dir);
+
+}  // namespace globe

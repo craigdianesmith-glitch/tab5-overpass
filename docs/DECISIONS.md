@@ -94,3 +94,33 @@ simpler option, note it here, carry on).
 ## 2026-11-27: lib/astro, not src/astro
 - DESIGN.md 4 puts the maths in src/astro. It is in lib/astro so the host tests and tools
   build it as a library with no device code; it has no Arduino or M5 includes.
+
+## 2026-11-27: The globe (M7): its lens, its shading, and a view from outside
+(Appended at the end rather than at the top, as this was written alongside other work.)
+- **A stereographic lens, not a flat perspective one.** From the ISS the Earth fills 140
+  degrees of the sky. A flat (rectilinear) lens that fits that is a 159-degree wide angle: the
+  edges are stretched several times over, and panning 30 degrees smeared Ireland to three times
+  its width. A stereographic lens (2F tan(theta/2) from the centre) keeps shapes (it is
+  conformal), draws the Earth's outline as a circle wherever the view is turned, gives the
+  ground under the satellite twice the scale, and agrees with a flat lens for distant views
+  (high orbits, the eye pulled back). The camera maths, touch and tests all use it.
+- **Zoom** pulls the eye back along the satellite's radial line, and the lens narrows as it
+  goes so the disc shrinks only to 60% of its zoom-1 size (a fixed lens would leave a dot).
+- **Shading on a grid.** Shading every pixel of the disc costs about 230 P4 instructions a
+  pixel (ray, land lookup, light). The Earth is shaded by rays every 4 pixels (every 2 when the
+  disc is small; Style::maxEarthSamples decides) and each pixel blended from its block's four
+  corners with an ordered dither: indistinguishable from per-pixel shading at 1280x720, a 16th
+  of the rays, and the limb comes out antialiased. A flat-block mode (Style::blend false) halves
+  the cost again for finger drags.
+- **Land and sea** come from a 1-bit cube map of Natural Earth's land (6 x 256 x 256, 48 KB),
+  blended between cells: no trigonometry per pixel. Coastlines are stored as int16 unit
+  vectors (6 bytes a vertex) for the same reason.
+- **A view from outside (the user's request, 27 Nov):** ViewMode::Chase puts the eye about
+  380 km behind and above the satellite (zoom moves it out), looking at a small flat-shaded
+  model of it (a body and two Sun-tracking wings, dark in the Earth's shadow) with the Earth
+  turning below. Dragging takes the eye round the satellite. Coastlines, terminator, home, track
+  and footprint are drawn by the same code in both modes.
+- **Simulated time:** the scene is rebuilt with buildScene() at the simulated time every
+  frame, not interpolated: the ground track sits on a fixed time grid and only its new end
+  points are computed (one SGP4 call per 31 s of simulated time for the ISS, so two a second
+  at 60x), so a rebuild is one SGP4 call for the satellite plus the Sun.
