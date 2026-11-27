@@ -3,6 +3,44 @@
 Judgement calls made while building Overpass, newest first (DESIGN.md section 12: pick the
 simpler option, note it here, carry on).
 
+## 2026-11-27: The search's orbit and elevation in RV32 assembly (-DASTRO_ASM), the C made exact first
+- The user's direction: assembly for the heavy lifting. FastOrbit::positionFrom (float SGP4)
+  and FastSky::elevation are lib/astro/src/fast_orbit_p4.S on the Tab5; the C stays as their
+  twin (positionFromC, elevationC), what the host runs and the reference. astro::useAsm =
+  false switches to the C at run time.
+- **The C changed first, so the assembly could match it bit for bit** (re-validated,
+  docs/VALIDATION.md): newlib's asinf became fastAsin (Cephes asinf's polynomial, 2.4 ulp),
+  fmodf a wrap by floor (wrapTwoPi: exact where fmodf is), fastSinCos's reduction rounds to
+  the nearest quarter turn (lrintf) and takes pi/2 off in two fused parts, and positionFrom
+  lost its four double-to-float conversions a call (soft double on the P4): everything it
+  reads is float, in FastOrbitConsts, products of constants (B* C4, 1.5 (3 cos^2 i - 1), ...)
+  made once in init(). The drag polynomials are Horner's rule; a / r one division, not two.
+- **Contraction: neither flag, the C is written so it can't apply.** Every multiply-add is an
+  explicit fused one (fmaF, one fmadd.s) and no other product feeds an addition, so GCC's
+  -ffp-contract (fast by default, as the Tab5 builds) has nothing to fuse. Rejected:
+  -ffp-contract=off for lib/astro (platformio.ini has no per-library flags; a global one would
+  change lib/globe, lib/sky and src too) and matching whatever GCC contracts (it changes with
+  the compiler). The check builds the C both ways (off and fast) and both match. A bonus: the
+  host's C (x86, which has no fused multiply-add to contract into) is the P4's bit for bit
+  given the same constants, so the host's validations are of the device's very arithmetic.
+- The assembly is the C's operations in the C's order; what differs is scheduling (the three
+  angle wraps, sin M with sin/cos w, and the orientation's three sin/cos run side by side, the
+  sin/cos constants live in ft0-ft11, Kepler's first step apart so its limit's sqrt runs in a
+  division's shadow) and three equivalents shown exact for every input: the quadrant switch as
+  a branch-free swap of bits, floorF as fcvt.w.s round-down, the eccentricity clamp as
+  fmax/fmin (e is never NaN there). tools/astro_asm_check: 0 differences (VALIDATION.md).
+- Speed, RV32 under qemu (instructions a call): positionFrom 1,159 before, 533 the new C,
+  519 the assembly; elevation 344, 139, 130. The assembly's gain is in cycles, not
+  instructions: an in-order model with the P4's latencies (FP 4, fdiv/fsqrt 14, loads 2)
+  gives positionFrom 1,706 cycles before, 871 the new C, 760 the assembly (2.1 us at 360 MHz),
+  elevation 484, 252, 225 (0.6 us). To be measured on the Tab5 (##A).
+- What's left of the search is mostly not these: over the visual group's 48 hours on RV32,
+  861M instructions before, 621M now, of which the assembly is about a quarter and findPasses'
+  own double arithmetic about half (each scan step's size, the seconds-to-minutes division,
+  the conversions: soft double on the P4) - the next thing to make float.
+- Predictor.cpp's start-up bench ([bench] float SGP4 ..) adds each result to a volatile double: a soft-double conversion
+  and addition each call, much of its 9.9 and 6.1 us. A float sink measures the calls alone.
+
 ## 2026-11-27: Stars from the SAO Star Catalog (public domain)
 - Checked at the coordinator's request before asking anyone for permission: NASA's SKY2000
   takes its bright stars' positions and V from Hipparcos and Tycho (ESA, non-commercial) and

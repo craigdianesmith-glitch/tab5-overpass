@@ -45,3 +45,37 @@ deep-space within 0.96 km) and his two error-code cases failing safely; GMST (J2
 Vallado example 3-5); the WGS-84 observer; look angles; the Sun (Vallado example 5-1, within
 2e-5 AU); the Earth's shadow; the magnitude laws; and the pass search against Skyfield for an
 invented ISS-like orbit (12 passes, times within 1 to 2 s, heights within 0.05 degrees).
+
+## The float search's exact C and its assembly (27 Nov 2026, on the host and under qemu)
+
+The C of the float search changed so the Tab5's assembly could match it bit for bit
+(docs/DECISIONS.md, "The search's orbit and elevation in RV32 assembly"): fastAsin for asinf,
+a floor-based wrap for fmodf, a two-part fused reduction in fastSinCos, explicit fused
+multiply-adds throughout. Before and after, the same elements and settings as M1:
+
+- `pio test -e native`: all pass, with a new test of the float functions (test_astro
+  fast_math_accuracy): sin and cos within 9.3e-8 over |x| < 1000, asin within 1.7e-7 rad
+  (2.4 ulp), its ends exact, the wrap fmodf's exactly for angles not negative.
+- The float model against the double one, the whole visual group every 7.2 minutes for 3 days
+  from the Glasgow test point: worst 0.425 km before, 0.344 km after; elevations (above -5
+  degrees) within 0.0138 degrees before, 0.0143 after.
+- tools/compare_search.cpp against the double reference (visual group, 48 h): all 1,684
+  passes reaching 10 degrees found, before and after; rise within 0.46 s (0.46 before), set
+  0.46 s (0.45), peak 0.89 s (1.14), peak elevation 0.065 degrees (0.065), visible start and
+  end 1.91 and 0.86 s (1.90, 0.86), peak magnitude 0.18 (0.18); visibility differs on five
+  slivers of 4 to 6 s (six before).
+- tools/check_skyfield.py (tools/predict, --all): with the minimum elevation at 0, all 2,490
+  of Skyfield's passes matched before and after, rise 0.75 s, highest 1.25 s (1.24), set
+  0.76 s, elevation 0.04 degrees; at 10 degrees (visibility as Skyfield's), all 1,669 passes
+  reaching it matched (Skyfield's other 821 peak lower, which the search leaves out), rise 0.74 s, highest 1.12 s, set 0.81 s, elevation 0.04 degrees (0.03),
+  visible start and end 2.13 and 2.29 s (the same); visibility agrees on 1,666 of 1,669 (1,667
+  before): the new one is a 2-second sliver at a shadow's edge (SL-16 R/B), under the 10 s
+  between visibility checks.
+
+**The assembly against the C** (tools/astro_asm_check/run.sh, RV32 under qemu, the C built with
+-ffp-contract=off and with GCC's default, the visual group's elements as well as invented
+ones), in each of the two builds: 0 differences in 3,960,000 positions (292,673 refused by both C and assembly: decayed
+or nonsense elements, invented on purpose), 6,418,027 elevations (satellites, the Sun and Moon,
+points at and near the observer and the zenith), and 306 satellites' whole findPasses runs
+(2,397 passes, 667 visible, every field and track point). And the host's C (x86) against the
+P4's C from the same constants: 86,300 positions and elevations, the same bits.
