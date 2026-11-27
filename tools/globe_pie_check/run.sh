@@ -50,7 +50,7 @@ if [ "${COUNT:-0}" = 1 ]; then
 fi
 
 # The assembly really runs: without PIE in the CPU it must die of an illegal instruction.
-if (ulimit -c 0; "$QEMU" -cpu max,xesppie=off "$OUT/check.elf" rows 1 4) >/dev/null 2>&1; then
+if (ulimit -c 0; "$QEMU" -cpu max,xesppie=off "$OUT/check.elf" rows 1 4; exit $?) >/dev/null 2>&1; then
     echo "FAIL: the check ran with PIE switched off - the assembly isn't being reached"; exit 1
 fi
 echo "with PIE switched off in qemu the check dies, as it should: the assembly is reached"
