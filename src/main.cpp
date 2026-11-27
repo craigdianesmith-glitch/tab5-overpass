@@ -1,0 +1,313 @@
+// Overpass: visible satellite passes on the M5Stack Tab5 (docs/DESIGN.md).
+//
+// Boot and the screen router. The boot order is overhead's setup() (TLS in
+// PSRAM, the C6's SDIO pins, M5.begin, the canvas, settings, WiFi begun
+// without blocking and waited on, the net task on core 0);
+// the routing is overhead's pattern - one enum, each screen's free functions
+// returning an action - written small.
+#include <LittleFS.h>
+#include <M5Unified.h>
+#include <WiFi.h>
+#include <esp32-hal-hosted.h>
+#include <esp_heap_caps.h>
+#include <mbedtls/platform.h>
+
+#include "app/AppState.h"
+#include "app/Settings.h"
+#include "geocode.h"
+#include "location_screen.h"
+#include "net/NetTask.h"
+#include "overhead_shared_config.h"
+#include "overpass_config.h"
+#include "screen.h"
+#include "ui/PassListScreen.h"
+#include "ui/SettingsScreen.h"
+#include "wifi_link.h"
+#include "wifi_screen.h"
+
+// A development build may join a network of the developer's own from an
+// untracked include/secrets.h (see include/secrets.h.example). A released
+// image never reads it, and a build without it opens the WiFi screen.
+#if !defined(RELEASE_BUILD) && __has_include("secrets.h")
+#include "secrets.h"
+#endif
+#ifndef WIFI_SSID
+#define WIFI_SSID ""
+#endif
+#ifndef WIFI_PASSWORD
+#define WIFI_PASSWORD ""
+#endif
+
+namespace {
+
+enum class Screen { HOME, SETTINGS, WIFI, LOCATION };
+Screen g_screen = Screen::HOME;
+// Where the WiFi screen's Back goes: Settings, or home when it was put up at
+// boot for want of a network.
+Screen g_wifiReturnTo = Screen::SETTINGS;
+
+int g_rotation = 3;  // 3 normal, 1 the Tab5 turned end for end
+constexpr float ROTATION_THRESHOLD = 0.5f;
+
+// The example's placeholder is no more usable than an empty string.
+bool credentialsUnset(const String &ssid) { return ssid.length() == 0 || ssid == "your-ssid"; }
+
+// mbedTLS's buffers in PSRAM, falling back to internal RAM: internal RAM is
+// what the WiFi needs. As overhead.
+void *tlsCalloc(size_t n, size_t size) {
+    void *p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p != nullptr ? p : heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+void tlsFree(void *p) { heap_caps_free(p); }
+
+// The WiFi screen's join worked: kept in NVS and given to the net task.
+void onWifiSaved(const String &ssid, const String &pass) {
+    saveWifi(ssid, pass);
+    AppState::setCredentials(ssid, pass);
+}
+
+bool wifiUp() { return WiFi.status() == WL_CONNECTED; }
+
+void goHome() {
+    g_screen = Screen::HOME;
+    passListEnter();
+}
+
+void goSettings() {
+    g_screen = Screen::SETTINGS;
+    settingsEnter();
+}
+
+void openWifi(Screen returnTo, const String &notice = "") {
+    // Claimed before the screen's first request: the net task, holding its
+    // turn at the radio, looks at this and stands down (wifi_link.h).
+    AppState::setUiOwnsWifi(true);
+    g_wifiReturnTo = returnTo;
+    g_screen = Screen::WIFI;
+    wifiScreenEnter(notice);
+}
+
+void leaveWifi() {
+    AppState::setUiOwnsWifi(false);
+    if (g_wifiReturnTo == Screen::HOME) {
+        goHome();
+    } else {
+        goSettings();
+    }
+}
+
+void openLocation() {
+    g_screen = Screen::LOCATION;
+    locationScreenReset();
+    locationScreenDraw();
+}
+
+// The canvas is drawn landscape either way up; only the angle the PPA turns
+// it through changes. Overhead's checkRotation().
+void checkRotation() {
+    M5.Imu.update();
+    float ax, ay, az;
+    if (!M5.Imu.getAccel(&ax, &ay, &az)) {
+        return;
+    }
+    if (ax > ROTATION_THRESHOLD && g_rotation != 3) {
+        g_rotation = 3;
+    } else if (ax < -ROTATION_THRESHOLD && g_rotation != 1) {
+        g_rotation = 1;
+    } else {
+        return;
+    }
+    M5.Display.setRotation(g_rotation);  // keeps touch coordinates in step
+    screen::setRotation(g_rotation);
+    screen::markAllDirty();
+    screen::flush();
+}
+
+// "##" then a letter, as overhead: a bare letter would be set off by a host
+// echoing log lines back as the port opens.
+//   ##S  screenshot for tools/screenshot.py (refused with a password shown)
+void serialCommands() {
+    static int hashes = 0;
+    while (Serial.available()) {
+        int c = Serial.read();
+        if (c == '#') {
+            hashes++;
+            continue;
+        }
+        bool armed = hashes >= 2;
+        hashes = 0;
+        if (!armed) {
+            continue;
+        }
+        if (c == 'S') {
+            if (wifiScreenShowsPassword()) {
+                Serial.println("[screenshot] refused: a WiFi password is on the screen");
+            } else {
+                screen::dumpToSerial();
+            }
+        }
+    }
+}
+
+void mountStorage() {
+    // The "storage" partition (partitions.csv): the element cache and the
+    // facts file, from M1. Formatted on the first boot.
+    if (LittleFS.begin(true, "/littlefs", 10, "storage")) {
+        Serial.printf("[storage] LittleFS %u KB, %u KB used\n", (unsigned)(LittleFS.totalBytes() / 1024),
+                      (unsigned)(LittleFS.usedBytes() / 1024));
+    } else {
+        Serial.println("[storage] LittleFS mount failed");
+    }
+}
+
+}  // namespace
+
+void setup() {
+    mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree);
+    heap_caps_malloc_extmem_enable(1024);
+    Serial.begin(115200);
+    Serial.setTxTimeoutMs(SERIAL_TX_TIMEOUT_MS);
+    delay(300);
+    Serial.printf("[boot] Overpass v%s\n", FIRMWARE_VERSION);
+
+    // The Tab5's WiFi is an ESP32-C6 over SDIO, and the P4 eval board's pin
+    // defaults don't reach it. M5Unified should set these, but be certain.
+    hostedSetPins(12, 13, 11, 10, 9, 8, 15);
+
+    auto cfg = M5.config();
+    M5.begin(cfg);
+    M5.Display.setRotation(g_rotation);
+    if (!screen::init()) {
+        Serial.println("[setup] display canvas unavailable");
+    }
+    screen::setRotation(g_rotation);
+
+    Settings s = loadSettings();
+    // Credentials set on the device win; secrets.h is a dev build's fallback.
+    if (credentialsUnset(s.wifiSsid)) {
+        s.wifiSsid = WIFI_SSID;
+        s.wifiPass = WIFI_PASSWORD;
+    }
+    bool haveCredentials = !credentialsUnset(s.wifiSsid);
+    if (!haveCredentials) {
+        s.wifiSsid = "";
+        s.wifiPass = "";
+    }
+    AppState::begin(s);
+    M5.Display.setBrightness((uint8_t)(s.brightnessPct * 255 / 100));
+    // To a tenth of a degree: the log can end up anywhere, home should not.
+    Serial.printf("[settings] near %.1f, %.1f; brightness %u%%\n", s.lat, s.lon, (unsigned)s.brightnessPct);
+
+    mountStorage();
+    geocodeSetUserAgent(OVERPASS_USER_AGENT);
+    wifiScreenSetSaver(onWifiSaved);
+
+    // The network is begun without blocking and waited on for up to the
+    // timeout. No log line names the network.
+    WiFi.mode(WIFI_STA);
+    wifiwatch::begin();
+    uint32_t wifiStart = millis();
+    if (haveCredentials) {
+        WiFi.begin(s.wifiSsid.c_str(), s.wifiPass.c_str());
+    }
+    if (haveCredentials) {
+        while (!wifiUp() && millis() - wifiStart < WIFI_BOOT_TIMEOUT_MS) {
+            delay(100);
+        }
+        Serial.printf("[wifi] %s\n", wifiUp() ? "connected" : "FAILED to connect (the net task keeps trying)");
+    } else {
+        Serial.println("[wifi] no credentials set - opening the WiFi screen");
+    }
+
+    // Set before the net task exists, or its first pass could race the scan
+    // the WiFi screen is about to start.
+    AppState::setUiOwnsWifi(!haveCredentials);
+    net::start();
+
+    if (haveCredentials) {
+        goHome();
+    } else {
+        openWifi(Screen::HOME, "Choose a WiFi network to get started");
+    }
+}
+
+void loop() {
+    M5.update();
+    serialCommands();
+
+    static uint32_t lastRotationCheck = 0;
+    if (millis() - lastRotationCheck > 500) {
+        lastRotationCheck = millis();
+        checkRotation();
+    }
+
+    // A tap is a click, which comes as the finger lifts. Settings hears every
+    // pass, touch or not: its slider has to hear the finger lift.
+    bool touching = M5.Touch.getCount() > 0;
+    int tx = -1, ty = -1;
+    bool pressed = false, clicked = false;
+    if (touching) {
+        auto t = M5.Touch.getDetail(0);
+        tx = t.x;
+        ty = t.y;
+        pressed = t.isPressed();
+        clicked = t.wasClicked();
+    }
+
+    switch (g_screen) {
+    case Screen::HOME:
+        if (clicked && passListHandleTouch(tx, ty) == PassListAction::OPEN_SETTINGS) {
+            goSettings();
+            break;
+        }
+        passListTick();
+        break;
+
+    case Screen::SETTINGS:
+        switch (settingsHandleTouch(tx, ty, pressed, clicked)) {
+        case SettingsAction::BACK:
+            goHome();
+            break;
+        case SettingsAction::OPEN_WIFI:
+            openWifi(Screen::SETTINGS);
+            break;
+        case SettingsAction::OPEN_LOCATION:
+            openLocation();
+            break;
+        case SettingsAction::NONE:
+            settingsTick();
+            break;
+        }
+        break;
+
+    case Screen::WIFI:
+        if (clicked && wifiScreenHandleTouch(tx, ty) == WifiAction::BACK) {
+            leaveWifi();
+            break;
+        }
+        // Put up at boot for want of a network, the screen gives way to home
+        // as soon as a join works; from Settings it stays for Back.
+        if (wifiScreenTick() == WifiAction::CONNECTED && g_wifiReturnTo == Screen::HOME) {
+            leaveWifi();
+        }
+        break;
+
+    case Screen::LOCATION:
+        if (clicked) {
+            double lat, lon, altM;
+            String label;
+            LocationAction a = locationScreenHandleTouch(tx, ty, lat, lon, altM, label);
+            if (a == LocationAction::BACK) {
+                goSettings();
+            } else if (a == LocationAction::LOCATION_SET) {
+                saveLocation(lat, lon, altM, label);
+                AppState::setLocation({lat, lon, altM, label});
+                Serial.printf("[settings] location set, near %.1f, %.1f\n", lat, lon);
+                goHome();
+            }
+        }
+        break;
+    }
+
+    delay(5);
+}

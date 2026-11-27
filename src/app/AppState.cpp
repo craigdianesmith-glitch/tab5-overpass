@@ -1,0 +1,96 @@
+#include "app/AppState.h"
+
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
+namespace {
+
+SemaphoreHandle_t g_mutex = nullptr;
+Settings g_settings;
+uint32_t g_locationVersion = 0;
+bool g_uiOwnsWifi = false;
+bool g_timeSynced = false;
+time_t g_lastSync = 0;
+
+struct Lock {
+    Lock() { xSemaphoreTake(g_mutex, portMAX_DELAY); }
+    ~Lock() { xSemaphoreGive(g_mutex); }
+};
+
+}  // namespace
+
+namespace AppState {
+
+void begin(const Settings &settings) {
+    g_mutex = xSemaphoreCreateMutex();
+    g_settings = settings;
+}
+
+Settings settings() {
+    Lock l;
+    return g_settings;
+}
+
+Location location() {
+    Lock l;
+    return {g_settings.lat, g_settings.lon, g_settings.altM, g_settings.label};
+}
+
+uint32_t locationVersion() {
+    Lock l;
+    return g_locationVersion;
+}
+
+void setLocation(const Location &loc) {
+    Lock l;
+    g_settings.lat = loc.lat;
+    g_settings.lon = loc.lon;
+    g_settings.altM = loc.altM;
+    g_settings.label = loc.label;
+    g_locationVersion++;
+}
+
+void setBrightness(uint8_t pct) {
+    Lock l;
+    g_settings.brightnessPct = pct;
+}
+
+void credentials(String &ssid, String &pass) {
+    Lock l;
+    ssid = g_settings.wifiSsid;
+    pass = g_settings.wifiPass;
+}
+
+void setCredentials(const String &ssid, const String &pass) {
+    Lock l;
+    g_settings.wifiSsid = ssid;
+    g_settings.wifiPass = pass;
+}
+
+bool uiOwnsWifi() {
+    Lock l;
+    return g_uiOwnsWifi;
+}
+
+void setUiOwnsWifi(bool owns) {
+    Lock l;
+    g_uiOwnsWifi = owns;
+}
+
+bool timeSynced() {
+    Lock l;
+    return g_timeSynced;
+}
+
+time_t lastSync() {
+    Lock l;
+    return g_lastSync;
+}
+
+void noteTimeSync(time_t now) {
+    Lock l;
+    g_timeSynced = true;
+    g_lastSync = now;
+}
+
+}  // namespace AppState

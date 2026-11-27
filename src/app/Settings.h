@@ -1,0 +1,32 @@
+// Overpass's settings in NVS (Preferences namespace "overpass"). The pattern
+// is overhead's settings.h/.cpp (load all at once, one save per group, isKey()
+// before every string or double read); the fields are Overpass's own.
+#pragma once
+
+#include <Arduino.h>
+
+struct Settings {
+    // Observer: WGS-84 geodetic, altitude above the ellipsoid in metres
+    // (the geocoder's ground height; close enough for pass prediction).
+    double lat;
+    double lon;
+    double altM;
+    String label;
+
+    // Empty ssid: none set on the device (a dev build may fall back to
+    // include/secrets.h - see main.cpp).
+    String wifiSsid;
+    String wifiPass;
+
+    uint8_t brightnessPct;  // 10..100
+
+    // Pass filters (DESIGN.md 6.4/6.5); the settings screen gains them later.
+    float minElevationDeg;
+    float twilightDeg;
+    float maxMagnitude;
+};
+
+Settings loadSettings();
+void saveLocation(double lat, double lon, double altM, const String &label);
+void saveWifi(const String &ssid, const String &pass);
+void saveBrightness(uint8_t pct);

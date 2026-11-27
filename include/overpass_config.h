@@ -1,0 +1,30 @@
+#pragma once
+
+#include <stdint.h>
+
+#define FIRMWARE_VERSION "0.1.0-dev"
+// Sent with every HTTP request (geocoding now, CelesTrak from M1): CelesTrak
+// asks clients to say who they are.
+#define OVERPASS_USER_AGENT "Overpass-Tab5/" FIRMWARE_VERSION
+
+// Where a device that has never been given a location starts: a generic
+// test point in the centre of Glasgow (DESIGN.md section 11), not anyone's home.
+constexpr double DEFAULT_LAT = 55.8642;
+constexpr double DEFAULT_LON = -4.2518;
+constexpr double DEFAULT_ALT_M = 40.0;
+constexpr const char *DEFAULT_LABEL = "Glasgow";
+
+// Pass filters (DESIGN.md 6.4, 6.5), stored from M0, used from M1.
+constexpr float DEFAULT_MIN_ELEVATION_DEG = 10.0f;
+constexpr float DEFAULT_TWILIGHT_DEG = -6.0f;
+constexpr float DEFAULT_MAX_MAGNITUDE = 3.0f;
+
+constexpr uint8_t DEFAULT_BRIGHTNESS_PCT = 80;
+
+// Boot waits this long for the WiFi, from when it is begun, as overhead does.
+constexpr uint32_t WIFI_BOOT_TIMEOUT_MS = 15000;
+// The net task's rejoin of a dropped link: first after this, doubling to the cap.
+constexpr uint32_t WIFI_RETRY_MIN_MS = 10000;
+constexpr uint32_t WIFI_RETRY_MAX_MS = 300000;
+// NTP: at boot, then every 6 hours (DESIGN.md 6.1).
+constexpr uint32_t NTP_RESYNC_MS = 6UL * 3600UL * 1000UL;
