@@ -244,6 +244,15 @@ Match overhead's visual language (fonts, colours, buttons). Dark theme with red-
 - Data groups, manual "refresh now", element age display.
 - Sky orientation (E left/right), night (red) mode.
 
+### 7.6 Planner (added 27 Nov 2026, the user's request)
+- Pick a night up to about a week ahead: dusk to dawn as a timeline, every visible pass a bar
+  (its brightness, direction and the forecast cloud cover for its hour, from MET Norway).
+- Filters: brightness, favourites only.
+- Tap a pass: the Sky Dome for that pass, to play it through.
+- "Remind me" pins a pass so it alerts even outside the automatic alert filters; unpin to undo.
+- It says how far ahead it can be trusted: the elements' error grows by minutes a week out.
+- Built after M4 (it uses the pass list's data). Weather: docs/DECISIONS.md.
+
 ---
 
 ## 8. Alerts

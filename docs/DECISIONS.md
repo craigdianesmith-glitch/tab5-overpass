@@ -15,8 +15,8 @@ simpler option, note it here, carry on).
   hour; a setting can hold back alerts when the cloud is above a chosen amount. Not built
   yet: after M4 (it needs the pass list).
 
-## 2026-11-27: A planner (the user's request), pencilled in
-- Proposed to the user, awaiting their confirmation: a Planner screen for a chosen night up
+## 2026-11-27: A planner (the user's request, confirmed)
+- Confirmed by the user on 27 Nov 2026 as proposed: a Planner screen for a chosen night up
   to about a week ahead, dusk to dawn as a timeline with every visible pass as a bar
   (brightness, direction, cloud), filters (brightness, favourites), tap a pass for the sky
   dome, and "Remind me" to pin a pass for an alert outside the automatic alert filters.
