@@ -3,22 +3,141 @@
 #include <Globals.h>
 #include <SGP4.h>
 
+#include <cmath>
+#include <cstddef>
+
 #include "fast_math.h"
 #include "satellite.h"
 
 namespace astro {
 
+bool useAsm = true;
+
 namespace {
 
-const float kXkeF = static_cast<float>(libsgp4::kXKE);
 const float kCk2F = static_cast<float>(libsgp4::kCK2);
 const float kXkmperF = static_cast<float>(libsgp4::kXKMPER);
-constexpr float kTwoPiF = static_cast<float>(kTwoPi);
+constexpr float kRadToDegF = static_cast<float>(1.0 / kDeg);
 
 // An angle summed in double, wrapped to [0, 2 pi) before it becomes float.
 inline float wrapped(double a) {
     a = std::fmod(a, kTwoPi);
     return static_cast<float>(a < 0 ? a + kTwoPi : a);
+}
+
+// The assembly's offsets (fast_orbit_p4.S) are these.
+#define ASTRO_AT(T, f, o) static_assert(offsetof(T, f) == (o), #T "::" #f " moved: fix fast_orbit_p4.S")
+ASTRO_AT(FastOrbitConsts, ts0, 0);
+ASTRO_AT(FastOrbitConsts, startM, 8);
+ASTRO_AT(FastOrbitConsts, mDot, 20);
+ASTRO_AT(FastOrbitConsts, c1, 36);
+ASTRO_AT(FastOrbitConsts, bstarC4, 52);
+ASTRO_AT(FastOrbitConsts, t2, 56);
+ASTRO_AT(FastOrbitConsts, a0, 72);
+ASTRO_AT(FastOrbitConsts, eta, 84);
+ASTRO_AT(FastOrbitConsts, sinM0, 104);
+ASTRO_AT(FastOrbitConsts, xlCoef, 108);
+ASTRO_AT(FastOrbitConsts, x3thm1x15, 120);
+ASTRO_AT(FastOrbitConsts, cosSinI0x15, 136);
+ASTRO_AT(FastOrbitConsts, simple, 140);
+static_assert(sizeof(FastOrbitConsts) == 144, "FastOrbitConsts changed: fix fast_orbit_p4.S");
+ASTRO_AT(FastSkyConsts, rot, 4);
+ASTRO_AT(FastSkyConsts, nObsX, 8);
+ASTRO_AT(FastSkyConsts, e0, 20);
+ASTRO_AT(FastSkyConsts, n0, 28);
+ASTRO_AT(FastSkyConsts, u0, 40);
+static_assert(sizeof(FastSkyConsts) == 52, "FastSkyConsts changed: fix fast_orbit_p4.S");
+#undef ASTRO_AT
+
+// FindPositionSGP4 and CalculateFinalPositionVelocity from `ts` minutes after the epoch, the
+// growing angles given. Written so no compiler can contract it (fast_math.h): each fused
+// multiply-add is an fmaF, every other product feeds something that isn't an addition.
+bool propagate(const FastOrbitConsts& k, float ts, float mSec, float w, float raan, Vec3f& out) {
+    // Secular gravity and drag. The drag polynomials by Horner's rule (for the simple model
+    // their higher terms are zero, which leaves exactly its 1 - C1 t and T2 t^2).
+    const float ts2 = ts * ts;
+    const float aDrag = fmaF(-ts, fmaF(ts, fmaF(ts, fmaF(ts, k.d4, k.d3), k.d2), k.c1), 1.0f);
+    const float lDrag = ts2 * fmaF(ts, fmaF(ts, fmaF(ts, k.t5, k.t4), k.t3), k.t2);
+    float e = fmaF(-k.bstarC4, ts, k.e0);  // e0 - B* C4 t
+    float mp = mSec;
+    if (!k.simple) {
+        const float onePlusEtaCosM = fmaF(k.eta, fastCos(mSec), 1.0f);
+        const float mCorr = k.xmCoef * fmaF(onePlusEtaCosM * onePlusEtaCosM, onePlusEtaCosM, k.negDelM0);
+        const float corr = fmaF(k.omgCoef, ts, mCorr);
+        mp = mSec + corr;
+        w = w - corr;
+        e = fmaF(-k.bstarC5, fastSin(mp) - k.sinM0, e);  // - B* C5 (sin M - sin M0)
+    }
+    const float a = k.a0 * aDrag * aDrag;
+    // meanLongitude = mp + w + raan + n0 * lDrag, the parts already wrapped, so float is fine.
+    const float l = fmaF(k.n0, lDrag, (mp + w) + raan);
+    if (!(e > -0.001f)) return false;
+    if (e < 1.0e-6f) e = 1.0e-6f;
+    else if (e > 1.0f - 1.0e-6f) e = 1.0f - 1.0e-6f;
+
+    // Long-period periodics and Kepler's equation.
+    float sinW, cosW;
+    fastSinCos(w, sinW, cosW);
+    const float eCosW = e * cosW;
+    const float temp11 = 1.0f / (a * fmaF(-e, e, 1.0f));
+    const float lt = fmaF(temp11 * k.xlCoef, eCosW, l);
+    const float eSinW = fmaF(e, sinW, temp11 * k.ayCoef);
+    const float elsq = fmaF(eCosW, eCosW, eSinW * eSinW);
+    if (!(elsq < 1.0f)) return false;
+    const float u = wrapTwoPi(lt - raan);
+    float epw = u, d = 0;
+    float sinE, cosE, eCosE, eSinE;
+    const float limit = 1.25f * __builtin_sqrtf(elsq);
+    for (int i = 0;; ++i) {
+        fastSinCos(epw, sinE, cosE);
+        eCosE = fmaF(eCosW, cosE, eSinW * sinE);
+        eSinE = fmaF(-eSinW, cosE, eCosW * sinE);
+        const float f = (u - epw) + eSinE;
+        // (the tenth evaluation is the last, as SGP4's ten iterations: its step isn't used)
+        if (__builtin_fabsf(f) < 1.0e-6f || i == 9) break;
+        const float fdot = 1.0f - eCosE;
+        if (i == 0) {
+            d = f / fdot;
+            d = d > limit ? limit : (d < -limit ? -limit : d);
+        } else {
+            d = f / fmaF(0.5f * eSinE, d, fdot);
+        }
+        epw += d;
+    }
+    // Short-period periodics.
+    const float temp21 = 1.0f - elsq;
+    const float pl = a * temp21;
+    if (!(pl >= 0.0f)) return false;
+    const float r = a * (1.0f - eCosE);
+    const float aOverR = a / r;
+    const float betal = __builtin_sqrtf(temp21);
+    const float temp33 = 1.0f / (1.0f + betal);
+    const float q = eSinE * temp33;
+    const float cosU = aOverR * fmaF(eSinW, q, cosE - eCosW);
+    const float sinU = aOverR * fmaF(-eCosW, q, sinE - eSinW);
+    const float sin2u = 2.0f * sinU * cosU;
+    const float cos2u = fmaF(2.0f * cosU, cosU, -1.0f);
+    const float invPl = 1.0f / pl;
+    const float ck2p = kCk2F * invPl;
+    const float ck2p2 = ck2p * invPl;
+    const float rk = fmaF(r, fmaF(-(ck2p2 * betal), k.x3thm1x15, 1.0f), (ck2p * k.sinSqIx05) * cos2u);
+    const float delta = (ck2p2 * k.x7thm1xm025) * sin2u;
+    const float raanK = fmaF(ck2p2 * k.cosI0x15, sin2u, raan);
+    const float incK = fmaF(ck2p2 * k.cosSinI0x15, cos2u, k.inc);
+    // Orientation and position.
+    float sinD, cosD, sinIk, cosIk, sinNk, cosNk;
+    fastSinCos(delta, sinD, cosD);
+    fastSinCos(incK, sinIk, cosIk);
+    fastSinCos(raanK, sinNk, cosNk);
+    const float sinUk = fmaF(sinU, cosD, cosU * sinD);
+    const float cosUk = fmaF(-sinU, sinD, cosU * cosD);
+    const float ux = fmaF(-(sinNk * cosIk), sinUk, cosNk * cosUk);
+    const float uy = fmaF(cosNk * cosIk, sinUk, sinNk * cosUk);
+    const float uz = sinIk * sinUk;
+    if (!(rk >= 1.0f)) return false;  // decayed
+    const float rKm = rk * kXkmperF;
+    out = {rKm * ux, rKm * uy, rKm * uz};
+    return true;
 }
 
 }  // namespace
@@ -32,35 +151,43 @@ bool FastOrbit::init(const Satellite& sat) {
     mDot_ = m.meanAnomalyDot;
     wDot_ = m.argPerigeeDot;
     raanDot_ = m.raanDot;
-    n0_ = m.recoveredMeanMotion;
-    inc_ = static_cast<float>(m.inclination);
-    e0_ = static_cast<float>(m.eccentricity0);
-    bstar_ = static_cast<float>(m.bstar);
-    a0_ = static_cast<float>(m.recoveredSemiMajorAxis);
-    simple_ = m.simpleModel;
-    cosI0_ = static_cast<float>(m.cosInclination0);
-    sinI0_ = static_cast<float>(m.sinInclination0);
-    eta_ = static_cast<float>(m.eta);
-    t2_ = static_cast<float>(m.t2Coeff);
-    sinSqI_ = static_cast<float>(m.sinSqInc);
-    x3thm1_ = static_cast<float>(m.threeCosSqIncMinus1);
-    x7thm1_ = static_cast<float>(m.sevenCosSqIncMinus1);
-    ayCoef_ = static_cast<float>(m.ayCoeff);
-    xlCoef_ = static_cast<float>(m.xlCoeff);
-    raanDrag_ = static_cast<float>(m.raanDragCoeff);
-    c1_ = static_cast<float>(m.dragCoeff);
-    c4_ = static_cast<float>(m.dragCoeff4);
-    c5_ = static_cast<float>(m.dragCoeff5);
-    omgCoef_ = static_cast<float>(m.argPerigeeDragCoeff);
-    xmCoef_ = static_cast<float>(m.meanAnomalyDragCoeff);
-    delM0_ = static_cast<float>(m.deltaMeanAnomaly0);
-    sinM0_ = static_cast<float>(m.sinMeanAnomaly0);
-    d2_ = static_cast<float>(m.d2Coeff);
-    d3_ = static_cast<float>(m.d3Coeff);
-    d4_ = static_cast<float>(m.d4Coeff);
-    t3_ = static_cast<float>(m.t3Coeff);
-    t4_ = static_cast<float>(m.t4Coeff);
-    t5_ = static_cast<float>(m.t5Coeff);
+    auto f = [](double x) { return static_cast<float>(x); };
+    FastOrbitConsts& k = k_;
+    k = FastOrbitConsts{};
+    k.mDot = f(mDot_);
+    k.wDot = f(wDot_);
+    k.raanDot = f(raanDot_);
+    k.raanDrag = f(m.raanDragCoeff);
+    k.c1 = f(m.dragCoeff);
+    k.bstarC4 = f(m.bstar * m.dragCoeff4);
+    k.t2 = f(m.t2Coeff);
+    k.a0 = f(m.recoveredSemiMajorAxis);
+    k.e0 = f(m.eccentricity0);
+    k.n0 = f(m.recoveredMeanMotion);
+    k.xlCoef = f(m.xlCoeff);
+    k.ayCoef = f(m.ayCoeff);
+    k.inc = f(m.inclination);
+    k.x3thm1x15 = f(1.5 * m.threeCosSqIncMinus1);
+    k.sinSqIx05 = f(0.5 * m.sinSqInc);
+    k.x7thm1xm025 = f(-0.25 * m.sevenCosSqIncMinus1);
+    k.cosI0x15 = f(1.5 * m.cosInclination0);
+    k.cosSinI0x15 = f(1.5 * m.cosInclination0 * m.sinInclination0);
+    k.simple = m.simpleModel ? 1 : 0;
+    if (!m.simpleModel) {
+        k.d2 = f(m.d2Coeff);
+        k.d3 = f(m.d3Coeff);
+        k.d4 = f(m.d4Coeff);
+        k.t3 = f(m.t3Coeff);
+        k.t4 = f(m.t4Coeff);
+        k.t5 = f(m.t5Coeff);
+        k.eta = f(m.eta);
+        k.omgCoef = f(m.argPerigeeDragCoeff);
+        k.xmCoef = f(m.meanAnomalyDragCoeff);
+        k.negDelM0 = f(-m.deltaMeanAnomaly0);
+        k.bstarC5 = f(m.bstar * m.dragCoeff5);
+        k.sinM0 = f(m.sinMeanAnomaly0);
+    }
+    startAt(0.0);
     return true;
 }
 
@@ -68,168 +195,102 @@ bool FastOrbit::position(double tsince, Vec3f& out) const {
     // The growing angles (with the node's drag term) in double, then wrapped to float.
     const float mSec = wrapped(m0_ + mDot_ * tsince);
     const float w = wrapped(w0_ + wDot_ * tsince);
-    const float raan = wrapped(raan0_ + raanDot_ * tsince + static_cast<double>(raanDrag_) * tsince * tsince);
-    return propagate(static_cast<float>(tsince), mSec, w, raan, out);
+    const float raan = wrapped(raan0_ + raanDot_ * tsince + static_cast<double>(k_.raanDrag) * tsince * tsince);
+    return propagate(k_, static_cast<float>(tsince), mSec, w, raan, out);
 }
 
 void FastOrbit::startAt(double tsince0) {
     startTs_ = tsince0;
-    startM_ = wrapped(m0_ + mDot_ * tsince0);
-    startW_ = wrapped(w0_ + wDot_ * tsince0);
-    startRaan_ = wrapped(raan0_ + raanDot_ * tsince0 + static_cast<double>(raanDrag_) * tsince0 * tsince0);
+    k_.ts0 = static_cast<float>(tsince0);
+    k_.twoTs0 = 2.0f * k_.ts0;
+    k_.startM = wrapped(m0_ + mDot_ * tsince0);
+    k_.startW = wrapped(w0_ + wDot_ * tsince0);
+    k_.startRaan = wrapped(raan0_ + raanDot_ * tsince0 + static_cast<double>(k_.raanDrag) * tsince0 * tsince0);
+}
+
+bool FastOrbit::positionFromC(float dt, Vec3f& out) const {
+    // The angles' growth since the start in float: within two days the mean anomaly grows
+    // about 190 radians, kept to about 1e-5 (0.1 km along the ISS's orbit, 0.02 s of a pass).
+    const FastOrbitConsts& k = k_;
+    const float ts = k.ts0 + dt;
+    const float mSec = wrapTwoPi(fmaF(k.mDot, dt, k.startM));
+    const float w = wrapTwoPi(fmaF(k.wDot, dt, k.startW));
+    const float raan = wrapTwoPi(fmaF(k.raanDrag * dt, k.twoTs0 + dt, fmaF(k.raanDot, dt, k.startRaan)));
+    return propagate(k, ts, mSec, w, raan, out);
 }
 
 bool FastOrbit::positionFrom(float dt, Vec3f& out) const {
-    // The angles' growth since the start in float: within two days the mean anomaly grows
-    // about 190 radians, kept to about 1e-5 (0.1 km along the ISS's orbit, 0.02 s of a pass).
-    const float ts = static_cast<float>(startTs_) + dt;
-    const float ts0 = static_cast<float>(startTs_);
-    const float mSec = fmodf(startM_ + static_cast<float>(mDot_) * dt, kTwoPiF);
-    const float w = fmodf(startW_ + static_cast<float>(wDot_) * dt, kTwoPiF);
-    const float raan = fmodf(startRaan_ + static_cast<float>(raanDot_) * dt + raanDrag_ * dt * (2.0f * ts0 + dt), kTwoPiF);
-    return propagate(ts, mSec < 0 ? mSec + kTwoPiF : mSec, w < 0 ? w + kTwoPiF : w, raan < 0 ? raan + kTwoPiF : raan, out);
-}
-
-bool FastOrbit::propagate(float ts, float mSec, float w, float raan, Vec3f& out) const {
-    // Secular gravity and drag (FindPositionSGP4), the growing angles given.
-    const float ts2 = ts * ts;
-    float mp = mSec;
-    float aDrag = 1.0f - c1_ * ts;
-    float eDrag = bstar_ * c4_ * ts;
-    float lDrag = t2_ * ts2;
-    if (!simple_) {
-        const float wCorr = omgCoef_ * ts;
-        const float onePlusEtaCosM = 1.0f + eta_ * fastCos(mSec);
-        const float mCorr = xmCoef_ * (onePlusEtaCosM * onePlusEtaCosM * onePlusEtaCosM - delM0_);
-        const float corr = wCorr + mCorr;
-        mp += corr;
-        w -= corr;
-        const float ts3 = ts2 * ts, ts4 = ts * ts3;
-        aDrag = aDrag - d2_ * ts2 - d3_ * ts3 - d4_ * ts4;
-        eDrag += bstar_ * c5_ * (fastSin(mp) - sinM0_);
-        lDrag += t3_ * ts3 + ts4 * (t4_ + ts * t5_);
-    }
-    const float a = a0_ * aDrag * aDrag;
-    float e = e0_ - eDrag;
-    // meanLongitude = mp + w + raan + n0 * lDrag, the parts already wrapped, so float is fine.
-    const float l = mp + w + raan + static_cast<float>(n0_) * lDrag;
-    if (!(e > -0.001f)) return false;
-    if (e < 1.0e-6f) e = 1.0e-6f;
-    else if (e > 1.0f - 1.0e-6f) e = 1.0f - 1.0e-6f;
-
-    // Long-period periodics and Kepler's equation (CalculateFinalPositionVelocity).
-    const float sqrtA = sqrtf(a);
-    float sinW, cosW;
-    fastSinCos(w, sinW, cosW);
-    const float eCosW = e * cosW;
-    const float temp11 = 1.0f / (a * (1.0f - e * e));
-    const float xll = temp11 * xlCoef_ * eCosW;
-    const float lt = l + xll;
-    const float eSinW = e * sinW + temp11 * ayCoef_;
-    const float elsq = eCosW * eCosW + eSinW * eSinW;
-    if (!(elsq < 1.0f)) return false;
-    float u = fmodf(lt - raan, kTwoPiF);
-    float epw = u;
-    float sinE = 0, cosE = 0, eCosE = 0, eSinE = 0;
-    const float limit = 1.25f * sqrtf(elsq);
-    for (int i = 0; i < 10; ++i) {
-        fastSinCos(epw, sinE, cosE);
-        eCosE = eCosW * cosE + eSinW * sinE;
-        eSinE = eCosW * sinE - eSinW * cosE;
-        const float f = u - epw + eSinE;
-        if (std::fabs(f) < 1.0e-6f) break;
-        const float fdot = 1.0f - eCosE;
-        float d = f / fdot;
-        if (i == 0) d = d > limit ? limit : (d < -limit ? -limit : d);
-        else d = f / (fdot + 0.5f * eSinE * d);
-        epw += d;
-    }
-    // Short-period periodics.
-    const float temp21 = 1.0f - elsq;
-    const float pl = a * temp21;
-    if (!(pl >= 0.0f)) return false;
-    const float r = a * (1.0f - eCosE);
-    const float invR = 1.0f / r;
-    const float aOverR = a * invR;
-    const float betal = sqrtf(temp21);
-    const float temp33 = 1.0f / (1.0f + betal);
-    const float cosU = aOverR * (cosE - eCosW + eSinW * eSinE * temp33);
-    const float sinU = aOverR * (sinE - eSinW - eCosW * eSinE * temp33);
-    const float sin2u = 2.0f * sinU * cosU;
-    const float cos2u = 2.0f * cosU * cosU - 1.0f;
-    const float invPl = 1.0f / pl;
-    const float ck2p = kCk2F * invPl;
-    const float ck2p2 = ck2p * invPl;
-    const float rk = r * (1.0f - 1.5f * ck2p2 * betal * x3thm1_) + 0.5f * ck2p * sinSqI_ * cos2u;
-    const float delta = -0.25f * ck2p2 * x7thm1_ * sin2u;
-    const float raanK = raan + 1.5f * ck2p2 * cosI0_ * sin2u;
-    const float incK = inc_ + 1.5f * ck2p2 * cosI0_ * sinI0_ * cos2u;
-    // Orientation and position.
-    float sinD, cosD;
-    fastSinCos(delta, sinD, cosD);
-    const float sinUk = sinU * cosD + cosU * sinD;
-    const float cosUk = cosU * cosD - sinU * sinD;
-    float sinIk, cosIk;
-    fastSinCos(incK, sinIk, cosIk);
-    float sinNk, cosNk;
-    fastSinCos(raanK, sinNk, cosNk);
-    const float xmx = -sinNk * cosIk, xmy = cosNk * cosIk;
-    const float ux = xmx * sinUk + cosNk * cosUk;
-    const float uy = xmy * sinUk + sinNk * cosUk;
-    const float uz = sinIk * sinUk;
-    if (!(rk >= 1.0f)) return false;  // decayed
-    const float k = rk * kXkmperF;
-    out = {k * ux, k * uy, k * uz};
-    (void)sqrtA;
-    return true;
+#ifdef ASTRO_ASM
+    if (useAsm) return astro_propagate_f(&k_, dt, &out.x) != 0;
+#endif
+    return positionFromC(dt, out);
 }
 
 FastSky::FastSky(const Observer& o, double jd0) : jd0_(jd0) {
-    gmst0_ = static_cast<float>(gmst(jd0));
     const Vec3 p = observerEcef(o);
-    obs_ = {static_cast<float>(p.x), static_cast<float>(p.y), static_cast<float>(p.z)};
-    sinLat_ = static_cast<float>(std::sin(o.latDeg * kDeg));
-    cosLat_ = static_cast<float>(std::cos(o.latDeg * kDeg));
-    sinLon_ = static_cast<float>(std::sin(o.lonDeg * kDeg));
-    cosLon_ = static_cast<float>(std::cos(o.lonDeg * kDeg));
+    const double sLat = std::sin(o.latDeg * kDeg), cLat = std::cos(o.latDeg * kDeg);
+    const double sLon = std::sin(o.lonDeg * kDeg), cLon = std::cos(o.lonDeg * kDeg);
+    auto f = [](double x) { return static_cast<float>(x); };
+    k_.gmst0 = f(gmst(jd0));
+    k_.rot = f(kEarthRotation);
+    k_.nObsX = f(-p.x);
+    k_.nObsY = f(-p.y);
+    k_.nObsZ = f(-p.z);
+    k_.e0 = f(-sLon);
+    k_.e1 = f(cLon);
+    k_.n0 = f(-sLat * cLon);
+    k_.n1 = f(-sLat * sLon);
+    k_.n2 = f(cLat);
+    k_.u0 = f(cLat * cLon);
+    k_.u1 = f(cLat * sLon);
+    k_.u2 = f(sLat);
 }
 
 void FastSky::topocentric(const Vec3f& r, float seconds, float& e, float& n, float& u) const {
     // The Earth turns at the sidereal rate from GMST at jd0 (within a few days, the rate's own
     // drift is microseconds).
-    const float g = fmodf(gmst0_ + static_cast<float>(kEarthRotation) * seconds, kTwoPiF);
+    const FastSkyConsts& k = k_;
     float c, s;
-    fastSinCos(g, s, c);
-    const float x = c * r.x + s * r.y - obs_.x;
-    const float y = -s * r.x + c * r.y - obs_.y;
-    const float z = r.z - obs_.z;
-    e = -sinLon_ * x + cosLon_ * y;
-    n = -sinLat_ * cosLon_ * x - sinLat_ * sinLon_ * y + cosLat_ * z;
-    u = cosLat_ * cosLon_ * x + cosLat_ * sinLon_ * y + sinLat_ * z;
+    fastSinCos(wrapTwoPi(fmaF(k.rot, seconds, k.gmst0)), s, c);
+    const float x = fmaF(c, r.x, fmaF(s, r.y, k.nObsX));
+    const float y = fmaF(c, r.y, fmaF(-s, r.x, k.nObsY));
+    const float z = r.z + k.nObsZ;
+    e = fmaF(k.e1, y, k.e0 * x);
+    n = fmaF(k.n2, z, fmaF(k.n1, y, k.n0 * x));
+    u = fmaF(k.u2, z, fmaF(k.u1, y, k.u0 * x));
+}
+
+float FastSky::elevationC(const Vec3f& r, float seconds, float* rangeKm) const {
+    float e, n, u;
+    topocentric(r, seconds, e, n, u);
+    const float range = __builtin_sqrtf(fmaF(e, e, fmaF(n, n, u * u)));
+    if (rangeKm) *rangeKm = range;
+    return fastAsin(u / range) * kRadToDegF;
 }
 
 float FastSky::elevation(const Vec3f& r, float seconds, float* rangeKm) const {
-    float e, n, u;
-    topocentric(r, seconds, e, n, u);
-    const float range = sqrtf(e * e + n * n + u * u);
-    if (rangeKm) *rangeKm = range;
-    return asinf(u / range) * static_cast<float>(1.0 / kDeg);
+#ifdef ASTRO_ASM
+    if (useAsm) return astro_elevation_f(&k_, &r.x, seconds, rangeKm);
+#endif
+    return elevationC(r, seconds, rangeKm);
 }
 
 void FastSky::lookAt(const Vec3f& r, float seconds, float& azDeg, float& elDeg, float& rangeKm) const {
+    // The same sums as elevation() (so the two agree to the bit), and the azimuth.
     float e, n, u;
     topocentric(r, seconds, e, n, u);
-    rangeKm = sqrtf(e * e + n * n + u * u);
-    elDeg = asinf(u / rangeKm) * static_cast<float>(1.0 / kDeg);
-    float az = atan2f(e, n) * static_cast<float>(1.0 / kDeg);
+    rangeKm = __builtin_sqrtf(fmaF(e, e, fmaF(n, n, u * u)));
+    elDeg = fastAsin(u / rangeKm) * kRadToDegF;
+    float az = atan2f(e, n) * kRadToDegF;
     azDeg = az < 0 ? az + 360.0f : az;
 }
 
 Vec3f FastSky::observerTeme(float seconds) const {
-    const float g = fmodf(gmst0_ + static_cast<float>(kEarthRotation) * seconds, kTwoPiF);
+    const FastSkyConsts& k = k_;
     float c, s;
-    fastSinCos(g, s, c);
-    return {c * obs_.x - s * obs_.y, s * obs_.x + c * obs_.y, obs_.z};
+    fastSinCos(wrapTwoPi(fmaF(k.rot, seconds, k.gmst0)), s, c);
+    // The observer is minus nObs.
+    return {fmaF(-c, k.nObsX, s * k.nObsY), fmaF(-s, k.nObsX, -(c * k.nObsY)), -k.nObsZ};
 }
 
 }  // namespace astro

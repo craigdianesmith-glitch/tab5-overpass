@@ -11,6 +11,7 @@
 
 #include "../support/vallado.h"
 #include "astro.h"
+#include "fast_math.h"
 #include "fast_orbit.h"
 #include "passes.h"
 #include "satellite.h"
@@ -215,6 +216,44 @@ static void fast_orbit_matches_sgp4() {
     TEST_ASSERT_TRUE_MESSAGE(worstEl < 0.01, msg);
 }
 
+static void fast_math_accuracy() {
+    // The float sine, cosine and arcsine the search uses (fast_math.h, and the Tab5's
+    // assembly, which is them bit for bit): sin and cos within 1e-7 over a thousand radians
+    // either way (9.3e-8 measured), asin within 2e-7 rad (1.7e-7, 2.4 ulp) over [-1, 1], its
+    // ends exact and a rounding past them pi/2, and the wrap into [0, 2 pi) fmodf's exactly
+    // (for angles that aren't negative, bar the very edge).
+    double worstSc = 0, worstAsin = 0;
+    uint32_t seed = 12345;
+    auto next = [&]() {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        return (seed >> 8) * (1.0 / 16777216.0);
+    };
+    for (int i = 0; i < 200000; ++i) {
+        const float x = static_cast<float>((next() - 0.5) * (i % 2 ? 2000.0 : 20.0));
+        float s, c;
+        fastSinCos(x, s, c);
+        worstSc = std::max(worstSc, std::max(std::fabs(s - std::sin(double(x))), std::fabs(c - std::cos(double(x)))));
+        const float a = static_cast<float>(next() * 2.0 - 1.0);
+        worstAsin = std::max(worstAsin, std::fabs(fastAsin(a) - std::asin(double(a))));
+        const float w = static_cast<float>(next() * 500.0 - 20.0);
+        const float wr = wrapTwoPi(w);
+        TEST_ASSERT_TRUE(wr > -1e-6f && wr < kTwoPiF + 1e-6f);
+        if (w >= 0 && wr >= 0 && wr < kTwoPiF) TEST_ASSERT_TRUE(std::fmod(w, kTwoPiF) == wr);
+        else if (wr >= 0 && wr < kTwoPiF) TEST_ASSERT_FLOAT_WITHIN(1e-6f, std::fmod(w, kTwoPiF) + kTwoPiF, wr);
+    }
+    char msg[80];
+    std::snprintf(msg, sizeof msg, "sin/cos %.3g, asin %.3g", worstSc, worstAsin);
+    TEST_ASSERT_TRUE_MESSAGE(worstSc < 1.0e-7, msg);
+    TEST_ASSERT_TRUE_MESSAGE(worstAsin < 2.0e-7, msg);
+    const float pio2 = static_cast<float>(kPi / 2);
+    TEST_ASSERT_EQUAL_FLOAT(pio2, fastAsin(1.0f));
+    TEST_ASSERT_EQUAL_FLOAT(-pio2, fastAsin(-1.0f));
+    TEST_ASSERT_EQUAL_FLOAT(pio2, fastAsin(std::nextafter(1.0f, 2.0f)));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, fastAsin(0.0f));
+}
+
 static void bad_csv_is_refused() {
     std::string why;
     TEST_ASSERT_NULL(Satellite::fromCsv("not,a,satellite", &why).get());
@@ -322,6 +361,7 @@ int main(int, char**) {
     RUN_TEST(magnitude_formula);
     RUN_TEST(passes_match_skyfield);
     RUN_TEST(fast_orbit_matches_sgp4);
+    RUN_TEST(fast_math_accuracy);
     RUN_TEST(bad_csv_is_refused);
     RUN_TEST(moon_matches_meeus);
     RUN_TEST(sky_limits);

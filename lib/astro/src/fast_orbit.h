@@ -7,7 +7,13 @@
 // wrapped before they become float. Initialised from the double model's own constants, so it
 // starts where SGP4 does. Deep-space orbits (225 minutes or more) aren't covered: they keep
 // the double model.
+//
+// On the Tab5 (-DASTRO_ASM) positionFrom() and FastSky::elevation() run as RV32 assembly
+// (fast_orbit_p4.S) that does the C's operations exactly, so its results are the C's bit for
+// bit (tools/astro_asm_check); astro::useAsm = false switches to the C at run time.
 #pragma once
+
+#include <cstdint>
 
 #include "astro.h"
 
@@ -16,6 +22,36 @@ namespace astro {
 struct Vec3f {
     float x = 0, y = 0, z = 0;
 };
+
+// Everything positionFrom() reads, in float, after startAt(): shared with the assembly, whose
+// offsets (fast_orbit_p4.S, FO_*) follow this order - the static_asserts in fast_orbit.cpp
+// keep the two together.
+struct FastOrbitConsts {
+    float ts0, twoTs0;                   // startAt()'s minutes from the epoch, and twice them
+    float startM, startW, startRaan;     // the angles there, wrapped
+    float mDot, wDot, raanDot, raanDrag; // their rates (per minute), the node's drag term
+    float c1, d2, d3, d4;                // the semi-major axis's drag (d* zero for the simple model)
+    float bstarC4;                       // B* C4
+    float t2, t3, t4, t5;                // the mean longitude's drag (t3-t5 zero for the simple model)
+    float a0, e0, n0;                    // recovered semi-major axis, eccentricity, mean motion
+    float eta, omgCoef, xmCoef, negDelM0, bstarC5, sinM0;  // the full model's terms
+    float xlCoef, ayCoef, inc;
+    float x3thm1x15, sinSqIx05, x7thm1xm025, cosI0x15, cosSinI0x15;  // 1.5 (3 cos^2 i - 1), ...
+    int32_t simple;                      // the simple model (perigee under 220 km)
+};
+
+// The observer and the Earth's turning, for FastSky::elevation(); shared with the assembly
+// (FS_* offsets) as FastOrbitConsts is.
+struct FastSkyConsts {
+    float gmst0, rot;                    // GMST at jd0 (rad) and the Earth's rate (rad/s)
+    float nObsX, nObsY, nObsZ;           // minus the observer's ECEF position (km)
+    float e0, e1;                        // ECEF to east, north, up (east has no z)
+    float n0, n1, n2;
+    float u0, u1, u2;
+};
+
+// Assembly on, where it's built (-DASTRO_ASM, the Tab5): false for the C.
+extern bool useAsm;
 
 class Satellite;
 
@@ -31,22 +67,22 @@ public:
     // For a search: fixes a start (minutes from the epoch) once, in double, so that each
     // position after it is float throughout (no double arithmetic per call: 2.5 us for each
     // double operation on the Tab5). `dt` is minutes from that start, within a few days.
+    // `r` is left as it was when this returns false.
     void startAt(double tsince0);
     bool positionFrom(float dt, Vec3f& r) const;
+    // The C, whatever useAsm says (for the checks).
+    bool positionFromC(float dt, Vec3f& r) const;
+
+    const FastOrbitConsts& consts() const { return k_; }
+    // For the checks: constants made elsewhere (positionFrom only).
+    void setConsts(const FastOrbitConsts& k) { k_ = k; }
 
 private:
-    bool propagate(float ts, float mSec, float w, float raan, Vec3f& out) const;
-    // startAt()'s fixed start and its angles, wrapped.
+    // startAt()'s fixed start, in double.
     double startTs_ = 0;
-    float startM_ = 0, startW_ = 0, startRaan_ = 0;
-    // The near-Earth model's elements and constants, as lib/sgp4's SGP4::NearEarthModel.
-    double m0_ = 0, w0_ = 0, raan0_ = 0, mDot_ = 0, wDot_ = 0, raanDot_ = 0, n0_ = 0;
-    float inc_ = 0, e0_ = 0, bstar_ = 0, a0_ = 0;
-    bool simple_ = true;
-    float cosI0_ = 0, sinI0_ = 0, eta_ = 0, t2_ = 0, sinSqI_ = 0, x3thm1_ = 0, x7thm1_ = 0, ayCoef_ = 0,
-          xlCoef_ = 0, raanDrag_ = 0, c1_ = 0, c4_ = 0;
-    float c5_ = 0, omgCoef_ = 0, xmCoef_ = 0, delM0_ = 0, sinM0_ = 0, d2_ = 0, d3_ = 0, d4_ = 0, t3_ = 0, t4_ = 0,
-          t5_ = 0;
+    // The near-Earth model's elements and rates, as lib/sgp4's SGP4::NearEarthModel.
+    double m0_ = 0, w0_ = 0, raan0_ = 0, mDot_ = 0, wDot_ = 0, raanDot_ = 0;
+    FastOrbitConsts k_{};
 };
 
 // The observer and the Earth's turning, worked out once for a search starting at jd0, so each
@@ -54,20 +90,30 @@ private:
 class FastSky {
 public:
     FastSky(const Observer& o, double jd0);
+    // For the checks: constants made elsewhere (elevation only).
+    explicit FastSky(const FastSkyConsts& k) : jd0_(0), k_(k) {}
     double jd0() const { return jd0_; }
     // Elevation (degrees) and range (km) of a TEME position at `seconds` after jd0.
     float elevation(const Vec3f& rTeme, float seconds, float* rangeKm = nullptr) const;
+    // The C, whatever useAsm says (for the checks).
+    float elevationC(const Vec3f& rTeme, float seconds, float* rangeKm = nullptr) const;
     // Azimuth (degrees from north, clockwise) too.
     void lookAt(const Vec3f& rTeme, float seconds, float& azDeg, float& elDeg, float& rangeKm) const;
     // The observer's TEME position at `seconds` (km).
     Vec3f observerTeme(float seconds) const;
 
+    const FastSkyConsts& consts() const { return k_; }
+
 private:
     void topocentric(const Vec3f& rTeme, float seconds, float& e, float& n, float& u) const;
     double jd0_;
-    float gmst0_;
-    Vec3f obs_;  // ECEF, km
-    float sinLat_, cosLat_, sinLon_, cosLon_;
+    FastSkyConsts k_;
 };
 
 }  // namespace astro
+
+// The assembly (fast_orbit_p4.S), built with -DASTRO_ASM on RV32: positionFrom() and
+// elevation() exactly. astro_propagate_f returns 1 with out[] set, or 0 with out[] untouched;
+// `range` may be null.
+extern "C" int astro_propagate_f(const astro::FastOrbitConsts* k, float dt, float out[3]);
+extern "C" float astro_elevation_f(const astro::FastSkyConsts* k, const float r[3], float seconds, float* range);
