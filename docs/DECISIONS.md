@@ -124,3 +124,18 @@ simpler option, note it here, carry on).
   frame, not interpolated: the ground track sits on a fixed time grid and only its new end
   points are computed (one SGP4 call per 31 s of simulated time for the ISS, so two a second
   at 60x), so a rebuild is one SGP4 call for the satellite plus the Sun.
+
+## 2026-11-27: The globe's pixel blends in PIE assembly (-DGLOBE_PIE)
+- On the Tab5, expandRow565 (the block blend, dither and RGB565 pack) and lerpColumns are PIE
+  assembly (lib/globe/src/globe_kernels_pie.S), four blocks of 32-bit lanes at a time; the C
+  stays as their twin (expandRow565C, lerpColumnsC) and is what the host and the native tests
+  run. The assembly is the C's sums exactly - 32-bit lanes, arithmetic shifts and masks, no lane
+  that overflows where the C's ints don't - so its output is the C's bit for bit for every
+  input, not just the renderer's, and it leans on none of the PIE manual's open questions.
+- tools/globe_pie_check/run.sh checks it on the PC under qemu with the P4's PIE (rows of every
+  width, odd starts, both block sizes and byte orders, extreme values; whole frames of both
+  views), and COUNT=1 counts instructions: the satellite's view's Earth 19.0M -> 11.2M a frame,
+  the view from outside 28.0M -> 15.8M.
+- The assembly needs 16-byte aligned frame rows (the C does the blocks before the first aligned
+  one, and every row of a frame that never is); the Tab5's frames are 64-byte aligned.
+  globe::kernels::usePie = false switches to the C at run time.
