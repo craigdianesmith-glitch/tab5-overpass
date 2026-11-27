@@ -22,6 +22,7 @@
 #include "overpass_config.h"
 #include "screen.h"
 #include "ui/DetailScreen.h"
+#include "ui/GlobeScreen.h"
 #include "ui/PassListScreen.h"
 #include "ui/SearchScreen.h"
 #include "ui/Theme.h"
@@ -120,20 +121,11 @@ void openDetail(uint32_t norad) {
     }
 }
 
-// The satellite's view (the globe, DESIGN.md 7.4): a holding screen until the renderer is in.
+// The satellite's view and the view from outside (the globe, DESIGN.md 7.4).
 void openView() {
-    g_screen = Screen::VIEW;
-    auto &c = screen::canvas();
-    screen::clear(theme::BG);
-    ui::drawTitle("Satellite's view");
-    ui::drawBackButton();
-    c.setFont(&fonts::Font0);
-    c.setTextSize(3);
-    c.setTextDatum(MC_DATUM);
-    c.setTextColor(theme::DIM);
-    c.drawString("The view from the satellite is being built.", 640, 360);
-    screen::markAllDirty();
-    screen::flush();
+    if (globeEnter(detailNorad())) {
+        g_screen = Screen::VIEW;
+    }
 }
 
 void openLocation() {
@@ -358,7 +350,8 @@ void loop() {
         break;
 
     case Screen::VIEW:
-        if (clicked && ui::hitBack(tx, ty)) {
+        if (globeLoop() == GlobeAction::BACK) {
+            globeLeave();
             openDetail(detailNorad());
         }
         break;

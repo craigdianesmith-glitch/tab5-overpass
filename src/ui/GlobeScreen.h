@@ -1,0 +1,15 @@
+// The satellite's view and the view from outside (DESIGN.md 7.4, 7.4a; lib/globe): the Earth
+// as the satellite sees it, pannable by a drag and pulled back by a pinch, or the satellite
+// seen from just behind it with the Earth turning beneath; time live, 10x or 60x (a 90-minute
+// orbit in 90 s). The Earth is shaded on both cores (core 0 the lower half).
+#pragma once
+
+#include <stdint.h>
+
+enum class GlobeAction { NONE, BACK };
+
+// False if the satellite isn't in the cached elements.
+bool globeEnter(uint32_t norad);
+// Every loop while the screen is up: reads the touch itself (drag, pinch, buttons) and draws.
+GlobeAction globeLoop();
+void globeLeave();
