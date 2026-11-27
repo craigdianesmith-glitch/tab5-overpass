@@ -134,7 +134,7 @@ void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* outR, i
     }
 }
 
-void lerpColumns(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out) {
+void lerpColumnsC(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out) {
     for (int i = 0; i < n; ++i) out[i] = ((int32_t)top[i] << 8) + (bot[i] - top[i]) * fy;
 }
 
@@ -172,13 +172,95 @@ void expand(const int32_t* cr, const int32_t* cg, const int32_t* cb, int bxa, in
 }
 }  // namespace
 
-void expandRow565(const int32_t* r, const int32_t* g, const int32_t* b, int S, int bxa, int bxb, int width,
-                  const int32_t th[8], bool swap, uint16_t* row) {
+void expandRow565C(const int32_t* r, const int32_t* g, const int32_t* b, int S, int bxa, int bxb, int width,
+                   const int32_t th[8], bool swap, uint16_t* row) {
     if (S == 2)
         swap ? expand<2, true>(r, g, b, bxa, bxb, width, th, row) : expand<2, false>(r, g, b, bxa, bxb, width, th, row);
     else
         swap ? expand<4, true>(r, g, b, bxa, bxb, width, th, row) : expand<4, false>(r, g, b, bxa, bxb, width, th, row);
 }
+
+bool usePie = true;
+
+#if defined(GLOBE_PIE)
+}  // namespace kernels
+}  // namespace globe
+// globe_kernels_pie.S
+extern "C" {
+void globe_expand4_pie(const int32_t* r, const int32_t* g, const int32_t* b, int quads, const int32_t* tab,
+                       uint16_t* out, int swap);
+void globe_expand2_pie(const int32_t* r, const int32_t* g, const int32_t* b, int quads, const int32_t* tab,
+                       uint16_t* out, int swap);
+void globe_lerp8_pie(const int16_t* top, const int16_t* bot, int fy, int octs, int32_t* out);
+}
+namespace globe {
+namespace kernels {
+
+// The assembly takes the columns from 16-byte aligned stores onward, eight at a time; the C
+// does the few either side. The columns are independent, so the split changes nothing.
+void lerpColumns(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out) {
+    if (usePie && fy >= 0 && fy <= 256 && ((uintptr_t)out & 3) == 0 && n >= 11) {
+        const int head = (int)(((16 - ((uintptr_t)out & 15)) & 15) >> 2);
+        const int octs = (n - head) >> 3;
+        lerpColumnsC(top, bot, fy, head, out);
+        globe_lerp8_pie(top + head, bot + head, fy, octs, out + head);
+        const int done = head + 8 * octs;
+        lerpColumnsC(top + done, bot + done, fy, n - done, out + done);
+        return;
+    }
+    lerpColumnsC(top, bot, fy, n, out);
+}
+
+// The assembly does four whole blocks a turn from the first block whose pixels start 16-byte
+// aligned; the C the blocks before it, after the last four, and the one cut by the frame's
+// edge. Blocks are independent, so this is the C's row exactly.
+void expandRow565(const int32_t* r, const int32_t* g, const int32_t* b, int S, int bxa, int bxb, int width,
+                  const int32_t th[8], bool swap, uint16_t* row) {
+    if (usePie && (S == 4 || S == 2) && ((uintptr_t)r & 3) == 0 && ((uintptr_t)g & 3) == 0 &&
+        ((uintptr_t)b & 3) == 0) {
+        const int whole = std::min(bxb, width / S);  // blocks wholly inside the row
+        const unsigned mis = (unsigned)((uintptr_t)(row + bxa * S) & 15), bytes = 2u * S;  // per block
+        if (whole - bxa >= 4 && mis % bytes == 0) {
+            const int b0 = bxa + (int)(((16 - mis) & 15) / bytes);
+            const int quads = (whole - b0) >> 2;
+            if (quads > 0) {
+                // The dither and the masks, as globe_kernels_pie.S lays them out.
+                alignas(16) int32_t tab[28];
+                int nt;
+                if (S == 4) {
+                    for (int k = 0; k < 4; ++k)
+                        for (int j = 0; j < 4; ++j) tab[4 * k + j] = th[k];  // x & 3 = k
+                    nt = 16;
+                } else {
+                    for (int k = 0; k < 2; ++k)
+                        for (int j = 0; j < 4; ++j) tab[4 * k + j] = th[(2 * ((b0 + j) & 1) + k) & 3];
+                    nt = 8;
+                }
+                for (int j = 0; j < 4; ++j) {
+                    tab[nt + j] = 0xF800;
+                    tab[nt + 4 + j] = 0x07E0;
+                    tab[nt + 8 + j] = 0x00030003;
+                }
+                const int b1 = b0 + 4 * quads;
+                expandRow565C(r, g, b, S, bxa, b0, width, th, swap, row);
+                (S == 4 ? globe_expand4_pie : globe_expand2_pie)(r + b0, g + b0, b + b0, quads, tab, row + b0 * S,
+                                                                  swap ? 1 : 0);
+                expandRow565C(r, g, b, S, b1, bxb, width, th, swap, row);
+                return;
+            }
+        }
+    }
+    expandRow565C(r, g, b, S, bxa, bxb, width, th, swap, row);
+}
+#else
+void lerpColumns(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out) {
+    lerpColumnsC(top, bot, fy, n, out);
+}
+void expandRow565(const int32_t* r, const int32_t* g, const int32_t* b, int S, int bxa, int bxb, int width,
+                  const int32_t th[8], bool swap, uint16_t* row) {
+    expandRow565C(r, g, b, S, bxa, bxb, width, th, swap, row);
+}
+#endif
 
 void fill565(uint16_t* p, int n, uint16_t v) {
     if (n <= 0) return;

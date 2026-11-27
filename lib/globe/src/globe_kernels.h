@@ -57,6 +57,17 @@ void lerpColumns(const int16_t* top, const int16_t* bot, int fy, int n, int32_t*
 void expandRow565(const int32_t* r, const int32_t* g, const int32_t* b, int S, int bxa, int bxb, int width,
                   const int32_t th[8], bool swap, uint16_t* row);
 
+// The C versions of the two above, always: on the P4 with -DGLOBE_PIE the two above are PIE
+// assembly (globe_kernels_pie.S) wherever the alignment allows, and these are the reference it
+// is checked against (tools/globe_pie_check); elsewhere the two above are these.
+void lerpColumnsC(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out);
+void expandRow565C(const int32_t* r, const int32_t* g, const int32_t* b, int S, int bxa, int bxb, int width,
+                   const int32_t th[8], bool swap, uint16_t* row);
+
+// With -DGLOBE_PIE: false sends lerpColumns and expandRow565 to the C (a switch for checking
+// the device's output; on by default). Without GLOBE_PIE it changes nothing.
+extern bool usePie;
+
 // n pixels of v (already in the frame's byte order), two at a time where aligned.
 void fill565(uint16_t* dst, int n, uint16_t v);
 
