@@ -74,10 +74,10 @@ Vec3f domeUnproject(const Dome& d, float x, float y);
 float domeAngleTowards(const Dome& d, Vec3f from, Vec3f to);
 
 // --- Stars ----------------------------------------------------------------------------------
-// The compiled-in catalogue (stars.inc, written by tools/gen_stars.py), brightest first, so
-// the stars brighter than a magnitude are a prefix of the table. See docs/LICENSES.md "Sky":
-// until a catalogue with a licence fit for a commercial app is chosen the table is EMPTY
-// (starCount() is 0) and everything below works on no stars.
+// The compiled-in catalogue (stars.inc, written by tools/gen_stars.py): the SAO Star Catalog
+// (public domain, docs/LICENSES.md "Sky") to V 6.0, 5,054 stars, brightest first, so the stars
+// brighter than a magnitude are a prefix of the table. V is to 0.1 mag; B-V comes from the
+// spectral type (a tint, not a measurement). Everything below also works on an empty table.
 struct StarRecord {
     int16_t x, y, z;  // J2000 unit vector * 32767
     int8_t mag20;     // V magnitude * 20 (0.05 mag steps, -6.4 to 6.35)

@@ -11,9 +11,9 @@
 // 30 and 60 degree rings, constellation lines (as great circles, cut at the horizon) with the
 // best-known constellations' abbreviations, the stars (size and colour from V and B-V) with the
 // brightest named, the Moon with its phase turned towards the Sun, the planets labelled, and
-// N/E/S/W. While lib/sky has no star catalogue (docs/LICENSES.md "Sky") the line stars are drawn
-// as plain dots instead; -DSKY_STARS_INC='"FILE"' compiles in a table from tools/gen_stars.py --out
-// for a private look.
+// N/E/S/W. With an empty star table (tools/gen_stars.py --empty) the line stars are drawn as
+// plain dots instead; -DSKY_STARS_INC='"FILE"' compiles in another table from tools/gen_stars.py
+// --out, to compare.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -428,7 +428,7 @@ int main(int argc, char** argv) {
     text(cv, 8, 8, title, 0xdfe8f2, 1);
     std::snprintf(title, sizeof title, "%.4f, %.4f  SUN %.1f", obs.latDeg, obs.lonDeg, sunAlt);
     text(cv, 8, 18, title, 0x9fb4c4, 1);
-    if (nStars == 0) text(cv, 8, size - 14, "NO STAR CATALOGUE: LINE STARS ONLY", 0x9fb4c4, 1);
+    if (nStars == 0) text(cv, 8, size - 14, "NO STAR TABLE: LINE STARS ONLY", 0x9fb4c4, 1);
 
     if (!writePng(out, cv)) {
         std::fprintf(stderr, "cannot write %s\n", out);

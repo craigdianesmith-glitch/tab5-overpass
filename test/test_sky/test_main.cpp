@@ -2,8 +2,8 @@
 //   ~/.platformio/penv/bin/pio test -e native
 // Precession against Meeus, the horizon frame (the pole's altitude is the latitude), the dome's
 // projection and orientation, the planets and their magnitudes against JPL Horizons, the Moon
-// from Glasgow against Horizons, the constellation lines, the star table (when there is one:
-// see docs/LICENSES.md "Sky") and the flash budget.
+// from Glasgow against Horizons, the constellation lines, the star table (the SAO catalogue:
+// positions, magnitudes, names, colours) and the flash budget.
 #include <unity.h>
 
 #include <cmath>
@@ -326,12 +326,13 @@ static int findStar(const char* name) {
 }
 
 void named_stars_at_their_j2000_positions() {
-    if (sky::starCount() == 0) TEST_IGNORE_MESSAGE("no star catalogue compiled in yet (docs/LICENSES.md, Sky)");
+    if (sky::starCount() == 0) TEST_IGNORE_MESSAGE("empty star table");
     struct Known {
         const char* name;
         double raH, decD, mag;
     };
-    // J2000 positions and V (SIMBAD values, rounded).
+    // J2000 positions and V (SIMBAD values, rounded). The catalogue's V is to 0.1 mag on the
+    // older Harvard scale (Sirius -1.6, Polaris 2.1), hence 0.15.
     const Known known[] = {{"Sirius", 6 + 45 / 60.0 + 8.92 / 3600.0, -(16 + 42 / 60.0 + 58.0 / 3600.0), -1.46},
                            {"Vega", 18 + 36 / 60.0 + 56.34 / 3600.0, 38 + 47 / 60.0 + 1.3 / 3600.0, 0.03},
                            {"Polaris", 2 + 31 / 60.0 + 49.09 / 3600.0, 89 + 15 / 60.0 + 50.8 / 3600.0, 1.98}};
@@ -341,18 +342,25 @@ void named_stars_at_their_j2000_positions() {
         double ra, dec;
         sky::toRaDec(sky::starDirJ2000(i), ra, dec);
         TEST_ASSERT_TRUE_MESSAGE(sepArcmin(ra, dec, k.raH * 15.0, k.decD) < 0.5, k.name);
-        TEST_ASSERT_FLOAT_WITHIN(0.06f, k.mag, sky::starMag(i));
+        TEST_ASSERT_FLOAT_WITHIN(0.15f, k.mag, sky::starMag(i));
     }
     TEST_ASSERT_EQUAL(0, findStar("Sirius"));  // the brightest first
     for (int i = 1; i < sky::starCount(); ++i) TEST_ASSERT_TRUE(sky::starMag(i) >= sky::starMag(i - 1));
     TEST_ASSERT_EQUAL(sky::starCount(), sky::starsBrighterThan(99));
     const int n4 = sky::starsBrighterThan(4.0f);
     TEST_ASSERT_TRUE(n4 > 400 && n4 < 600);
+    // Colours: Betelgeuse and Antares red, Rigel and Spica blue-white.
+    TEST_ASSERT_TRUE(sky::starBV(findStar("Betelgeuse")) > 1.3f);
+    TEST_ASSERT_TRUE(sky::starBV(findStar("Antares")) > 1.3f);
+    TEST_ASSERT_TRUE(sky::starBV(findStar("Rigel")) < 0.1f);
+    TEST_ASSERT_TRUE(sky::starBV(findStar("Spica")) < 0.0f);
+    // The Sun-like and known: Capella yellowish, Vega white.
+    TEST_ASSERT_FLOAT_WITHIN(0.15f, 0.0f, sky::starBV(findStar("Vega")));
     TEST_ASSERT_TRUE(sky::starMag(n4 - 1) <= 4.0f && sky::starMag(n4) > 4.0f);
 }
 
 void stars_to_frame_matches_one_by_one() {
-    if (sky::starCount() == 0) TEST_IGNORE_MESSAGE("no star catalogue compiled in yet (docs/LICENSES.md, Sky)");
+    if (sky::starCount() == 0) TEST_IGNORE_MESSAGE("empty star table");
     const sky::Mat3f m = sky::j2000ToHorizon(2461373.25, kGlasgow);
     static sky::Vec3f out[16];
     sky::starsToFrame(m, 16, out);
