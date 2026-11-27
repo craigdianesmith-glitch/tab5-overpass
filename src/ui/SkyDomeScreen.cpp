@@ -624,10 +624,17 @@ void redraw() {
     screen::flush();
     const uint32_t t4 = micros();
     g->lastDrawMs = millis();
-    static uint32_t frames = 0;
-    if (frames++ % 50 == 0)
-        Serial.printf("[dome] planets+moon %u us, dome %u us, panel %u us, push %u us\n", (unsigned)(t1 - t0),
-                      (unsigned)(t2 - t1), (unsigned)(t3 - t2), (unsigned)(t4 - t3));
+    // Means over 50 frames: the bodies, the dome, the panel, the push, the whole frame.
+    static uint32_t n = 0, sum[5] = {0};
+    const uint32_t d[5] = {t1 - t0, t2 - t1, t3 - t2, t4 - t3, t4 - t0};
+    for (int k = 0; k < 5; ++k) sum[k] += d[k];
+    if (++n == 50) {
+        Serial.printf("[dome] 50-frame means: bodies %u us, dome %u us, panel %u us, push %u us, frame %u us\n",
+                      (unsigned)(sum[0] / n), (unsigned)(sum[1] / n), (unsigned)(sum[2] / n), (unsigned)(sum[3] / n),
+                      (unsigned)(sum[4] / n));
+        n = 0;
+        for (auto &v : sum) v = 0;
+    }
 }
 
 void setTimeFromScrub(int x) {
