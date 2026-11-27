@@ -1,0 +1,342 @@
+// The globe's PIE assembly (lib/globe/src/globe_kernels_pie.S) against its C twins, bit for
+// bit, under qemu with the P4's PIE (see run.sh). Built for RV32 with -DGLOBE_PIE, so
+// expandRow565 and lerpColumns are the device's dispatch - assembly wherever the alignment
+// allows, the C round it - and expandRow565C and lerpColumnsC are the reference.
+//
+//   check rows [seed [reps]]  random rows (reps per width, 24 by default): every width 0..1280, both S, both byte orders, odd
+//                           starts and alignments, values from real to extreme
+//   check lerp [seed]       lerpColumns likewise
+//   check frames            whole frames of both views, PIE on and off
+//   check bench WHAT REPS PIE   for instruction counts (run.sh COUNT=1): WHAT is expand4,
+//                           expand2, lerp (a row), or sat, chase, sat2 (S = 2): the Earth of a
+//                           1280x720 frame; sat+, chase+, sat2+ the whole frame
+//
+// Exits 0 only if nothing differs.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+#include "globe.h"
+#include "globe_kernels.h"
+#include "globe_scene.h"
+#include "satellite.h"
+
+using namespace globe;
+using kernels::expandRow565;
+using kernels::expandRow565C;
+using kernels::lerpColumns;
+using kernels::lerpColumnsC;
+
+namespace {
+
+uint32_t g_seed = 1;
+uint32_t rnd() {  // xorshift32
+    g_seed ^= g_seed << 13;
+    g_seed ^= g_seed >> 17;
+    g_seed ^= g_seed << 5;
+    return g_seed;
+}
+int range(int lo, int hi) { return lo + (int)(rnd() % (uint32_t)(hi - lo + 1)); }  // [lo, hi]
+
+constexpr int kMaxW = 1280;
+constexpr int kCols = kMaxW / 2 + 2;
+constexpr int kGuard = 64;  // elements either side, so stray writes show and over-reads stay in
+
+// Column values for one channel. Modes: 0 the renderer's own (a lerp of grid values within
+// 0..max*64, the Bayer dither), 1 a lerp of any int16 values, 2 anything within +-2^29 (the
+// C's sums can't overflow), 3 the ends of those ranges and their neighbours.
+void fillColumns(int32_t* c, int n, int mode, int maxSteps) {
+    static const int32_t edge[] = {0, 1, -1, 2, -2, 7, 8, 16383, 16384, (1 << 19) - 1, 1 << 19, (1 << 20) - 1,
+                                   1 << 20, (1 << 29), -(1 << 29), (1 << 29) - 1, -(1 << 29) + 1, 1 << 28,
+                                   -(1 << 28), 32767 << 8, -32768 << 8, 65535 << 8, -65535 << 8};
+    std::vector<int16_t> top(n), bot(n);
+    switch (mode) {
+        case 0: {
+            const int fy = range(0, 256);
+            for (int i = 0; i < n; ++i) top[i] = (int16_t)range(0, maxSteps * 64), bot[i] = (int16_t)range(0, maxSteps * 64);
+            lerpColumnsC(top.data(), bot.data(), fy, n, c);
+            break;
+        }
+        case 1: {
+            const int fy = range(0, 256);
+            for (int i = 0; i < n; ++i) top[i] = (int16_t)rnd(), bot[i] = (int16_t)rnd();
+            lerpColumnsC(top.data(), bot.data(), fy, n, c);
+            break;
+        }
+        case 2:
+            for (int i = 0; i < n; ++i) c[i] = range(-(1 << 29), 1 << 29);
+            break;
+        default:
+            for (int i = 0; i < n; ++i)
+                c[i] = (rnd() & 3) ? edge[rnd() % (sizeof edge / sizeof edge[0])] : range(-(1 << 29), 1 << 29);
+            break;
+    }
+}
+
+// One row through both, every pixel of the buffer (and its guards) compared.
+struct RowCase {
+    int S, W, bxa, bxb, mode;
+    bool swap;
+    int colOff[3], rowOff;
+};
+
+long g_rows = 0, g_rowsAsm = 0, g_pixels = 0, g_pixelsAsm = 0, g_bad = 0;
+
+bool runRow(const RowCase& rc, bool bayer) {
+    alignas(16) static int32_t colBuf[3][kCols + 2 * kGuard];
+    alignas(16) static uint16_t refBuf[kMaxW + 2 * kGuard], pieBuf[kMaxW + 2 * kGuard];
+    int32_t* col[3];
+    const int blocks = (rc.W + rc.S - 1) / rc.S;
+    for (int c = 0; c < 3; ++c) {
+        for (int i = 0; i < kCols + 2 * kGuard; ++i) colBuf[c][i] = (int32_t)rnd();  // over-reads see junk
+        col[c] = colBuf[c] + kGuard + rc.colOff[c];
+        fillColumns(col[c], blocks + 1, rc.mode, c == 1 ? 63 : 31);
+    }
+    int32_t th[8];
+    for (int k = 0; k < 4; ++k) {
+        static const uint8_t bay[4] = {0, 8, 2, 10};
+        th[k] = bayer ? (((bay[k] + (int)(rnd() & 5)) & 15) << 10) + 8 : range(-(1 << 29), 1 << 29);
+        th[k + 4] = th[k];
+    }
+    for (int i = 0; i < kMaxW + 2 * kGuard; ++i) refBuf[i] = pieBuf[i] = (uint16_t)rnd();
+    uint16_t* ref = refBuf + kGuard + rc.rowOff;
+    uint16_t* pie = pieBuf + kGuard + rc.rowOff;
+    expandRow565C(col[0], col[1], col[2], rc.S, rc.bxa, rc.bxb, rc.W, th, rc.swap, ref);
+    expandRow565(col[0], col[1], col[2], rc.S, rc.bxa, rc.bxb, rc.W, th, rc.swap, pie);
+    // Did the assembly take part? (The dispatch's own test, repeated.)
+    const int whole = std::min(rc.bxb, rc.W / rc.S);
+    const unsigned mis = (unsigned)((uintptr_t)(pie + rc.bxa * rc.S) & 15), bytes = 2u * rc.S;
+    bool viaAsm = false;
+    if (whole - rc.bxa >= 4 && mis % bytes == 0) {
+        const int b0 = rc.bxa + (int)(((16 - mis) & 15) / bytes);
+        const int quads = (whole - b0) >> 2;
+        if (quads > 0) viaAsm = true, g_pixelsAsm += 4L * quads * rc.S;
+    }
+    ++g_rows;
+    g_rowsAsm += viaAsm;
+    g_pixels += std::max(0, std::min(rc.W, rc.bxb * rc.S) - rc.bxa * rc.S);
+    if (memcmp(refBuf, pieBuf, sizeof refBuf) != 0) {
+        if (g_bad < 10) {
+            int first = -1, count = 0;
+            for (int i = 0; i < kMaxW + 2 * kGuard; ++i)
+                if (refBuf[i] != pieBuf[i]) count++, first = first < 0 ? i - kGuard - rc.rowOff : first;
+            printf("MISMATCH S=%d W=%d bx %d..%d mode %d swap %d cols+%d/%d/%d row+%d: %d px, first x=%d (C %04x PIE %04x)\n",
+                   rc.S, rc.W, rc.bxa, rc.bxb, rc.mode, rc.swap, rc.colOff[0], rc.colOff[1], rc.colOff[2], rc.rowOff,
+                   count, first, ref[first], pie[first]);
+        }
+        ++g_bad;
+        return false;
+    }
+    return true;
+}
+
+int checkRows(int reps) {
+    for (int W = 0; W <= kMaxW; ++W) {
+        for (int rep = 0; rep < reps; ++rep) {
+            RowCase rc;
+            rc.S = (rep & 1) ? 2 : 4;
+            rc.swap = (rep & 2) != 0;
+            rc.W = W;
+            const int blocks = (W + rc.S - 1) / rc.S;
+            if (rep < 4) {
+                rc.bxa = 0, rc.bxb = blocks;  // the whole row
+            } else {
+                rc.bxa = range(0, blocks);
+                rc.bxb = range(rc.bxa, blocks);
+            }
+            rc.mode = (rep >> 2) & 3;
+            if (rep >= 16) rc.mode = (int)(rnd() & 3);
+            for (int c = 0; c < 3; ++c) rc.colOff[c] = (rep < 8) ? 0 : range(0, 3);
+            rc.rowOff = (rep < 8) ? 0 : (rnd() & 1) ? range(0, 7) : 4 * range(0, 1);
+            runRow(rc, rc.mode < 2 || (rnd() & 1));
+        }
+    }
+    printf("rows: %ld rows (%ld through the assembly), %ld span pixels (%ld by the assembly): %ld differ\n", g_rows,
+           g_rowsAsm, g_pixels, g_pixelsAsm, g_bad);
+    return g_bad == 0 ? 0 : 1;
+}
+
+int checkLerp() {
+    alignas(16) static int16_t top[kCols + 2 * kGuard], bot[kCols + 2 * kGuard];
+    alignas(16) static int32_t ref[kCols + 2 * kGuard], pie[kCols + 2 * kGuard];
+    long cases = 0, values = 0, bad = 0;
+    for (int n = 0; n <= kCols; ++n) {
+        for (int rep = 0; rep < 24; ++rep) {
+            const int fy = rep == 0 ? 0 : rep == 1 ? 256 : range(0, 256);
+            const int to = range(0, 7), bo = range(0, 7), oo = range(0, 3);
+            for (int i = 0; i < kCols + 2 * kGuard; ++i) {
+                const int m = rep % 3;
+                top[i] = m == 0 ? (int16_t)range(0, 4032) : m == 1 ? (int16_t)rnd() : (rnd() & 1 ? 32767 : -32768);
+                bot[i] = m == 0 ? (int16_t)range(0, 4032) : m == 1 ? (int16_t)rnd() : (rnd() & 1 ? 32767 : -32768);
+                ref[i] = pie[i] = (int32_t)rnd();
+            }
+            lerpColumnsC(top + kGuard + to, bot + kGuard + bo, fy, n, ref + kGuard + oo);
+            lerpColumns(top + kGuard + to, bot + kGuard + bo, fy, n, pie + kGuard + oo);
+            ++cases;
+            values += n;
+            if (memcmp(ref, pie, sizeof ref) != 0) {
+                if (bad < 10) printf("MISMATCH lerp n=%d fy=%d offsets %d/%d/%d\n", n, fy, to, bo, oo);
+                ++bad;
+            }
+        }
+    }
+    printf("lerp: %ld calls, %ld columns: %ld differ\n", cases, values, bad);
+    return bad == 0 ? 0 : 1;
+}
+
+// --- Whole frames -----------------------------------------------------------------------------
+const char* kIss =
+    "ISS (ZARYA),1998-067A,2026-11-27T03:17:57.838272,15.49629659,.00073816,51.6313,213.6849,69.8495,290.3287,0,U,"
+    "25544,999,59701,.1195567E-3,.6288E-4,0";
+
+struct FrameCase {
+    const char* name;
+    ViewMode mode;
+    float zoom, yaw, pitch;
+    int step;        // Style::shadeStep (0 = by the disc's size)
+    double dtHours;  // from the base time
+    int w, h, stride, pixOff;
+    bool swap, bands;
+};
+
+std::vector<uint16_t> renderOnce(const Scene& sc, const FrameCase& fc, bool pie, uint32_t* hashOut) {
+    std::vector<uint16_t> buf((size_t)fc.stride * fc.h + 24, 0x5a5a);
+    uint16_t* base = reinterpret_cast<uint16_t*>(((uintptr_t)buf.data() + 2 + 15) / 16 * 16);  // as the Tab5's
+    Frame f{base + fc.pixOff, fc.w, fc.h, fc.stride, fc.swap};
+    View v;
+    v.mode = fc.mode, v.zoom = fc.zoom, v.yawDeg = fc.yaw, v.pitchDeg = fc.pitch;
+    Style st;
+    st.shadeStep = fc.step;
+    kernels::usePie = pie;
+    if (fc.bands) {
+        // As the Tab5 draws it: alternate 48-row bands, each core its own scratch (from a heap
+        // that gives 4-byte alignment).
+        static std::vector<uint8_t> mem(2 * sizeof(EarthScratch) + 64);
+        EarthScratch* s0 = reinterpret_cast<EarthScratch*>(((uintptr_t)mem.data() + 15) / 16 * 16 + 4);
+        EarthScratch* s1 = reinterpret_cast<EarthScratch*>((uintptr_t)s0 + sizeof(EarthScratch) + 8);
+        for (int y = 0, i = 0; y < fc.h; y += 48, ++i) renderEarth(sc, v, f, y, std::min(fc.h, y + 48), &st, i & 1 ? s1 : s0);
+        renderOverlay(sc, v, f, nullptr, &st);
+    } else {
+        render(sc, v, f, nullptr, &st);
+    }
+    kernels::usePie = true;
+    // The frame, its stride's padding and a pixel either side (where nothing may be drawn).
+    std::vector<uint16_t> out(f.pixels - 1, f.pixels + (size_t)fc.stride * fc.h + 1);
+    uint32_t hsh = 2166136261u;
+    for (uint16_t p : out) hsh = (hsh ^ p) * 16777619u;
+    if (hashOut) *hashOut = hsh;
+    return out;
+}
+
+std::unique_ptr<astro::Satellite> iss() { return astro::Satellite::fromCsv(kIss); }
+
+int checkFrames() {
+    auto sat = iss();
+    if (!sat) return printf("no satellite\n"), 2;
+    const double jd0 = astro::jdFromUnix(1795795470.0);
+    const FrameCase cases[] = {
+        {"satellite 1280x720", ViewMode::Satellite, 1, 0, 0, 0, 0, 1280, 720, 1280, 0, true, true},
+        {"satellite unswapped", ViewMode::Satellite, 1, 0, 0, 0, 0, 1280, 720, 1280, 0, false, false},
+        {"satellite +6h", ViewMode::Satellite, 1, 0, 0, 0, 6, 1280, 720, 1280, 0, true, true},
+        {"satellite +12h", ViewMode::Satellite, 1, 0, 0, 0, 12, 1280, 720, 1280, 0, true, true},
+        {"satellite +18h panned", ViewMode::Satellite, 1, 35, -20, 0, 18, 1280, 720, 1280, 0, true, true},
+        {"satellite zoom 3", ViewMode::Satellite, 3, 0, 0, 0, 3, 1280, 720, 1280, 0, true, true},
+        {"satellite zoom 12", ViewMode::Satellite, 12, 0, 0, 0, 9, 1280, 720, 1280, 0, true, true},
+        {"satellite S=2", ViewMode::Satellite, 1, 0, 0, 2, 0, 1280, 720, 1280, 0, true, true},
+        {"satellite S=2 +12h", ViewMode::Satellite, 2, 10, 5, 2, 12, 1280, 720, 1280, 0, false, true},
+        {"chase", ViewMode::Chase, 1, 0, 0, 0, 0, 1280, 720, 1280, 0, true, true},
+        {"chase +6h", ViewMode::Chase, 1, 60, 10, 0, 6, 1280, 720, 1280, 0, true, true},
+        {"chase +12h zoom 4", ViewMode::Chase, 4, -90, 30, 0, 12, 1280, 720, 1280, 0, true, true},
+        {"chase S=2", ViewMode::Chase, 1, 0, 0, 2, 0, 1280, 720, 1280, 0, true, false},
+        {"odd 1279x719 stride 1290", ViewMode::Satellite, 1, 0, 0, 0, 0, 1279, 719, 1290, 0, true, true},
+        {"odd 1001x563 S=2 unswapped", ViewMode::Satellite, 1, 0, 0, 2, 4, 1001, 563, 1001, 1, false, false},
+        {"frame at +2 bytes", ViewMode::Satellite, 1, 0, 0, 0, 0, 1280, 720, 1280, 1, true, true},
+        {"frame at +8 bytes", ViewMode::Chase, 1, 0, 0, 0, 0, 1280, 720, 1280, 4, true, true},
+        {"frame at +4 bytes S=2", ViewMode::Satellite, 1, 0, 0, 2, 0, 1280, 720, 1280, 2, true, true},
+        {"small 320x240", ViewMode::Satellite, 1, 0, 0, 0, 0, 320, 240, 320, 0, true, false},
+    };
+    int bad = 0, frames = 0;
+    long pixels = 0;
+    for (const FrameCase& fc : cases) {
+        Scene sc;
+        buildScene(*sat, astro::Observer{55.8642, -4.2518, 40}, jd0 + fc.dtHours / 24.0, sc);
+        uint32_t hc = 0, hp = 0;
+        const std::vector<uint16_t> c = renderOnce(sc, fc, false, &hc);
+        const std::vector<uint16_t> p = renderOnce(sc, fc, true, &hp);
+        long diff = 0;
+        for (size_t i = 0; i < c.size(); ++i) diff += c[i] != p[i];
+        ++frames;
+        pixels += (long)fc.w * fc.h;
+        printf("frame %-28s %4dx%-4d C %08x PIE %08x: %ld differ\n", fc.name, fc.w, fc.h, hc, hp, diff);
+        if (diff) ++bad;
+    }
+    printf("frames: %d frames, %ld pixels: %d differ\n", frames, pixels, bad);
+    return bad == 0 ? 0 : 1;
+}
+
+// --- Counting ---------------------------------------------------------------------------------
+int bench(const char* what, int reps, bool pie) {
+    kernels::usePie = pie;
+    if (!strcmp(what, "expand4") || !strcmp(what, "expand2") || !strcmp(what, "lerp")) {
+        // A full 1280-pixel row of the renderer's own values, in EarthScratch-like places.
+        const int S = what[6] == '2' ? 2 : 4, blocks = kMaxW / S;
+        static EarthScratch es;
+        for (int c = 0; c < 3; ++c) {
+            int32_t* col = c == 0 ? es.r : c == 1 ? es.g : es.b;
+            fillColumns(col, blocks + 1, 0, c == 1 ? 63 : 31);
+            int16_t* t = es.rows[0].r + c * EarthScratch::kCols;
+            for (int i = 0; i < EarthScratch::kCols; ++i) t[i] = (int16_t)range(0, 4032);
+        }
+        alignas(16) static uint16_t row[kMaxW];
+        const int32_t th[8] = {8, 8200, 2056, 10248, 8, 8200, 2056, 10248};
+        volatile uint32_t sink = 0;
+        for (int i = 0; i < reps; ++i) {
+            if (what[0] == 'l') {
+                lerpColumns(es.rows[0].r, es.rows[1].r, 96, 322, es.r);
+                lerpColumns(es.rows[0].g, es.rows[1].g, 96, 322, es.g);
+                lerpColumns(es.rows[0].b, es.rows[1].b, 96, 322, es.b);
+            } else {
+                expandRow565(es.r, es.g, es.b, S, 0, blocks, kMaxW, th, true, row);
+            }
+            sink += row[i & 1023] + (uint32_t)es.r[i & 255];
+        }
+        printf("%s x%d pie %d\n", what, reps, pie);
+        return 0;
+    }
+    auto sat = iss();
+    const double jd0 = astro::jdFromUnix(1795795470.0);
+    Scene sc;
+    buildScene(*sat, astro::Observer{55.8642, -4.2518, 40}, jd0, sc);
+    // The Earth alone (as the Tab5's two cores draw it: 48-row bands), or with the overlay
+    // (stars, lines, the satellite) as well: WHAT ends in "+".
+    alignas(16) static uint16_t px[1280 * 720];  // as the Tab5's frame
+    const Frame f{px, 1280, 720, 1280, true};
+    View v;
+    if (!strncmp(what, "chase", 5)) v.mode = ViewMode::Chase;
+    Style st;
+    if (!strncmp(what, "sat2", 4)) st.shadeStep = 2;
+    static EarthScratch s0, s1;
+    for (int i = 0; i < reps; ++i) {
+        for (int y = 0, b = 0; y < 720; y += 48, ++b) renderEarth(sc, v, f, y, y + 48, &st, b & 1 ? &s1 : &s0);
+        if (what[strlen(what) - 1] == '+') renderOverlay(sc, v, f, nullptr, &st);
+    }
+    printf("%s x%d pie %d\n", what, reps, pie);
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const char* what = argc > 1 ? argv[1] : "rows";
+    if (argc > 2 && strcmp(what, "bench")) g_seed = (uint32_t)strtoul(argv[2], nullptr, 0) | 1;
+    if (!strcmp(what, "rows")) return checkRows(argc > 3 ? std::max(4, atoi(argv[3])) : 24);
+    if (!strcmp(what, "lerp")) return checkLerp();
+    if (!strcmp(what, "frames")) return checkFrames();
+    if (!strcmp(what, "bench") && argc > 4) return bench(argv[2], atoi(argv[3]), atoi(argv[4]) != 0);
+    printf("check rows|lerp|frames [seed] | check bench WHAT REPS PIE\n");
+    return 2;
+}
