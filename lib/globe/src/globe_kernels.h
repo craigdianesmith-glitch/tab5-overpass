@@ -42,8 +42,11 @@ struct ShadeParams {
     float eA, v2;      // E.A, v^2
 };
 
-// n rays at u = u0, u0 + du, ...: each colour (Earth, glow or space) as RGB565 steps * 64,
-// clamped to 31 * 64 and 63 * 64.
+// n rays at u = u0 + du i, i = 0 .. n-1: each colour (Earth, glow or space) as RGB565 steps
+// * 64, clamped to 31 * 64 and 63 * 64. The sums are written out operation by operation in
+// globe_kernels.cpp (fused multiply-adds where it says fma, and nowhere else: the file is built
+// with fp-contract off), so that the P4's assembly twin (globe_kernels_fpu.S) can repeat them
+// exactly; the host's results are the same bits too.
 void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b);
 
 // out[i] = (top[i] << 8) + (bot[i] - top[i]) * fy, i in [0, n); fy 0..256. Grid colours
@@ -57,19 +60,22 @@ void lerpColumns(const int16_t* top, const int16_t* bot, int fy, int n, int32_t*
 void expandRow565(const int32_t* r, const int32_t* g, const int32_t* b, int S, int bxa, int bxb, int width,
                   const int32_t th[8], bool swap, uint16_t* row);
 
-// The C versions of the two above, always: on the P4 with -DGLOBE_PIE the two above are PIE
-// assembly (globe_kernels_pie.S) wherever the alignment allows, and these are the reference it
-// is checked against (tools/globe_pie_check); elsewhere the two above are these.
+// n pixels of v (already in the frame's byte order).
+void fill565(uint16_t* dst, int n, uint16_t v);
+
+// The C versions of the four above, always: on the P4 with -DGLOBE_PIE the four above are
+// assembly - lerpColumns, expandRow565 and fill565 in PIE (globe_kernels_pie.S) wherever the
+// alignment allows, shadeSpan in scalar floating point (globe_kernels_fpu.S) - and these are
+// the reference it is checked against (tools/globe_pie_check); elsewhere the four above are these.
+void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b);
 void lerpColumnsC(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out);
 void expandRow565C(const int32_t* r, const int32_t* g, const int32_t* b, int S, int bxa, int bxb, int width,
                    const int32_t th[8], bool swap, uint16_t* row);
+void fill565C(uint16_t* dst, int n, uint16_t v);
 
-// With -DGLOBE_PIE: false sends lerpColumns and expandRow565 to the C (a switch for checking
-// the device's output; on by default). Without GLOBE_PIE it changes nothing.
+// With -DGLOBE_PIE: false sends all four to the C (a switch for checking the device's output;
+// on by default). Without GLOBE_PIE it changes nothing.
 extern bool usePie;
-
-// n pixels of v (already in the frame's byte order), two at a time where aligned.
-void fill565(uint16_t* dst, int n, uint16_t v);
 
 // dst + (src - dst) * a / 32 for all three channels at once; a 0..32.
 inline uint16_t blend565(uint16_t dst, uint16_t src, uint32_t a) {

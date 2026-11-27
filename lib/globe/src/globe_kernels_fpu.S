@@ -1,0 +1,666 @@
+// The globe's ray shading (globe_kernels.cpp, shadeK) in scalar floating point for the
+// ESP32-P4: the same operations in the same order, two rays at a time so that each one's
+// chain of 3-4 cycle FPU results is filled with the other's work. Built for the P4 only, with
+// -DGLOBE_PIE; globe_kernels.cpp calls it through shadeSpan(), which keeps the C (shadeSpanC)
+// as the reference. tools/globe_pie_check compares the two bit for bit under qemu.
+//
+// Why the bits agree: globe_kernels.cpp is built with fp-contract off, and fuses a multiply
+// into an add only where it writes fma_(); each fma_ is one fmadd/fmsub/fnmsub here (a negated
+// operand is exact), every other operation the instruction of the same name, all in the
+// default rounding mode, and the conversions to int round towards zero as C's do. sqrt and
+// the divide are the single correctly rounded instructions on both sides; no library call is
+// involved. The few places where this code takes another road to the same value:
+//   - The land's night and day colours come from ShadeK's tables at no land (L = 0) and all
+//     land (cov = 65536), which makeK() builds with the shading's own fma; only coastal rays
+//     (some of a block's four cells land) compute them. fma(dN, 0, nO) is nO exactly.
+//   - The land lookup is done every ray (the C skips it when landScale is 0, where L is 0
+//     either way: the tables are then the ocean's) and its "no land under any of the four
+//     cells" early out is the ocean table.
+//   - A pair with one ray on the Earth and one off it shades both as the first (the Earth),
+//     then overwrites the other's output with its glow, worked out beforehand.
+//
+// ilp32f: fs0-fs11 and s0-s11 are saved and restored; ra is saved and used as a flag.
+// No hardware loops; no PIE.
+
+#if defined(__riscv) && defined(GLOBE_PIE)
+
+// ShadeK (globe_kernels.cpp, which static_asserts the same offsets).
+.equ K_u0, 0
+.equ K_du, 4
+.equ K_eA, 8
+.equ K_eR, 12
+.equ K_eF, 16
+.equ K_lv, 20
+.equ K_K1, 24
+.equ K_one, 28
+.equ K_A, 32
+.equ K_R, 44
+.equ K_F, 56
+.equ K_E, 68
+.equ K_sun, 80
+.equ K_sat, 92
+.equ K_cosFoot, 104
+.equ K_landK, 108
+.equ K_landOff, 112
+.equ K_landHi, 116
+.equ K_landScale, 120
+.equ K_invTw, 124
+.equ K_twO, 128
+.equ K_three, 132
+.equ K_mtwo, 136
+.equ K_c02, 140
+.equ K_c08, 144
+.equ K_s2, 148
+.equ K_o2, 152
+.equ K_c078, 156
+.equ K_c022, 160
+.equ K_c03, 164
+.equ K_half, 168
+.equ K_c107, 172
+.equ K_maxRB, 176
+.equ K_maxG, 180
+.equ K_nO, 184
+.equ K_dN, 196
+.equ K_dO, 208
+.equ K_dD, 220
+.equ K_atm, 232
+.equ K_foot, 244
+.equ K_space, 256
+.equ K_invGlow, 268
+.equ K_c075, 272
+.equ K_c082, 276
+.equ K_c018, 280
+.equ K_tab0, 284
+.equ K_tab1, 308
+.equ K_spaceOut, 332
+.equ K_mask, 344
+
+// The stack: two coastal colour tables (nc r g b, dc r g b), then the saved registers.
+.equ ST_TAB0, 0
+.equ ST_TAB1, 24
+.equ ST_RA, 48
+.equ ST_S, 52        // s0-s11
+.equ ST_FS, 100      // fs0-fs11
+.equ ST_SIZE, 160
+
+// Registers kept through the loop:
+//   fs0 1.0   fs1 0.0   fs2 the pair's first ray index (float)   fs3-fs9 u0 du eA eR eF lv K1
+//   a0 K   a1 pairs left   a2 a3 a4 the outputs (r, g, b)
+//   s0 s1 s2 the land mask's x, y and z faces (positive; the negative face is 8 KB on)
+//   ra 0, or which ray of a mixed pair (1 or 2) has its glow waiting in s9 s10 s11
+// Each ray's geometry: e (E.d), D (the discriminant), inv (1 / |d|^2), d (3):
+//   ray 0 in ft0-ft5, ray 1 in ft6-ft11. fa0-fa7, fs10, fs11 and t0-t5 are scratch.
+
+// A Hermite smoothstep's tail: dst = t^2 (3 - 2t) with t = clamp01(dst); tmp scratch,
+// fa2 = -2 and fa3 = 3.
+.macro HERMITE dst, tmp
+    fmax.s      \dst, \dst, fs1
+    fmin.s      \dst, \dst, fs0
+    fmadd.s     \tmp, fa2, \dst, fa3
+    fmul.s      \dst, \dst, \dst
+    fmul.s      \dst, \dst, \tmp
+.endm
+
+// One ray off the Earth (the C's else branch): its colour as three ints in oR oG oB. Uses its
+// own geometry registers, fa0-fa5 and t0 only.
+.macro GLOW e, D, inv, dx, dy, dz, oR, oG, oB
+    flt.s       t0, \e, fs1
+    beqz        t0, .Lsp\@                  // e >= 0: space
+    fmul.s      fa0, \D, \inv
+    flw         fa1, K_invGlow(a0)
+    fmadd.s     fa0, fa0, fa1, fs0          // gl0 = (D inv) invGlow + 1
+    flt.s       t0, fs1, fa0
+    beqz        t0, .Lsp\@                  // !(gl0 > 0): space
+    fmin.s      fa0, fa0, fs0               // gl
+    flw         fa1, K_c075(a0)
+    fmul.s      fa2, \e, \inv               // s
+    fmul.s      fa1, fa1, fa0               // 0.75 gl
+    fmul.s      fa0, fa0, fa0               // gl^2
+    flw         fa3, K_E(a0)
+    flw         fa4, K_E+4(a0)
+    flw         fa5, K_E+8(a0)
+    fnmsub.s    \dx, \dx, fa2, fa3          // Pc = E - d s
+    fnmsub.s    \dy, \dy, fa2, fa4
+    fnmsub.s    \dz, \dz, fa2, fa5
+    fmul.s      fa0, fa1, fa0               // G
+    flw         fa3, K_sun(a0)
+    flw         fa4, K_sun+4(a0)
+    flw         fa5, K_sun+8(a0)
+    fmul.s      fa1, \dx, fa3
+    fmadd.s     fa1, \dy, fa4, fa1
+    flw         fa3, K_s2(a0)
+    flw         fa4, K_o2(a0)
+    fmadd.s     fa1, \dz, fa5, fa1          // sd
+    flw         fa2, K_mtwo(a0)
+    fmadd.s     fa1, fa1, fa3, fa4          // sd s2 + o2
+    flw         fa3, K_three(a0)
+    HERMITE     fa1, fa4
+    flw         fa2, K_c082(a0)
+    flw         fa3, K_c018(a0)
+    fmadd.s     fa1, fa2, fa1, fa3
+    fmul.s      fa1, fa1, fa0               // lit
+    fsub.s      fa0, fs0, fa0               // keep = 1 - G
+    flw         fa2, K_space(a0)
+    flw         fa3, K_space+4(a0)
+    flw         fa4, K_space+8(a0)
+    fmul.s      fa2, fa2, fa0
+    fmul.s      fa3, fa3, fa0
+    fmul.s      fa4, fa4, fa0
+    flw         fa5, K_atm(a0)
+    fmadd.s     fa2, fa5, fa1, fa2
+    flw         fa5, K_atm+4(a0)
+    fmadd.s     fa3, fa5, fa1, fa3
+    flw         fa5, K_atm+8(a0)
+    fmadd.s     fa4, fa5, fa1, fa4
+    flw         fa5, K_maxRB(a0)
+    flw         fa0, K_maxG(a0)
+    fmin.s      fa2, fa2, fa5
+    fmin.s      fa3, fa3, fa0
+    fmin.s      fa4, fa4, fa5
+    fcvt.w.s    \oR, fa2, rtz
+    fcvt.w.s    \oG, fa3, rtz
+    fcvt.w.s    \oB, fa4, rtz
+    j           .Lgd\@
+.Lsp\@:
+    lw          \oR, K_spaceOut(a0)
+    lw          \oG, K_spaceOut+4(a0)
+    lw          \oB, K_spaceOut+8(a0)
+.Lgd\@:
+.endm
+
+// The land mask's face and cell under P (landCoverage's float half): iu, iv the position on
+// the face (8 bits of fraction, clamped), fb the face's first word. ax ay az are |P|, k the
+// scale (kLandK / max|P|); fu fv scratch (may be ax ay). fs11 kLandOff, fs10 kLandHi.
+.macro FACE px, py, pz, ax, ay, az, k, fu, fv, iu, iv, fb
+    fle.s       t0, \ay, \ax
+    fle.s       t1, \az, \ax
+    and         t0, t0, t1
+    bnez        t0, .Lfx\@                  // ax >= ay && ax >= az
+    fle.s       t0, \az, \ay
+    bnez        t0, .Lfy\@                  // ay >= az
+    fle.s       t0, fs1, \pz                // z: a = x, b = y
+    fmadd.s     \fu, \px, \k, fs11
+    fmadd.s     \fv, \py, \k, fs11
+    mv          t1, s2
+    j           .Lfj\@
+.Lfx\@:
+    fle.s       t0, fs1, \px                // x: a = y, b = z
+    fmadd.s     \fu, \py, \k, fs11
+    fmadd.s     \fv, \pz, \k, fs11
+    mv          t1, s0
+    j           .Lfj\@
+.Lfy\@:
+    fle.s       t0, fs1, \py                // y: a = x, b = z
+    fmadd.s     \fu, \px, \k, fs11
+    fmadd.s     \fv, \pz, \k, fs11
+    mv          t1, s1
+.Lfj\@:
+    xori        t0, t0, 1                   // !(P >= 0): the negative face
+    fmax.s      \fu, \fu, fs1
+    fmax.s      \fv, \fv, fs1
+    slli        t0, t0, 13
+    fmin.s      \fu, \fu, fs10
+    fmin.s      \fv, \fv, fs10
+    add         \fb, t1, t0
+    fcvt.w.s    \iu, \fu, rtz
+    fcvt.w.s    \iv, \fv, rtz
+.endm
+
+// A ray's land (landCoverage's integer half) from its two shifted mask words w0 w1 (bit 0 the
+// cell at i0, bit 1 the next, of rows j0 and j0 + 1): tab = its colour table (nc, dc).
+// tx ty hold iu iv on entry. tmp is scratch, as are fa0-fa2; stoff the stack table.
+.macro LAND w0, w1, tx, ty, tab, tmp, stoff
+    or          \tmp, \w0, \w1
+    andi        \tmp, \tmp, 3
+    beqz        \tmp, .Locean\@
+    and         \tmp, \w0, \w1
+    andi        \tmp, \tmp, 3
+    addi        \tmp, \tmp, -3
+    beqz        \tmp, .Lland\@
+    // A coast: the bilinear blend of the four cells, then its colours.
+    andi        \tx, \tx, 255
+    andi        \ty, \ty, 255
+    andi        \tmp, \w0, 1                // b00
+    srli        \w0, \w0, 1
+    andi        \w0, \w0, 1                 // b01
+    sub         \w0, \w0, \tmp
+    mul         \w0, \w0, \tx
+    slli        \tmp, \tmp, 8
+    add         \w0, \w0, \tmp              // top
+    andi        \tmp, \w1, 1                // b10
+    srli        \w1, \w1, 1
+    andi        \w1, \w1, 1                 // b11
+    sub         \w1, \w1, \tmp
+    mul         \w1, \w1, \tx
+    slli        \tmp, \tmp, 8
+    add         \w1, \w1, \tmp              // bot
+    sub         \w1, \w1, \w0
+    mul         \w1, \w1, \ty
+    slli        \w0, \w0, 8
+    add         \w0, \w0, \w1               // cov
+    fcvt.s.w    fa0, \w0
+    flw         fa1, K_landScale(a0)
+    fmul.s      fa0, fa0, fa1               // L
+    .irp c, 0, 4, 8
+    flw         fa1, K_dN+\c(a0)
+    flw         fa2, K_nO+\c(a0)
+    fmadd.s     fa1, fa1, fa0, fa2          // night(L)
+    fsw         fa1, \stoff+\c(sp)
+    flw         fa1, K_dD+\c(a0)
+    flw         fa2, K_dO+\c(a0)
+    fmadd.s     fa1, fa1, fa0, fa2          // day(L)
+    fsw         fa1, \stoff+12+\c(sp)
+    .endr
+    addi        \tab, sp, \stoff
+    j           .Lld\@
+.Locean\@:
+    addi        \tab, a0, K_tab0
+    j           .Lld\@
+.Lland\@:
+    addi        \tab, a0, K_tab1
+.Lld\@:
+.endm
+
+// One colour channel of both rays (byte offset c into the tables), clamped to max, stored at
+// out. k1 ft2/ft8, bright ft3/ft9, lit ft4/ft10, keep ft0/ft6; fs10 = 1.07; s3 s4 the feet.
+.macro CHAN c, max, out
+    flw         fa0, \c(s5)                 // night
+    flw         fa1, 12+\c(s5)              // day
+    flw         fa2, \c(s6)
+    flw         fa3, 12+\c(s6)
+    flw         fa4, K_atm+\c(a0)
+    fmsub.s     fa1, fa1, ft3, fa0          // day bright - night
+    fmsub.s     fa3, fa3, ft9, fa2
+    flw         fa5, K_foot+\c(a0)
+    fmadd.s     fa0, fa1, ft2, fa0          // (.) k1 + night
+    fmadd.s     fa2, fa3, ft8, fa2
+    fmul.s      fa0, fa0, ft0               // * keep
+    fmul.s      fa2, fa2, ft6
+    fmadd.s     fa0, fa4, ft4, fa0          // + atm lit
+    fmadd.s     fa2, fa4, ft10, fa2
+    beqz        s3, 1f
+    fmadd.s     fa0, fa0, fs10, fa5         // the footprint: * 1.07 + foot
+1:
+    beqz        s4, 2f
+    fmadd.s     fa2, fa2, fs10, fa5
+2:
+    fmin.s      fa0, fa0, \max
+    fmin.s      fa2, fa2, \max
+    fcvt.w.s    t0, fa0, rtz
+    fcvt.w.s    t1, fa2, rtz
+    sh          t0, 0(\out)
+    sh          t1, 2(\out)
+.endm
+
+// ---------------------------------------------------------------------------------------------
+// void globe_shade_fpu(const ShadeK* K, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0);
+//
+// shadeK for rays fi0, fi0 + 1, ..., fi0 + 2 pairs - 1, into r[0..], g[0..], b[0..].
+// ---------------------------------------------------------------------------------------------
+    .text
+    .align  2
+    .global globe_shade_fpu
+    .type   globe_shade_fpu, @function
+globe_shade_fpu:
+    blez    a1, .Lret
+    addi    sp, sp, -ST_SIZE
+    sw      ra, ST_RA(sp)
+    sw      s0, ST_S+0(sp)
+    sw      s1, ST_S+4(sp)
+    sw      s2, ST_S+8(sp)
+    sw      s3, ST_S+12(sp)
+    sw      s4, ST_S+16(sp)
+    sw      s5, ST_S+20(sp)
+    sw      s6, ST_S+24(sp)
+    sw      s7, ST_S+28(sp)
+    sw      s8, ST_S+32(sp)
+    sw      s9, ST_S+36(sp)
+    sw      s10, ST_S+40(sp)
+    sw      s11, ST_S+44(sp)
+    fsw     fs0, ST_FS+0(sp)
+    fsw     fs1, ST_FS+4(sp)
+    fsw     fs2, ST_FS+8(sp)
+    fsw     fs3, ST_FS+12(sp)
+    fsw     fs4, ST_FS+16(sp)
+    fsw     fs5, ST_FS+20(sp)
+    fsw     fs6, ST_FS+24(sp)
+    fsw     fs7, ST_FS+28(sp)
+    fsw     fs8, ST_FS+32(sp)
+    fsw     fs9, ST_FS+36(sp)
+    fsw     fs10, ST_FS+40(sp)
+    fsw     fs11, ST_FS+44(sp)
+    fmv.s   fs2, fa0
+    flw     fs0, K_one(a0)
+    fmv.w.x fs1, zero
+    flw     fs3, K_u0(a0)
+    flw     fs4, K_du(a0)
+    flw     fs5, K_eA(a0)
+    flw     fs6, K_eR(a0)
+    flw     fs7, K_eF(a0)
+    flw     fs8, K_lv(a0)
+    flw     fs9, K_K1(a0)
+    lw      s0, K_mask(a0)
+    li      t0, 16384
+    add     s1, s0, t0
+    add     s2, s1, t0
+    li      ra, 0
+
+.Lpair:
+    // --- Both rays: d = A + R u - F u^2, e = E.d, D = e^2 - K1 |d|^4, inv = 1 / |d|^2.
+    fadd.s      fa0, fs2, fs0               // the second ray's index
+    fmadd.s     fa1, fs4, fs2, fs3          // u = du i + u0
+    fmadd.s     fa2, fs4, fa0, fs3
+    fadd.s      fs2, fa0, fs0               // the next pair's
+    fmul.s      fa3, fa1, fa1               // u^2
+    fmul.s      fa4, fa2, fa2
+    fmadd.s     ft0, fa1, fs6, fs5          // u eR + eA
+    fmadd.s     ft6, fa2, fs6, fs5
+    fadd.s      fa5, fa3, fs8               // |d| = u^2 + (1 + v^2)
+    fadd.s      fa6, fa4, fs8
+    fnmsub.s    ft0, fa3, fs7, ft0          // e = - u^2 eF + .
+    fnmsub.s    ft6, fa4, fs7, ft6
+    fmul.s      fa5, fa5, fa5               // |d|^2
+    fmul.s      fa6, fa6, fa6
+    fdiv.s      ft2, fs0, fa5               // inv
+    fdiv.s      ft8, fs0, fa6
+    fmul.s      fa5, fs9, fa5               // K1 |d|^2
+    fmul.s      fa6, fs9, fa6
+    flw         fa7, K_A(a0)
+    flw         fs10, K_R(a0)
+    flw         fs11, K_F(a0)
+    fmsub.s     ft1, ft0, ft0, fa5          // D
+    fmsub.s     ft7, ft6, ft6, fa6
+    fmadd.s     ft3, fs10, fa1, fa7         // dx = - F u^2 + (R u + A)
+    fmadd.s     ft9, fs10, fa2, fa7
+    flw         fa7, K_A+4(a0)
+    flw         fs10, K_R+4(a0)
+    fnmsub.s    ft3, fs11, fa3, ft3
+    fnmsub.s    ft9, fs11, fa4, ft9
+    flw         fs11, K_F+4(a0)
+    fmadd.s     ft4, fs10, fa1, fa7         // dy
+    fmadd.s     ft10, fs10, fa2, fa7
+    flw         fa7, K_A+8(a0)
+    flw         fs10, K_R+8(a0)
+    fnmsub.s    ft4, fs11, fa3, ft4
+    fnmsub.s    ft10, fs11, fa4, ft10
+    flw         fs11, K_F+8(a0)
+    fmadd.s     ft5, fs10, fa1, fa7         // dz
+    fmadd.s     ft11, fs10, fa2, fa7
+    fle.s       t0, fs1, ft1                // D >= 0
+    flt.s       t1, ft0, fs1                // e < 0
+    fnmsub.s    ft5, fs11, fa3, ft5
+    fnmsub.s    ft11, fs11, fa4, ft11
+    and         t0, t0, t1                  // ray 0 on the Earth
+    fle.s       t2, fs1, ft7
+    flt.s       t1, ft6, fs1
+    and         t2, t2, t1                  // ray 1
+    and         t1, t0, t2
+    beqz        t1, .Lnotboth
+
+.Learth:
+    // --- Both on the Earth. The distance, the surface point P = E - d tn, the limb's edge.
+    fsqrt.s     fa0, ft1
+    fsqrt.s     fa1, ft7
+    flw         fa2, K_E(a0)
+    flw         fa3, K_E+4(a0)
+    flw         fa4, K_E+8(a0)
+    fnmsub.s    ft1, ft1, ft2, fs0          // edge = 1 - D inv
+    fnmsub.s    ft7, ft7, ft8, fs0
+    fadd.s      fa0, ft0, fa0               // e + sqrt D
+    fadd.s      fa1, ft6, fa1
+    fmul.s      fa0, fa0, ft2               // tn
+    fmul.s      fa1, fa1, ft8
+    fnmsub.s    ft3, ft3, fa0, fa2          // P
+    fnmsub.s    ft9, ft9, fa1, fa2
+    fnmsub.s    ft4, ft4, fa0, fa3
+    fnmsub.s    ft10, ft10, fa1, fa3
+    fnmsub.s    ft5, ft5, fa0, fa4
+    fnmsub.s    ft11, ft11, fa1, fa4
+    // The land's face scale kLandK / max|P| (its divide runs under the dot products).
+    fsgnjx.s    fa0, ft3, ft3
+    fsgnjx.s    fa3, ft9, ft9
+    fsgnjx.s    fa1, ft4, ft4
+    fsgnjx.s    fa4, ft10, ft10
+    fsgnjx.s    fa2, ft5, ft5
+    fsgnjx.s    fa5, ft11, ft11
+    fmax.s      ft2, fa0, fa1
+    fmax.s      ft8, fa3, fa4
+    flw         fs10, K_landK(a0)
+    fmax.s      ft2, ft2, fa2
+    fmax.s      ft8, ft8, fa5
+    fdiv.s      ft2, fs10, ft2              // k
+    fdiv.s      ft8, fs10, ft8
+    // sd = P.sun; the footprint: P.sat > cosFoot.
+    flw         fa6, K_sun(a0)
+    flw         fa7, K_sun+4(a0)
+    flw         fs10, K_sun+8(a0)
+    fmul.s      ft0, ft3, fa6
+    fmul.s      ft6, ft9, fa6
+    flw         fa6, K_sat(a0)
+    fmadd.s     ft0, ft4, fa7, ft0
+    fmadd.s     ft6, ft10, fa7, ft6
+    flw         fa7, K_sat+4(a0)
+    fmadd.s     ft0, ft5, fs10, ft0         // sd
+    fmadd.s     ft6, ft11, fs10, ft6
+    fmul.s      fs10, ft3, fa6
+    fmul.s      fs11, ft9, fa6
+    flw         fa6, K_sat+8(a0)
+    fmadd.s     fs10, ft4, fa7, fs10
+    fmadd.s     fs11, ft10, fa7, fs11
+    flw         fa7, K_cosFoot(a0)
+    fmadd.s     fs10, ft5, fa6, fs10
+    fmadd.s     fs11, ft11, fa6, fs11
+    flt.s       s3, fa7, fs10
+    flt.s       s4, fa7, fs11
+    flw         fs11, K_landOff(a0)
+    flw         fs10, K_landHi(a0)
+    FACE        ft3, ft4, ft5, fa0, fa1, fa2, ft2, fa0, fa1, a5, a6, s7
+    FACE        ft9, ft10, ft11, fa3, fa4, fa5, ft8, fa3, fa4, a7, t6, s8
+    // The two mask words under each: rows j0 and j0 + 1 (32 bytes on), i0 >> 5 along.
+    srli        t0, a5, 13
+    srli        t1, a7, 13
+    srai        t2, a6, 3
+    srai        t3, t6, 3
+    slli        t0, t0, 2
+    slli        t1, t1, 2
+    andi        t2, t2, -32
+    andi        t3, t3, -32
+    add         t0, t0, s7
+    add         t1, t1, s8
+    add         t0, t0, t2
+    add         t1, t1, t3
+    lw          t2, 0(t0)
+    lw          t3, 0(t1)
+    lw          t4, 32(t0)
+    lw          t5, 32(t1)
+    srai        s7, a5, 8                   // i0
+    srai        s8, a7, 8
+    andi        s5, s7, 31
+    andi        s6, s8, 31
+    addi        s5, s5, -31
+    addi        s6, s6, -31
+    srl         t2, t2, s7                  // >> (i0 & 31)
+    srl         t3, t3, s8
+    srl         t4, t4, s7
+    srl         t5, t5, s8
+    beqz        s5, .Lwrap0                 // i0 & 31 = 31: bit 1 from the next word
+.Lwrap0b:
+    beqz        s6, .Lwrap1
+.Lwrap1b:
+    LAND        t2, t4, a5, a6, s5, s7, ST_TAB0
+    LAND        t3, t5, a7, t6, s6, s8, ST_TAB1
+    // The terminator k1 = smooth(sd invTw + twO); the limb's k2 = smooth(sd s2 + o2).
+    flw         fa0, K_invTw(a0)
+    flw         fa1, K_twO(a0)
+    flw         fa4, K_s2(a0)
+    flw         fa5, K_o2(a0)
+    fmadd.s     ft2, ft0, fa0, fa1
+    fmadd.s     ft8, ft6, fa0, fa1
+    fmadd.s     ft4, ft0, fa4, fa5
+    fmadd.s     ft10, ft6, fa4, fa5
+    flw         fa2, K_mtwo(a0)
+    flw         fa3, K_three(a0)
+    fmax.s      ft2, ft2, fs1
+    fmax.s      ft8, ft8, fs1
+    fmax.s      ft4, ft4, fs1
+    fmax.s      ft10, ft10, fs1
+    fmin.s      ft2, ft2, fs0
+    fmin.s      ft8, ft8, fs0
+    fmin.s      ft4, ft4, fs0
+    fmin.s      ft10, ft10, fs0
+    fmadd.s     ft3, fa2, ft2, fa3          // 3 - 2t
+    fmadd.s     ft9, fa2, ft8, fa3
+    fmadd.s     ft5, fa2, ft4, fa3
+    fmadd.s     ft11, fa2, ft10, fa3
+    fmul.s      ft2, ft2, ft2               // t^2
+    fmul.s      ft8, ft8, ft8
+    fmul.s      ft4, ft4, ft4
+    fmul.s      ft10, ft10, ft10
+    flw         fa0, K_c02(a0)
+    flw         fa1, K_c08(a0)
+    fmul.s      ft2, ft2, ft3               // k1
+    fmul.s      ft8, ft8, ft9
+    fmul.s      ft4, ft4, ft5               // k2
+    fmul.s      ft10, ft10, ft11
+    // bright = 0.2 max(sd, 0) + 0.8
+    fmax.s      ft3, ft0, fs1
+    fmax.s      ft9, ft6, fs1
+    fmadd.s     ft3, fa0, ft3, fa1
+    fmadd.s     ft9, fa0, ft9, fa1
+    // The limb: e2 = edge^2, w = e2 edge / 2, lit = (0.78 k2 + 0.22) w,
+    // keep = (1 - 0.3 e2)(1 - w).
+    fmul.s      ft0, ft1, ft1               // e2
+    fmul.s      ft6, ft7, ft7
+    flw         fa0, K_half(a0)
+    flw         fa1, K_c078(a0)
+    flw         fa2, K_c022(a0)
+    fmul.s      ft1, ft0, ft1
+    fmul.s      ft7, ft6, ft7
+    fmadd.s     ft4, fa1, ft4, fa2
+    fmadd.s     ft10, fa1, ft10, fa2
+    flw         fa3, K_c03(a0)
+    fmul.s      ft1, ft1, fa0               // w
+    fmul.s      ft7, ft7, fa0
+    fnmsub.s    ft0, fa3, ft0, fs0          // 1 - 0.3 e2
+    fnmsub.s    ft6, fa3, ft6, fs0
+    fmul.s      ft4, ft4, ft1               // lit
+    fmul.s      ft10, ft10, ft7
+    fsub.s      ft1, fs0, ft1               // 1 - w
+    fsub.s      ft7, fs0, ft7
+    flw         fs10, K_c107(a0)
+    flw         fs11, K_maxRB(a0)
+    fmul.s      ft0, ft0, ft1               // keep
+    fmul.s      ft6, ft6, ft7
+    flw         fa6, K_maxG(a0)
+    CHAN        0, fs11, a2
+    CHAN        4, fa6, a3
+    CHAN        8, fs11, a4
+    bnez        ra, .Lfix
+
+.Lnext:
+    addi        a2, a2, 4
+    addi        a3, a3, 4
+    addi        a4, a4, 4
+    addi        a1, a1, -1
+    bnez        a1, .Lpair
+
+    lw      ra, ST_RA(sp)
+    lw      s0, ST_S+0(sp)
+    lw      s1, ST_S+4(sp)
+    lw      s2, ST_S+8(sp)
+    lw      s3, ST_S+12(sp)
+    lw      s4, ST_S+16(sp)
+    lw      s5, ST_S+20(sp)
+    lw      s6, ST_S+24(sp)
+    lw      s7, ST_S+28(sp)
+    lw      s8, ST_S+32(sp)
+    lw      s9, ST_S+36(sp)
+    lw      s10, ST_S+40(sp)
+    lw      s11, ST_S+44(sp)
+    flw     fs0, ST_FS+0(sp)
+    flw     fs1, ST_FS+4(sp)
+    flw     fs2, ST_FS+8(sp)
+    flw     fs3, ST_FS+12(sp)
+    flw     fs4, ST_FS+16(sp)
+    flw     fs5, ST_FS+20(sp)
+    flw     fs6, ST_FS+24(sp)
+    flw     fs7, ST_FS+28(sp)
+    flw     fs8, ST_FS+32(sp)
+    flw     fs9, ST_FS+36(sp)
+    flw     fs10, ST_FS+40(sp)
+    flw     fs11, ST_FS+44(sp)
+    addi    sp, sp, ST_SIZE
+.Lret:
+    ret
+
+    // --- Out of line.
+.Lwrap0:
+    lw          s5, 4(t0)
+    slli        s5, s5, 1
+    or          t2, t2, s5
+    lw          s5, 36(t0)
+    slli        s5, s5, 1
+    or          t4, t4, s5
+    j           .Lwrap0b
+.Lwrap1:
+    lw          s6, 4(t1)
+    slli        s6, s6, 1
+    or          t3, t3, s6
+    lw          s6, 36(t1)
+    slli        s6, s6, 1
+    or          t5, t5, s6
+    j           .Lwrap1b
+
+.Lfix:
+    // A mixed pair: the glow ray's output (ray ra - 1) over the Earth's copy.
+    addi        t0, ra, -1
+    slli        t0, t0, 1
+    add         t1, a2, t0
+    sh          s9, 0(t1)
+    add         t1, a3, t0
+    sh          s10, 0(t1)
+    add         t1, a4, t0
+    sh          s11, 0(t1)
+    li          ra, 0
+    j           .Lnext
+
+.Lnotboth:
+    or          t1, t0, t2
+    bnez        t1, .Lmixed
+    GLOW        ft0, ft1, ft2, ft3, ft4, ft5, s9, s10, s11
+    GLOW        ft6, ft7, ft8, ft9, ft10, ft11, t3, t4, t5
+    sh          s9, 0(a2)
+    sh          t3, 2(a2)
+    sh          s10, 0(a3)
+    sh          t4, 2(a3)
+    sh          s11, 0(a4)
+    sh          t5, 2(a4)
+    j           .Lnext
+
+.Lmixed:
+    bnez        t0, .Lmixed1
+    // Ray 0 off the Earth, ray 1 on it.
+    GLOW        ft0, ft1, ft2, ft3, ft4, ft5, s9, s10, s11
+    fmv.s       ft0, ft6
+    fmv.s       ft1, ft7
+    fmv.s       ft2, ft8
+    fmv.s       ft3, ft9
+    fmv.s       ft4, ft10
+    fmv.s       ft5, ft11
+    li          ra, 1
+    j           .Learth
+.Lmixed1:
+    // Ray 0 on, ray 1 off.
+    GLOW        ft6, ft7, ft8, ft9, ft10, ft11, s9, s10, s11
+    fmv.s       ft6, ft0
+    fmv.s       ft7, ft1
+    fmv.s       ft8, ft2
+    fmv.s       ft9, ft3
+    fmv.s       ft10, ft4
+    fmv.s       ft11, ft5
+    li          ra, 2
+    j           .Learth
+
+    .size   globe_shade_fpu, .-globe_shade_fpu
+
+#endif

@@ -1,8 +1,9 @@
 // The globe's pixel loops (globe_kernels.cpp) with the ESP32-P4's PIE vector instructions:
 // 128-bit registers q0-q7, four 32-bit or eight 16-bit lanes. Built for the P4 only, with
-// -DGLOBE_PIE; globe_kernels.cpp calls these through expandRow565() and lerpColumns(), which
-// keep their C twins (expandRow565C, lerpColumnsC) as the reference. tools/globe_pie_check runs
-// both under qemu with the P4's PIE and compares them bit for bit.
+// -DGLOBE_PIE; globe_kernels.cpp calls these through expandRow565(), lerpColumns() and
+// fill565(), which keep their C twins (expandRow565C, lerpColumnsC, fill565C) as the
+// reference. tools/globe_pie_check runs both under qemu with the P4's PIE and compares them bit
+// for bit.
 //
 // The sums are the C's exactly: 32-bit lanes for the blends (values have 14 bits of fraction
 // and 5-6 above, too many for 16-bit lanes), arithmetic shifts, masks, and no lane that ever
@@ -317,5 +318,41 @@ globe_lerp8_pie:
 9:
     ret
     .size   globe_lerp8_pie, .-globe_lerp8_pie
+
+// ---------------------------------------------------------------------------------------------
+// void globe_fill8_pie(uint16_t* dst, int octs, uint32_t vv);
+//
+// fill565 for 8 * octs pixels from dst (16-byte aligned): vv (the pixel twice) in every lane,
+// stored 16 bytes at a time, four to a turn (a 64-byte cache line) and then the rest.
+// ---------------------------------------------------------------------------------------------
+    .align  2
+    .global globe_fill8_pie
+    .type   globe_fill8_pie, @function
+globe_fill8_pie:
+    blez    a1, 9f
+    addi    sp, sp, -16
+    sw      a2, 0(sp)
+    mv      a3, sp
+    esp.vldbc.32.ip     q0, a3, 0           // vv in all four lanes
+    addi    sp, sp, 16
+    andi    a4, a1, 3
+    srli    a5, a1, 2
+    beqz    a5, 2f
+1:
+    esp.vst.128.ip      q0, a0, 16
+    esp.vst.128.ip      q0, a0, 16
+    esp.vst.128.ip      q0, a0, 16
+    esp.vst.128.ip      q0, a0, 16
+    addi    a5, a5, -1
+    bnez    a5, 1b
+2:
+    beqz    a4, 9f
+3:
+    esp.vst.128.ip      q0, a0, 16
+    addi    a4, a4, -1
+    bnez    a4, 3b
+9:
+    ret
+    .size   globe_fill8_pie, .-globe_fill8_pie
 
 #endif

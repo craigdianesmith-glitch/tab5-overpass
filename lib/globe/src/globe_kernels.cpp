@@ -3,6 +3,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+
+// The shading's sums are spelt out operation by operation, with fused multiply-adds only where
+// fma_() says so: then the assembly twin (globe_kernels_fpu.S) can repeat them exactly, and
+// the host (whose compiler would otherwise fuse nothing, or something else) gets the same
+// bits as the P4. Integer code is unaffected.
+#pragma GCC optimize("fp-contract=off")
 
 namespace globe {
 namespace kernels {
@@ -10,16 +17,17 @@ namespace kernels {
 namespace {
 #include "landmask.inc"
 
-inline float clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
-inline float smooth(float a, float invWidth, float x) {  // Hermite smoothstep from a
-    const float t = clamp01((x - a) * invWidth);
-    return t * t * (3 - 2 * t);
-}
+// fmadd.s on the P4 (always_inline: the pragma above stops GCC inlining it on its own).
+__attribute__((always_inline)) inline float fma_(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+
+constexpr int N = kLandFaceN;
+constexpr float kLandK = 0.5f * N * 256;             // the face coordinate, 8 bits of fraction
+constexpr float kLandOff = (0.5f * N - 0.5f) * 256;  // cell centres at .5
+constexpr float kLandHi = (N - 1.001f) * 256;        // so that i0 + 1 stays on the face
 
 // The cube face and the position on it (in cells, 8 bits of fraction, cell centres at .5)
 // under a direction.
 inline void cubeCell(Vec3f n, int& face, float& fu, float& fv) {
-    constexpr int N = kLandFaceN;
     const float ax = std::fabs(n.x), ay = std::fabs(n.y), az = std::fabs(n.z);
     float a, b, m;
     if (ax >= ay && ax >= az) {
@@ -36,7 +44,6 @@ inline void cubeCell(Vec3f n, int& face, float& fu, float& fv) {
 }  // namespace
 
 int landBit(Vec3f n) {
-    constexpr int N = kLandFaceN;
     int face;
     float fu, fv;
     cubeCell(n, face, fu, fv);
@@ -45,23 +52,23 @@ int landBit(Vec3f n) {
 }
 
 // Integer bilinear between cell centres; the two cells of a row read from one word (the
-// face's last column is never i0, so i0 + 1 is in the same row).
+// face's last column is never i0, so i0 + 1 is in the same row). m is the largest of the
+// three magnitudes whichever face it picks.
 int landCoverage(Vec3f n) {
-    constexpr int N = kLandFaceN;
     const float ax = std::fabs(n.x), ay = std::fabs(n.y), az = std::fabs(n.z);
-    float a, b, m;
+    const float m = std::fmax(std::fmax(ax, ay), az);
+    float a, b;
     int face;
     if (ax >= ay && ax >= az) {
-        face = n.x >= 0 ? 0 : 1, a = n.y, b = n.z, m = ax;
+        face = n.x >= 0 ? 0 : 1, a = n.y, b = n.z;
     } else if (ay >= az) {
-        face = n.y >= 0 ? 2 : 3, a = n.x, b = n.z, m = ay;
+        face = n.y >= 0 ? 2 : 3, a = n.x, b = n.z;
     } else {
-        face = n.z >= 0 ? 4 : 5, a = n.x, b = n.y, m = az;
+        face = n.z >= 0 ? 4 : 5, a = n.x, b = n.y;
     }
-    const float k = (0.5f * N * 256) / m;  // 8 bits of fraction
-    constexpr float off = (0.5f * N - 0.5f) * 256, hi = (N - 1.001f) * 256;
-    const int iu = (int)std::fmin(std::fmax(a * k + off, 0.0f), hi);
-    const int iv = (int)std::fmin(std::fmax(b * k + off, 0.0f), hi);
+    const float k = kLandK / m;
+    const int iu = (int)std::fmin(std::fmax(fma_(a, k, kLandOff), 0.0f), kLandHi);
+    const int iv = (int)std::fmin(std::fmax(fma_(b, k, kLandOff), 0.0f), kLandHi);
     const int i0 = iu >> 8, tx = iu & 255, j0 = iv >> 8, ty = iv & 255;
     const uint32_t* r0 = &kLandMask[(face * N + j0) * (N / 32) + (i0 >> 5)];
     const uint32_t* r1 = r0 + N / 32;
@@ -80,58 +87,136 @@ int landCoverage(Vec3f n) {
     return (top << 8) + (bot - top) * ty;
 }
 
-void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* outR, int16_t* outG, int16_t* outB) {
-    for (int i = 0; i < n; ++i) {
-        const float u = u0 + du * i, u2 = u * u;
-        const float e = p.eA + u * p.eR - u2 * p.eF;
-        const float len = 1.0f + u2 + p.v2;
+// --- Shading --------------------------------------------------------------------------------
+// Everything a span's rays need, in the order globe_kernels_fpu.S reads it (the K_ offsets
+// there; checked below). Colours are RGB565 steps * 64 throughout: scaling every colour term by
+// 64 scales each sum's exact value by 64, which rounding keeps, so the * 64 at the end is
+// folded in for nothing.
+struct ShadeK {
+    float u0, du, eA, eR, eF, lv, K1, one;      // 0
+    float A[3], R[3], F[3], E[3];               // 8: row, right * 2, fwd, the eye
+    float sun[3], sat[3], cosFoot;              // 20
+    float landK, landOff, landHi, landScale;    // 27
+    float invTw, twO, three, mtwo;              // 31: the terminator, and 3 - 2t
+    float c02, c08, s2, o2, c078, c022, c03;    // 35: brightness, the limb's light
+    float half, c107, maxRB, maxG;              // 42
+    float nO[3], dN[3], dO[3], dD[3];           // 46: night ocean, night land - ocean, day...
+    float atm[3], foot[3], space[3];            // 58
+    float invGlow, c075, c082, c018;            // 67
+    float tab0[6], tab1[6];                     // 71: nO, dO and the same at L = 1 (land)
+    int32_t spaceOut[3];                        // 83: space's output
+    const uint32_t* mask;                       // 86
+};
+static_assert(offsetof(ShadeK, A) == 8 * 4 && offsetof(ShadeK, sun) == 20 * 4 && offsetof(ShadeK, landK) == 27 * 4 &&
+                  offsetof(ShadeK, invTw) == 31 * 4 && offsetof(ShadeK, c02) == 35 * 4 &&
+                  offsetof(ShadeK, half) == 42 * 4 && offsetof(ShadeK, nO) == 46 * 4 &&
+                  offsetof(ShadeK, atm) == 58 * 4 && offsetof(ShadeK, invGlow) == 67 * 4 &&
+                  offsetof(ShadeK, tab0) == 71 * 4 && offsetof(ShadeK, spaceOut) == 83 * 4 &&
+                  offsetof(ShadeK, mask) == 86 * 4,
+              "ShadeK as globe_kernels_fpu.S reads it");
+
+namespace {
+inline int16_t out16(float c, float hi) { return (int16_t)(int)std::fmin(c, hi); }
+
+void makeK(const ShadeParams& p, float u0, float du, ShadeK& K) {
+    K.u0 = u0, K.du = du, K.eA = p.eA, K.eR = p.eR, K.eF = p.eF;
+    K.lv = 1.0f + p.v2;
+    K.K1 = p.K1, K.one = 1.0f;
+    const Vec3f* v[6] = {&p.A, &p.right2, &p.fwd, &p.E, &p.sun, &p.satDir};
+    float* dst[6] = {K.A, K.R, K.F, K.E, K.sun, K.sat};
+    for (int k = 0; k < 6; ++k) dst[k][0] = v[k]->x, dst[k][1] = v[k]->y, dst[k][2] = v[k]->z;
+    K.cosFoot = p.cosFoot;
+    K.landK = kLandK, K.landOff = kLandOff, K.landHi = kLandHi, K.landScale = p.landScale;
+    K.invTw = p.invTw, K.twO = p.tw * p.invTw, K.three = 3.0f, K.mtwo = -2.0f;
+    K.c02 = 0.2f, K.c08 = 0.8f, K.s2 = 1 / 0.45f, K.o2 = 0.3f * K.s2, K.c078 = 0.78f, K.c022 = 0.22f, K.c03 = 0.3f;
+    K.half = 0.5f, K.c107 = 1.07f, K.maxRB = 31.0f * 64, K.maxG = 63.0f * 64;
+    const Steps* st[7] = {&p.nO, &p.dN, &p.dO, &p.dD, &p.atm, &p.footAdd, &p.space};
+    float* sd[7] = {K.nO, K.dN, K.dO, K.dD, K.atm, K.foot, K.space};
+    for (int k = 0; k < 7; ++k) sd[k][0] = st[k]->r * 64, sd[k][1] = st[k]->g * 64, sd[k][2] = st[k]->b * 64;
+    K.invGlow = p.invGlow, K.c075 = 0.75f, K.c082 = 0.82f, K.c018 = 0.18f;
+    // The night and day colours at no land and at all land, as the shading's fma(dN, L, nO)
+    // makes them (L = 0 or 65536 / 65536).
+    const float L1 = 65536.0f * p.landScale;
+    for (int c = 0; c < 3; ++c) {
+        K.tab0[c] = fma_(K.dN[c], 0.0f, K.nO[c]), K.tab0[3 + c] = fma_(K.dD[c], 0.0f, K.dO[c]);
+        K.tab1[c] = fma_(K.dN[c], L1, K.nO[c]), K.tab1[3 + c] = fma_(K.dD[c], L1, K.dO[c]);
+    }
+    K.spaceOut[0] = out16(K.space[0], K.maxRB), K.spaceOut[1] = out16(K.space[1], K.maxG);
+    K.spaceOut[2] = out16(K.space[2], K.maxRB);
+    K.mask = kLandMask;
+}
+
+inline float clamp01f(float v) { return std::fmin(std::fmax(v, 0.0f), 1.0f); }
+// Hermite smoothstep of x * s + o.
+inline float smooth(float x, float s, float o, const ShadeK& K) {
+    const float t = clamp01f(fma_(x, s, o));
+    return (t * t) * fma_(K.mtwo, t, K.three);
+}
+
+// The C: ray i of the span starting at fi0. With K's colours * 64.
+void shadeK(const ShadeK& K, float fi0, int n, int16_t* outR, int16_t* outG, int16_t* outB) {
+    float fi = fi0;
+    for (int i = 0; i < n; ++i, fi += 1.0f) {
+        const float u = fma_(K.du, fi, K.u0), u2 = u * u;
+        const float e = fma_(-u2, K.eF, fma_(u, K.eR, K.eA));  // E.d
+        const float len = u2 + K.lv;                             // |d|
         const float dd = len * len;
-        const float D1 = e * e - p.K1 * dd;
-        const Vec3f d = p.A + p.right2 * u - p.fwd * u2;
-        const float inv = 1.0f / dd;
-        float r, g, b;
+        const float D1 = fma_(e, e, -(K.K1 * dd));  // the discriminant, * |d|^2
+        const float inv = K.one / dd;
+        float d[3];
+        for (int c = 0; c < 3; ++c) d[c] = fma_(-K.F[c], u2, fma_(K.R[c], u, K.A[c]));
+        float col[3];
         if (D1 >= 0 && e < 0) {
             // On the Earth: the surface point is also its normal.
-            const float t = (-e - std::sqrt(D1)) * inv;
-            const Vec3f P = p.E + d * t;
-            const float sd = dot(P, p.sun);
-            const float L = p.landScale != 0 ? landCoverage(P) * p.landScale : 0.0f;
-            const float k = smooth(-p.tw, p.invTw, sd);
-            const float bright = 0.8f + 0.2f * std::fmax(sd, 0.0f);
-            // night(L) + (day(L) bright - night(L)) k
-            const float nr = p.nO.r + p.dN.r * L, ng = p.nO.g + p.dN.g * L, nb = p.nO.b + p.dN.b * L;
-            r = nr + ((p.dO.r + p.dD.r * L) * bright - nr) * k;
-            g = ng + ((p.dO.g + p.dD.g * L) * bright - ng) * k;
-            b = nb + ((p.dO.b + p.dD.b * L) * bright - nb) * k;
+            const float tn = (e + std::sqrt(D1)) * inv;  // minus the distance along d
+            const Vec3f P = {fma_(-d[0], tn, K.E[0]), fma_(-d[1], tn, K.E[1]), fma_(-d[2], tn, K.E[2])};
+            const float sd = fma_(P.z, K.sun[2], fma_(P.y, K.sun[1], P.x * K.sun[0]));
+            const float L = K.landScale != 0 ? (float)landCoverage(P) * K.landScale : 0.0f;
+            const float k = smooth(sd, K.invTw, K.twO, K);  // night 0 .. day 1
+            const float bright = fma_(K.c02, std::fmax(sd, 0.0f), K.c08);
             // Towards the limb: a little darker, then into the atmosphere's colour.
-            const float edge = 1.0f - D1 * inv;  // sin^2 of the angle of view to the surface
-            const float e2 = edge * edge, w = 0.5f * e2 * edge;
-            const float lit = (0.22f + 0.78f * smooth(-0.3f, 1 / 0.45f, sd)) * w;
-            const float keep = (1.0f - 0.3f * e2) * (1.0f - w);
-            r = r * keep + p.atm.r * lit;
-            g = g * keep + p.atm.g * lit;
-            b = b * keep + p.atm.b * lit;
-            if (dot(P, p.satDir) > p.cosFoot) {
-                r = r * 1.07f + p.footAdd.r;
-                g = g * 1.07f + p.footAdd.g;
-                b = b * 1.07f + p.footAdd.b;
+            const float edge = fma_(-D1, inv, K.one);  // sin^2 of the angle of view to the surface
+            const float e2 = edge * edge, w = (e2 * edge) * K.half;
+            const float lit = fma_(K.c078, smooth(sd, K.s2, K.o2, K), K.c022) * w;
+            const float keep = fma_(-K.c03, e2, K.one) * (K.one - w);
+            const bool foot = fma_(P.z, K.sat[2], fma_(P.y, K.sat[1], P.x * K.sat[0])) > K.cosFoot;
+            for (int c = 0; c < 3; ++c) {
+                // night(L) + (day(L) bright - night(L)) k
+                const float nc = fma_(K.dN[c], L, K.nO[c]), dc = fma_(K.dD[c], L, K.dO[c]);
+                float v = fma_(fma_(dc, bright, -nc), k, nc);
+                v = fma_(K.atm[c], lit, v * keep);
+                if (foot) v = fma_(v, K.c107, K.foot[c]);
+                col[c] = v;
             }
         } else {
-            // The atmosphere's glow beyond the limb, by the ray's closest height.
-            const float h = -D1 * inv * p.invGlow;  // 0 at the surface, 1 at the glow's top
-            float gl = e < 0 ? clamp01(1.0f - h) : 0.0f;
-            gl = 0.75f * gl * gl * gl;
-            const Vec3f Pc = p.E + d * (-e * inv);
-            const float lit = (0.18f + 0.82f * smooth(-0.3f, 1 / 0.45f, dot(Pc, p.sun))) * gl;
-            const float keep = 1.0f - gl;
-            r = p.space.r * keep + p.atm.r * lit;
-            g = p.space.g * keep + p.atm.g * lit;
-            b = p.space.b * keep + p.atm.b * lit;
+            // The atmosphere's glow beyond the limb, by the ray's closest height (1 - gl0 = 0
+            // at the surface, 1 at the glow's top), or space.
+            col[0] = K.space[0], col[1] = K.space[1], col[2] = K.space[2];
+            if (e < 0) {
+                const float gl0 = fma_(D1 * inv, K.invGlow, K.one);
+                if (gl0 > 0) {
+                    const float gl = std::fmin(gl0, K.one);
+                    const float G = (K.c075 * gl) * (gl * gl);
+                    const float s = e * inv;  // the closest point is at -s along d
+                    const Vec3f Pc = {fma_(-d[0], s, K.E[0]), fma_(-d[1], s, K.E[1]), fma_(-d[2], s, K.E[2])};
+                    const float sd = fma_(Pc.z, K.sun[2], fma_(Pc.y, K.sun[1], Pc.x * K.sun[0]));
+                    const float lit = fma_(K.c082, smooth(sd, K.s2, K.o2, K), K.c018) * G;
+                    const float keep = K.one - G;
+                    for (int c = 0; c < 3; ++c) col[c] = fma_(K.atm[c], lit, K.space[c] * keep);
+                }
+            }
         }
-        outR[i] = (int16_t)(std::fmin(r, 31.0f) * 64);
-        outG[i] = (int16_t)(std::fmin(g, 63.0f) * 64);
-        outB[i] = (int16_t)(std::fmin(b, 31.0f) * 64);
+        outR[i] = out16(col[0], K.maxRB);
+        outG[i] = out16(col[1], K.maxG);
+        outB[i] = out16(col[2], K.maxRB);
     }
+}
+}  // namespace
+
+void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b) {
+    ShadeK K;
+    makeK(p, u0, du, K);
+    shadeK(K, 0.0f, n, r, g, b);
 }
 
 void lerpColumnsC(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out) {
@@ -192,9 +277,46 @@ void globe_expand4_pie(const int32_t* r, const int32_t* g, const int32_t* b, int
 void globe_expand2_pie(const int32_t* r, const int32_t* g, const int32_t* b, int quads, const int32_t* tab,
                        uint16_t* out, int swap);
 void globe_lerp8_pie(const int16_t* top, const int16_t* bot, int fy, int octs, int32_t* out);
+void globe_fill8_pie(uint16_t* dst, int octs, uint32_t vv);
+// globe_kernels_fpu.S
+void globe_shade_fpu(const globe::kernels::ShadeK* K, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0);
 }
 namespace globe {
 namespace kernels {
+
+// The assembly shades rays two at a time; an odd span's last ray is shaded as the second of
+// the pair before it (or, alone, the first of a pair) into a scratch pair. Every ray's
+// colour depends on its own index only, so this is the C's span exactly.
+void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b) {
+    if (n <= 0) return;
+    ShadeK K;
+    makeK(p, u0, du, K);
+    if (!usePie) {
+        shadeK(K, 0.0f, n, r, g, b);
+        return;
+    }
+    if (n >= 2) globe_shade_fpu(&K, n >> 1, r, g, b, 0.0f);
+    if (n & 1) {
+        int16_t tr[2], tg[2], tb[2];
+        const int j = n >= 2 ? 1 : 0;
+        globe_shade_fpu(&K, 1, tr, tg, tb, (float)(n - 1 - j));
+        r[n - 1] = tr[j], g[n - 1] = tg[j], b[n - 1] = tb[j];
+    }
+}
+
+// Sixteen-byte stores from the first aligned pixel; the C either side.
+void fill565(uint16_t* p, int n, uint16_t v) {
+    if (usePie && n >= 16 && ((uintptr_t)p & 1) == 0) {
+        const int head = (int)(((16 - ((uintptr_t)p & 15)) & 15) >> 1);
+        const int octs = (n - head) >> 3;
+        fill565C(p, head, v);
+        globe_fill8_pie(p + head, octs, v | ((uint32_t)v << 16));
+        const int done = head + 8 * octs;
+        fill565C(p + done, n - done, v);
+        return;
+    }
+    fill565C(p, n, v);
+}
 
 // The assembly takes the columns from 16-byte aligned stores onward, eight at a time; the C
 // does the few either side. The columns are independent, so the split changes nothing.
@@ -253,6 +375,10 @@ void expandRow565(const int32_t* r, const int32_t* g, const int32_t* b, int S, i
     expandRow565C(r, g, b, S, bxa, bxb, width, th, swap, row);
 }
 #else
+void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b) {
+    shadeSpanC(p, u0, du, n, r, g, b);
+}
+void fill565(uint16_t* p, int n, uint16_t v) { fill565C(p, n, v); }
 void lerpColumns(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out) {
     lerpColumnsC(top, bot, fy, n, out);
 }
@@ -262,7 +388,7 @@ void expandRow565(const int32_t* r, const int32_t* g, const int32_t* b, int S, i
 }
 #endif
 
-void fill565(uint16_t* p, int n, uint16_t v) {
+void fill565C(uint16_t* p, int n, uint16_t v) {
     if (n <= 0) return;
     if (((uintptr_t)p & 2) != 0) {
         *p++ = v;
