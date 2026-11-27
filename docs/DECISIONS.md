@@ -322,3 +322,61 @@ simpler option, note it here, carry on).
   instruction a cycle) puts the cycles saved at about 4.2M a frame for the satellite's Earth
   (5.8 ms a core) and 5.6M for the view from outside (7.8 ms a core), and 1.4-1.5M (about 4 ms)
   for the overlay. The device decides: PSRAM misses on the frame's writes are untouched.
+
+## 2026-11-27: The sky dome drawn by its own kernels, in assembly, straight into the panel's page (-DSKY_ASM)
+(Appended at the end, as it was written alongside other work.)
+- The user's direction (assembly for the heavy lifting) for the dome, which took 41.5-53 ms a
+  frame in M5GFX. lib/sky/src/sky_kernels.{h,cpp} and sky_kernels_p4.S: the stars and the
+  constellation lines' points projected (FPU, two points at a time), the square's background and
+  the sky's disc filled (PIE, 16-byte stores), the lines and rings drawn and the stars stamped
+  (scalar), each with its C twin as the reference and what the host runs; DomeRenderer puts
+  them together (prepare() once a frame, draw() any part). sky::useAsm = false sends every
+  kernel to the C at run time.
+- **Into the panel's page, by two strides.** Pixel (x, y) of the landscape screen is
+  base[x xStride + y yStride] (the Tab5 the usual way up: base = page + 1279 * 720, -720, +1;
+  turned: page + 719, +720, -1; a row-major canvas: buffer, 1, width), native RGB565 (a byte swap
+  for M5Canvas's order is there for the stars and done to the other colours by DomeRenderer).
+  The fill runs down screen columns, which are the page's rows; the work is sorted into bands
+  of 32 screen columns (32 page rows, 38 KB), each filled and then drawn on while it is in the
+  cache, so the lines, rings and stars cost few PSRAM misses of their own.
+- **A projection with no square root, division or arctangent.** For a unit vector the dome's
+  pixels per unit of horizontal distance is acos(z) / sqrt(1 - z^2) times 2R / pi, a smooth
+  function of the altitude's sine z alone on [0, 1]: a degree-6 Chebyshev interpolant (within
+  3e-6) with the radius and the 1/16-pixel scale folded in, the dome's orientation folded into
+  the matrix's rows. Within 0.006 px of domeProject (which the planets, the Moon and the labels
+  still use) over the whole catalogue, six frames and domes (test_sky).
+- **The lines' great circles cut once, not each frame.** Each segment is cut into pieces of 4
+  degrees or less when the renderer is made (2,144 int16 points for 743 segments), so a frame
+  projects points like stars instead of an acos, a normalisation and an atan per piece. A piece
+  that crosses the horizon is cut where it crosses it: the lines now reach the horizon's ring,
+  where they used to stop up to 4 degrees short.
+- **Its own pixel rules, matched bit for bit by the assembly (not M5GFX's):** a line between
+  1/16-pixel end points is its end pixels and one pixel per column (or row) at the centre's
+  height, so it moves smoothly as the sky turns; the disc is the pixels whose centres are within
+  the radius; the rings (horizon, 30 and 60 degrees up, now at their exact radii) are polygons of
+  6-pixel pieces drawn by the line kernel; the stars keep SkyDomeScreen's stamps (a disc of
+  radius 2-4 by magnitude, a cross, a pixel), with the faint ones' mix into the sky in 32nds
+  rather than float (one RGB565 step at most). Side by side with SkyDomeScreen's M5GFX drawing
+  (tools/sky_pie_check/run.sh WORK render) the two look the same.
+- **Bit for bit as lib/globe and lib/astro do it:** sky_kernels.cpp sets fp-contract off by a
+  pragma and fuses only where it writes fma_(); every operation in the assembly is the C's in
+  the same order. tools/sky_pie_check (qemu with the P4's PIE; C built with contraction off and
+  on, both readings of the PIE manual's open questions): 180 frames' stars and points and random
+  int16 vectors with their edge cases (every coordinate the same), 4,000 fills in pages of every
+  shape both ways up, 6,000 cases of segments and 3,000 of stars in random clips of both page
+  layouts and a row-major canvas, and 48 whole domes on random screens: 0 pixels differ, and a
+  dome drawn in odd slices is the same as drawn whole. The host's C gives the P4's digest of 40
+  domes. Mutations (a coefficient's register, the line's centre, the fill's tail, a blend
+  weight) are each caught.
+- Instructions a frame under qemu (COUNT=1; Glasgow, 28 Nov 18:00 UTC, the 600 x 600 square):
+  Bortle 5 (1,967 stars brighter than 5.2, 920 above the horizon, 693 line pieces) C 3.66M ->
+  assembly 0.70M: the fill 2.85M -> 0.14M, all of draw() 3.24M -> 0.40M, the stars' projection
+  122k -> 67k (34 a star), prepare() 0.43M -> 0.31M (0.17M of it the C that sorts into bands);
+  a dark sky (3,186 stars, 1,530 up) 3.83M -> 0.82M. SkyDomeScreen's own sums with plain pixel
+  writes (no M5GFX) were 4.22M.
+- On the Tab5 it should be bound by the PSRAM, not the instructions (0.7M, about 2-2.5 ms): the
+  square is 720 KB, 11,250 cache lines written once, about 7 ms on one core if each costs a
+  ~230-cycle line fill (misses don't overlap), about half that drawn as two halves on both
+  cores (draw() is const and any slicing gives the same pixels). To be measured.
+- The renderer holds 84 KB at Bortle 5, 101 KB in a dark sky, through allocation functions it
+  is given (malloc by default): internal RAM saves its own PSRAM misses (under a millisecond).
