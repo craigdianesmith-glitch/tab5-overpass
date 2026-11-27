@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "app/Settings.h"
+#include "passes.h"
 
 struct Location {
     double lat;
@@ -30,15 +31,27 @@ struct PassRow {
     bool visible;
     bool nakedEye;        // brighter than the sky's limit at its best
     bool magApprox;       // its brightness from a typical standard magnitude, not its own
+    double shadowInJd;    // the moment it vanishes into the Earth's shadow while up (0: doesn't)
+    uint8_t visibleEnds;  // astro::Pass::End: why its visible part ends
 };
 
 // The predictor's latest run: every pass reaching the minimum elevation in the next 48 hours,
 // by rise time. Made whole off to the side and swapped in, so the UI never waits on the maths.
+// A pass's track worked out up front (the user: "computed and cached up front of any pass to
+// keep it smooth"): every 5 s from rise to set, for the sky dome and the views.
+struct CachedTrack {
+    uint32_t norad;
+    double aosJd;
+    std::vector<astro::PassPoint> points;
+};
+
 struct PassTable {
     time_t computedAt;
     uint32_t locationVersion;
     std::vector<PassRow> rows;
+    std::vector<CachedTrack> tracks;  // the next naked-eye passes' (up to kCachedTracks)
 };
+constexpr int kCachedTracks = 50;
 
 namespace AppState {
 

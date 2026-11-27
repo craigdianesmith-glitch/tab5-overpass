@@ -142,6 +142,20 @@ void drawCard(time_t now) {
     c.setTextColor(now >= start ? theme::ON : theme::AMBER);
     c.drawString(now >= start ? (now <= end ? String("up now") : String("just ended")) : inHowLong(now, start),
                  CARD_X + CARD_W - 24, CARD_Y + 48);
+    // Watch it vanish (DESIGN.md 7.7): when the pass ends in the Earth's shadow, the second it
+    // fades out, counted down once it's up.
+    if (next->visibleEnds == 1 /* astro::Pass::End::Shadow */ && next->shadowInJd > 0) {
+        const time_t gone = unixOf(next->shadowInJd);
+        String v = "vanishes into shadow at " + timetext::clock(gone, zone);
+        if (now >= start && now < gone) {
+            const long sLeft = (long)(gone - now);
+            v = "vanishes into shadow in " + (sLeft >= 60 ? String(sLeft / 60) + " min " : String("")) + String(sLeft % 60) + " s";
+        }
+        c.setTextDatum(TR_DATUM);
+        c.setTextSize(2);
+        c.setTextColor(theme::AMBER);
+        c.drawString(v, CARD_X + CARD_W - 24, CARD_Y + 92);
+    }
     // (Brightness only when it's known: the line has to fit the card.)
     char line[160];
     snprintf(line, sizeof line, "%s %s  -  %s to %s  -  highest %.0f deg%s%s", timetext::date(start, zone).c_str(),

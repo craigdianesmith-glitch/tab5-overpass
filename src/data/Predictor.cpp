@@ -101,6 +101,8 @@ void run(const String &csv, time_t fetchedAt) {
             row.visible = p.visible;
             row.nakedEye = p.nakedEye;
             row.magApprox = !known;
+            row.shadowInJd = p.shadowInJd;
+            row.visibleEnds = (uint8_t)p.visibleEnds;
             table->rows.push_back(row);
             if (s->norad() == kIss) {
                 char a[24], m[24], l[24];
@@ -123,13 +125,27 @@ void run(const String &csv, time_t fetchedAt) {
     std::sort(table->rows.begin(), table->rows.end(), [](const PassRow &a, const PassRow &b) {
         return (a.visible ? a.visStartJd : a.aosJd) < (b.visible ? b.visStartJd : b.aosJd);
     });
+    // The next naked-eye passes' tracks, worked out now so that opening one is instant.
+    const uint32_t tTracks = millis();
+    for (const auto &r : table->rows) {
+        if ((int)table->tracks.size() >= kCachedTracks) break;
+        if (!r.nakedEye) continue;
+        for (const auto &sp : sats) {
+            if (sp->norad() != r.norad) continue;
+            astro::PassSettings ts;
+            ts.stdMag = r.norad == kIss ? kIssStdMag : TYPICAL_STD_MAG;
+            table->tracks.push_back({r.norad, r.aosJd, astro::passTrack(*sp, o, r.aosJd, r.losJd, ts)});
+            break;
+        }
+    }
+    const uint32_t tracksMs = millis() - tTracks;
     AppState::setPasses(table);
     const uint32_t predictMs = millis() - t0;
     Serial.printf("[predict] %u satellites (%d unreadable, %d with old elements), elements %ld h old: %d passes, %d visible, "
-                  "%d naked-eye (Bortle %d), in %u ms (+%u ms reading), slowest %u ms (%u)\n",
+                  "%d naked-eye (Bortle %d), in %u ms (+%u ms reading, +%u ms for %u tracks), slowest %u ms (%u)\n",
                   (unsigned)sats.size(), skipped, stale, (long)((now - fetchedAt) / 3600), total, visible, nakedEye, bortle,
                   (unsigned)predictMs,
-                  (unsigned)parseMs, (unsigned)slowest, (unsigned)slowestNorad);
+                  (unsigned)parseMs, (unsigned)tracksMs, (unsigned)table->tracks.size(), (unsigned)slowest, (unsigned)slowestNorad);
     // Memory after each run, for soak tests: what's free now, the largest block, the least
     // ever free.
     Serial.printf("[heap] internal %u free (largest %u, least ever %u), PSRAM %u free (largest %u, least ever %u)\n",
