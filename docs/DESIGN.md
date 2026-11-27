@@ -262,6 +262,21 @@ Match overhead's visual language (fonts, colours, buttons). Dark theme with red-
 - It says how far ahead it can be trusted: the elements' error grows by minutes a week out.
 - Built after M4 (it uses the pass list's data). Weather: docs/DECISIONS.md.
 
+### 7.7 Signature features (the user's choice, 27 Nov 2026)
+To be as distinctive as overhead (its 3D landing view, synthesised engines, the ghost):
+1. **Threads the stars.** The sky dome shows the pass against the real sky at its time, and
+   says what it crosses: "passes between Vega and Deneb at 18:28:40", "rises in the WSW below
+   Orion". For finding it, and for photographers.
+2. **Watch it vanish.** The second the satellite enters the Earth's shadow (it fades out in
+   mid-sky) is predicted, counted down on the pass card and the dome, and in the 3D views the
+   Earth's shadow is drawn in space with the satellite flying into it.
+3. **Sound and voice.** A soft synthesised tone that follows the pass (rising as it climbs,
+   fading as it sets), a chime as it slips into shadow, and a spoken heads-up ("ISS rising in
+   the west-south-west in two minutes, brightness minus one point nine"), in overhead's way
+   (clips generated on the host, IMA ADPCM, no network).
+Also offered and kept for later: what's below it (names under the ground track), orbital
+sunrise in the view from outside.
+
 ---
 
 ## 8. Alerts
