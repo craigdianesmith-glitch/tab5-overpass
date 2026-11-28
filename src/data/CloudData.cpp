@@ -115,6 +115,10 @@ const char *get(const String &url, size_t maxBody, Answer &a) {
     http.setTimeout(20000);
     http.setUserAgent(OVERPASS_USER_AGENT);
     http.setReuse(false);
+    // HTTP/1.0: the answer comes whole, to the connection's close, not chunked. GeoServer chunks its
+    // PNG for HTTP/1.1, and HTTPClient's chunk reading timed out part way (-11) in three of the first
+    // six fetches on the Tab5 (28 Nov 2026); the decoder still refuses a PNG cut short.
+    http.useHTTP10(true);
     const char *keys[] = {"Warning", "Content-Type"};
     http.collectHeaders(keys, 2);
     const char *why = nullptr;
@@ -315,6 +319,9 @@ void service() {
     if (!g_began || !g_enabled.load()) return;
     const time_t now = time(nullptr);
     if (now < 1700000000) return;  // the clock isn't set yet
+    // Not before the first pass table: the start's fetch broke off three times in four alongside the
+    // first prediction (and the sounds being made), both on core 0 (28 Nov 2026).
+    if (AppState::passesVersion() == 0) return;
     const clouds::Ask ask = g_sched.next(now, g_onScreen.load());
     if (ask != clouds::Ask::Nothing) {
         check(ask);

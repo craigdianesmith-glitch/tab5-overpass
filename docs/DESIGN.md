@@ -10,7 +10,7 @@
 A Tab5 firmware that:
 
 1. Predicts **visible** satellite passes (satellite sunlit, observer's sky dark, above a minimum elevation) for the user's home location.
-2. **Alerts** before each visible pass using overhead's alert sounds.
+2. **Alerts** before each visible pass, with sounds of its own (synthesised on the device; §8).
 3. Shows a **sky dome** (N/E/S/W compass, bright stars, constellation lines, Moon) with an **animated simulation** of the pass.
 4. Tapping the satellite opens a **detail screen** with live and factual information.
 5. From the detail screen, a **"Satellite's view"** button zooms out to a 3D globe (reusing overhead's 3D library) showing continents, the home point, the satellite's sub-point, ground track and coverage footprint.
@@ -73,8 +73,8 @@ src/
   ui/
     PassListScreen.*  SkyDomeScreen.*  DetailScreen.*  GlobeScreen.*  SettingsScreen.*
     SkyProjection.*        alt/az ↔ screen XY
-  alerts/
-    AlertScheduler.*       schedules + fires alerts, uses overhead sound module
+  app/Alerts.*             the alerts on the Tab5: sounds, banner, auto sky view (§8)
+lib/alerts/                schedule, filters, quiet hours, idle rule, sound synthesis (host-tested)
 lib/
   overhead_shared/         copied modules (see §3)
   sgp4/                    third-party SGP4 (see §5.2)
@@ -90,7 +90,7 @@ test/                      PlatformIO native unit tests (host)
 | UI loop | 1 | high | input, drawing, ~30–60 fps |
 | Net task | 0 | low | NTP, daily catalogue fetch |
 | Predictor task | 0 | low | recompute passes on new data, location change, or every 6 h |
-| Alert check | timer (1 s) | — | compares now vs scheduled alerts, posts sound event to UI |
+| Alert check | 1 (UI loop) | — | once a second on the UI loop: compares now with the schedule, plays the sound, shows the banner |
 
 Shared state is guarded by a mutex. The predictor builds a new pass list off to the side and swaps the pointer in under the lock, so the UI never waits on maths.
 
@@ -270,7 +270,8 @@ Match overhead's visual language (fonts, colours, buttons). Dark theme with red-
 ### 7.5 Settings (extend overhead's)
 - WiFi, location, timezone (reused).
 - Min elevation (5–30°), twilight threshold (−6/−9/−12°), max magnitude, favourites list.
-- Alert lead times (multi-select: 15, 5, 1 min, and "at rise"), quiet hours, volume, sound choice (from overhead's sounds).
+- Alert lead times (multi-select: 15, 5, 1 min, and "at rise"), quiet hours, volume, mute, "Sky view on alerts": on
+  Settings' Alerts page (built M5, §8). No sound choice: Overpass has its own two sounds.
 - Data groups, manual "refresh now", element age display.
 - Sky orientation (E left/right), night (red) mode.
 
@@ -302,13 +303,40 @@ sunrise in the view from outside.
 
 ## 8. Alerts
 
-- After each prediction run, rebuild the alert schedule from visible passes that match the filters.
-- At each lead time: play the alert sound, show a toast with satellite, time and direction ("ISS in 5 min, rising in the WSW, max 62°"). Tap the toast → Sky Dome for that pass.
-- At visible-start: a distinct "now" sound, and the Sky Dome jumps to Live if the device is idle on the home screen.
-- Respect quiet hours and a global mute. Never repeat the same alert after a re-prediction (key alerts by `noradId + round(aosJd)`).
-- Fix any sound-sync issues seen in overhead before reusing the module (overhead's parked issue list mentions sound sync drifting).
+Built in M5 (28 Nov 2026); lib/alerts (pure, host-tested: test/test_alerts) and src/app/Alerts.*.
 
----
+- **Schedule.** Rebuilt whenever the predictor publishes a new pass table (or the lead times or
+  the brightness filter change), checked once a second on the UI loop. A pass is alerted if any of
+  it is visible and its peak magnitude is at least as bright as Settings' "Brighter than mag"
+  (default 3.0), or always for the favourites (ISS, Tiangong, Hubble: overpass_config.h). Unknown
+  brightness: favourites only.
+- **Lead times** (any of them): 15, 5 and 1 minutes before the pass can first be seen (its
+  visible start), and "at rise" - that moment. Default: 5 min and at rise. An alert is keyed by
+  `noradId + round(aosJd)` to the minute and the lead, matched within 2 minutes, and remembered
+  across rebuilds, so a re-prediction never repeats one. One that is more than 90 s late (the
+  schedule made after its time) is let go; if one pass has several due at once, only the latest
+  lead sounds.
+- **At each lead time:** the chime, and a banner across the top bar over whichever screen is up:
+  "ISS (ZARYA) in 5 min" / "rising in the WSW, max 62°, mag -1.9" ("appears in the" when it comes
+  out of the Earth's shadow already up). **At rise:** the brighter "now" sound, "ISS (ZARYA) - up
+  now". The banner stays 20 s; a tap on it opens the pass's sky dome (or sends it to Live if that
+  dome is up). It is painted into the screen's canvas only for its pushes (screen.h), so taking it
+  down needs no redraw; the globe paints it into its own frames (screen::paintOverlay), and it sits
+  above everything the sky dome draws into its pages.
+- **Sky view on alerts** (Settings, on by default; the user's request): when an alert goes off with
+  the Tab5 idle - on home or a globe, no finger on it and untouched for 60 s - it opens the pass's
+  sky dome itself, as the tap does; with that pass's dome already up, the rise sends it to Live
+  (unless touched in the last 10 s: a scrub). Anywhere else (Settings, WiFi, location or satellite
+  search, details, credits) or touched lately: the banner and sound only.
+- **Quiet hours** (default 23:00-07:00, whole hours, the location's time zone) and **mute** silence
+  the sound only: the banner and the sky view still happen. Volume 0-100 % (M5.Speaker's master
+  volume), with the two sounds to try on the Alerts page.
+- **Sounds:** Overpass's own, synthesised at boot into PSRAM (lib/alerts/src/alert_sound.h): the
+  chime two soft bell strikes a fifth apart (A5, E6; 0.85 s), the "now" a quick rising C major
+  arpeggio in FM (1.1 s); 48 kHz mono, peak 0.7 of full scale, click-free attack, ending on 0.
+  Nothing from overhead's sound engine (its licence is non-commercial), so no sync issue carried over.
+- **Not built yet:** "Remind me" (§7.6: a pin forcing an alert for one pass) - the Planner's;
+  the spoken heads-up (§7.7.3).
 
 ## 9. Performance and memory budgets
 
@@ -338,7 +366,7 @@ Precompute star unit vectors once. Per frame, only rotate by the sidereal angle 
 
 **M4 — Pass List + visual group + caching.** Full catalogue, SD cache, element-age badge, offline boot.
 
-**M5 — Alerts.** Scheduler, sounds, toasts, quiet hours.
+**M5 — Alerts.** Scheduler, sounds, toasts, quiet hours. (Built 28 Nov 2026, §8; plus the auto sky view.)
 
 **M6 — Detail screen + facts file.**
 

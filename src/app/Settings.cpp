@@ -32,7 +32,15 @@ Settings loadSettings() {
     if (s.bortle < 1 || s.bortle > 9) s.bortle = DEFAULT_BORTLE;
     s.clouds = prefs.getBool("clouds", true);
     s.names = prefs.getBool("names", false);
+    s.alerts.leads = prefs.getUChar("aleads", DEFAULT_ALERT_LEADS) & 0x0F;
+    s.alerts.volumePct = std::min<uint8_t>(prefs.getUChar("avol", DEFAULT_ALERT_VOLUME_PCT), 100);
+    s.alerts.mute = prefs.getBool("amute", false);
+    s.alerts.quiet = prefs.getBool("aquiet", true);
+    s.alerts.quietFrom = prefs.getUChar("aqfrom", DEFAULT_QUIET_FROM_H) % 24;
+    s.alerts.quietUntil = prefs.getUChar("aquntil", DEFAULT_QUIET_UNTIL_H) % 24;
+    s.alerts.skyView = prefs.getBool("askyview", true);
     prefs.end();
+    if (!(s.maxMagnitude >= -4.0f && s.maxMagnitude <= 8.0f)) s.maxMagnitude = DEFAULT_MAX_MAGNITUDE;
 
     s.brightnessPct = std::min<uint8_t>(std::max<uint8_t>(s.brightnessPct, 10), 100);
     if (!(s.lat >= -90 && s.lat <= 90 && s.lon >= -180 && s.lon <= 180)) {
@@ -87,5 +95,25 @@ void saveNames(bool on) {
     Preferences prefs;
     prefs.begin(NAMESPACE, false);
     prefs.putBool("names", on);
+    prefs.end();
+}
+
+void saveAlertPrefs(const AlertPrefs &a) {
+    Preferences prefs;
+    prefs.begin(NAMESPACE, false);
+    prefs.putUChar("aleads", a.leads);
+    prefs.putUChar("avol", a.volumePct);
+    prefs.putBool("amute", a.mute);
+    prefs.putBool("aquiet", a.quiet);
+    prefs.putUChar("aqfrom", a.quietFrom);
+    prefs.putUChar("aquntil", a.quietUntil);
+    prefs.putBool("askyview", a.skyView);
+    prefs.end();
+}
+
+void saveMaxMagnitude(float mag) {
+    Preferences prefs;
+    prefs.begin(NAMESPACE, false);
+    prefs.putFloat("maxmag", mag);
     prefs.end();
 }

@@ -7,6 +7,7 @@
 #include "astro.h"
 #include "clock_zone.h"
 #include "data/Catalogue.h"
+#include "overpass_config.h"
 #include "screen.h"
 #include "ui/Theme.h"
 #include "ui/TimeText.h"
@@ -26,8 +27,6 @@ constexpr int EARLIER_X = 1256 - 2 * PAGE_W - 12, LATER_X = 1256 - PAGE_W;
 constexpr int SHOW_X = 1256 - 240, SHOW_W = 240, SHOW_H = 32;
 constexpr int STATUS_Y = 690;
 
-// Favourites: always in the list (and, from M5, alerted): the ISS, Tiangong, Hubble.
-constexpr uint32_t kFavourites[] = {25544, 48274, 20580};
 
 time_t g_shownSecond = 0;
 uint32_t g_shownPasses = UINT32_MAX;
@@ -38,11 +37,8 @@ std::vector<const PassRow *> g_list;  // the visible passes shown, still to come
 uint32_t g_chosen = 0;
 double g_chosenAos = 0;
 
-bool isFavourite(uint32_t norad) {
-    for (uint32_t f : kFavourites)
-        if (f == norad) return true;
-    return false;
-}
+// Favourites (overpass_config.h): always in the list, and alerted.
+bool isFavourite(uint32_t norad) { return isFavouriteSatellite(norad); }
 
 int zoneNow() {
     Location loc = AppState::location();

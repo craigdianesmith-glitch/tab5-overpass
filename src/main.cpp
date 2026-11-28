@@ -12,6 +12,7 @@
 #include <esp_heap_caps.h>
 #include <mbedtls/platform.h>
 
+#include "app/Alerts.h"
 #include "app/AppState.h"
 #include "passes.h"
 #include "fast_orbit.h"
@@ -26,6 +27,7 @@
 #include "overhead_shared_config.h"
 #include "overpass_config.h"
 #include "screen.h"
+#include "ui/AlertsScreen.h"
 #include "ui/CreditsScreen.h"
 #include "ui/DetailScreen.h"
 #include "ui/GlobeScreen.h"
@@ -54,7 +56,7 @@
 
 namespace {
 
-enum class Screen { HOME, SETTINGS, WIFI, LOCATION, SEARCH, DETAIL, VIEW, DOME, CREDITS };
+enum class Screen { HOME, SETTINGS, WIFI, LOCATION, SEARCH, DETAIL, VIEW, DOME, CREDITS, ALERTS };
 Screen g_screen = Screen::HOME;
 // Where the WiFi screen's Back goes: Settings, or home when it was put up at
 // boot for want of a network.
@@ -236,6 +238,63 @@ void openLocation() {
     locationScreenDraw();
 }
 
+// For a pass alert taking the Tab5 to the sky dome (its banner tapped, or the automatic sky
+// view): the screen up left as its own way out would leave it.
+void leaveForDome() {
+    if (g_screen == Screen::VIEW) globeLeave();
+    if (g_screen == Screen::DOME) skyDomeLeave();
+    if (g_screen == Screen::WIFI) AppState::setUiOwnsWifi(false);
+}
+
+bool domeShows(uint32_t norad, double aosJd) {
+    return g_screen == Screen::DOME && g_domeNorad == norad && fabs(g_domeAos - aosJd) < 2.0 / 86400;
+}
+
+// The pass alerts (app/Alerts.h), once a loop after the screen's own work: the schedule once a
+// second, and what an alert going off asks of the screens.
+void checkAlerts(bool touching) {
+    passalerts::Context ctx;
+    ctx.where = g_screen == Screen::HOME   ? alerts::Where::Home
+                : g_screen == Screen::VIEW ? alerts::Where::Globe
+                : g_screen == Screen::DOME ? alerts::Where::Dome
+                                           : alerts::Where::Busy;
+    ctx.touching = touching;
+    ctx.msSinceTouch = millis() - g_lastTouchMs;
+    ctx.globeUp = g_screen == Screen::VIEW;
+    if (g_screen == Screen::DOME) {
+        ctx.domeNorad = g_domeNorad;
+        ctx.domeAosJd = g_domeAos;
+    }
+    switch (passalerts::tick(ctx)) {
+    case passalerts::Want::OPEN_DOME: {
+        const uint32_t norad = passalerts::passNorad();
+        const double aos = passalerts::passAos();
+        leaveForDome();
+        openDome(norad, aos);
+        break;
+    }
+    case passalerts::Want::GO_LIVE:
+        skyDomeGoLive();
+        break;
+    case passalerts::Want::NONE:
+        break;
+    }
+}
+
+// The banner tapped: the pass's sky dome (to Live, if it is already up and the pass is on).
+void bannerTapped() {
+    const uint32_t norad = passalerts::passNorad();
+    const double aos = passalerts::passAos();
+    passalerts::bannerDown(g_screen == Screen::VIEW);
+    Serial.println("[alerts] banner tapped: the pass's sky dome");
+    if (domeShows(norad, aos)) {
+        skyDomeGoLive();
+        return;
+    }
+    leaveForDome();
+    openDome(norad, aos);
+}
+
 // The canvas is drawn landscape either way up; only the angle the PPA turns
 // it through changes. Overhead's checkRotation().
 void checkRotation() {
@@ -346,6 +405,11 @@ void asmSearchCheck() {
 //        no glint, no glint or lights, the colour alone; ##L the live clouds, in turn: on, on with
 //        their shadows, off (development builds only)
 //   ##A  the pass search with the assembly and with the C, compared and timed (development builds)
+//   ##J  a pass alert to try (development builds; app/Alerts.h): a synthetic pass of the next visible
+//        pass's satellite, seen from 70 s from now - its 1-minute alert (the chime and the banner) in
+//        10 s, its rise (the "now" sound) in 70 s, whatever the lead times and filters; the auto sky
+//        view as for a real one (leave the Tab5 untouched a minute, on home or a globe, to see it)
+//   ##U  the alert schedule to the log (development builds)
 //   ##!  and one more character: the WiFi watchdog's bench (wifi_watch.h; development builds only),
 //        overhead's "##!" commands, carried out on the net task within its pass (about a second;
 //        longer while a fetch runs), except z/Z, at once from here:
@@ -470,13 +534,16 @@ void serialCommands() {
             Serial.println("[predict] run asked for (##P)");
             predictor::requestRun();
         }
+        if (c == 'J') passalerts::devSynthetic();
+        if (c == 'U') passalerts::devList();
 #endif
         if (c == 'S') {
             if (wifiScreenShowsPassword()) {
                 Serial.println("[screenshot] refused: a WiFi password is on the screen");
             } else {
                 if (g_screen == Screen::VIEW) globeCopyToCanvas();
-                screen::dumpToSerial();
+                // The alert banner is in the canvas only for its pushes (screen.h): drawn in for this.
+                passalerts::withBannerInCanvas([] { screen::dumpToSerial(); });
             }
         }
     }
@@ -530,6 +597,7 @@ void setup() {
     }
     AppState::begin(s);
     M5.Display.setBrightness((uint8_t)(s.brightnessPct * 255 / 100));
+    passalerts::begin();  // the speaker started and the alert sounds made (app/Alerts.h)
     // To a tenth of a degree: the log can end up anywhere, home should not.
     Serial.printf("[settings] near %.1f, %.1f; brightness %u%%\n", s.lat, s.lon, (unsigned)s.brightnessPct);
 
@@ -589,9 +657,31 @@ void setup() {
     splashDone();
 }
 
+// Every 5 minutes: the memory and the tasks' stacks, for soak tests (tools/soak.py reads it). The
+// least-ever figures and the stacks' high-water marks are what a leak or an overflow shows in.
+void healthLine() {
+    static uint32_t last = 0;
+    if (millis() - last < 300000UL) return;
+    last = millis();
+    auto hwm = [](const char *name) -> int {
+        TaskHandle_t t = xTaskGetHandle(name);
+        return t ? (int)uxTaskGetStackHighWaterMark(t) : -1;  // bytes left at the worst (-1: no task)
+    };
+    Serial.printf("[health] up %lu min; internal %u free (least %u, largest %u); PSRAM %u KB free (least %u KB, "
+                  "largest %u KB); stack left: loop %d, globe %d, net %d, predict %d\n",
+                  (unsigned long)(millis() / 60000UL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+                  (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM) / 1024),
+                  (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024), hwm("loopTask"),
+                  hwm("globe"), hwm("net"), hwm("predict"));
+}
+
 void loop() {
     M5.update();
     serialCommands();
+    healthLine();
 
     static uint32_t lastRotationCheck = 0;
     if (millis() - lastRotationCheck > 500) {
@@ -611,6 +701,14 @@ void loop() {
         ty = t.y;
         pressed = t.isPressed();
         clicked = t.wasClicked();
+    }
+    // A pass alert's banner, over whichever screen is up, has its touches before the screen: a tap
+    // opens the pass's sky dome. (The dome and the globe read the touch themselves; the banner is
+    // clear of every control they have.)
+    if (touching && passalerts::bannerHit(tx, ty)) {
+        const bool tapped = clicked;
+        pressed = clicked = false;
+        if (tapped) bannerTapped();
     }
 
     // Live clouds fetch once at the start and then while the globe is in use; not at all with
@@ -701,6 +799,10 @@ void loop() {
             g_screen = Screen::CREDITS;
             creditsEnter();
             break;
+        case SettingsAction::OPEN_ALERTS:
+            g_screen = Screen::ALERTS;
+            alertsScreenEnter();
+            break;
         case SettingsAction::NONE:
             settingsTick();
             break;
@@ -709,6 +811,14 @@ void loop() {
 
     case Screen::CREDITS:
         if (clicked && creditsHandleTouch(tx, ty) == CreditsAction::BACK) goSettings();
+        break;
+
+    case Screen::ALERTS:
+        if (alertsScreenHandleTouch(tx, ty, pressed, clicked) == AlertsAction::BACK) {
+            goSettings();
+            break;
+        }
+        alertsScreenTick();
         break;
 
     case Screen::WIFI:
@@ -739,6 +849,8 @@ void loop() {
         }
         break;
     }
+
+    checkAlerts(touching);
 
     // The WiFi watchdog's restart, if it has asked for one and now is a time it may happen.
     checkWatchdogRestart();

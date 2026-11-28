@@ -1,4 +1,4 @@
-// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) include/screen.h; changes: page mode (the panel's framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin(), pageCanvas() and the rest, at the end; pageWrites() 28 Nov).
+// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) include/screen.h; changes: page mode (the panel's framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin(), pageCanvas() and the rest, at the end; pageWrites() 28 Nov); the overlay kept out of the canvas but for its pushes, and paintOverlay() (Overpass's alert banner, 28 Nov).
 #pragma once
 
 #include <M5Unified.h>
@@ -67,10 +67,17 @@ void keepApart();
 // to be shown on the screen that is up. It is repainted at any flush whose
 // dirty regions touch (x, y, w, h), so a screen redrawing underneath can't
 // wipe it; to show it the first time, mark that region dirty and flush.
-// Taking it down is the caller's business: the screen under it has to be
-// repainted, since the overlay was drawn over its pixels.
+// (Overpass, 28 Nov 2026:) it is painted into the canvas only for the push:
+// the screen's pixels under it are kept and put back once the flush is done,
+// so the canvas holds the screen alone. Taking it down is setOverlay(nullptr,
+// ...) and its region marked dirty and flushed - nothing to redraw.
 using OverlayFn = bool (*)(M5Canvas &canvas);
 void setOverlay(OverlayFn draw, int x, int y, int w, int h);
+// For a screen that draws its frames past the canvas (the globe, into the
+// panel's pages): the overlay, if one is set, painted into `target` (screen
+// coordinates), its font and text style left as they were; true if it drew,
+// with the rect it was given.
+bool paintOverlay(M5Canvas &target, int &x, int &y, int &w, int &h);
 
 // The whole canvas, converted by the PPA to YUV 4:2:0 in the packed layout
 // the P4's H.264 encoder takes (odd lines U Y Y, even lines V Y Y), for

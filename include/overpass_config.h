@@ -17,9 +17,27 @@ constexpr const char *DEFAULT_LABEL = "Glasgow";
 // Pass filters (DESIGN.md 6.4, 6.5), stored from M0, used from M1.
 constexpr float DEFAULT_MIN_ELEVATION_DEG = 10.0f;
 constexpr float DEFAULT_TWILIGHT_DEG = -6.0f;
-constexpr float DEFAULT_MAX_MAGNITUDE = 3.0f;
+// 1.0 (as bright as the brightest stars), not DESIGN's first 3.0: at 3.0 Glasgow had 147 alerts in
+// 48 hours, mostly rocket bodies and Starlinks; the favourites alert whatever their brightness.
+constexpr float DEFAULT_MAX_MAGNITUDE = 1.0f;
 
 constexpr uint8_t DEFAULT_BRIGHTNESS_PCT = 80;
+
+// Pass alerts (DESIGN.md 8): 5 minutes before and at rise (alerts::kLead5 | alerts::kLeadRise),
+// half volume, quiet from 23:00 until 07:00 local time.
+constexpr uint8_t DEFAULT_ALERT_LEADS = 2 | 8;
+constexpr uint8_t DEFAULT_ALERT_VOLUME_PCT = 50;
+constexpr uint8_t DEFAULT_QUIET_FROM_H = 23;
+constexpr uint8_t DEFAULT_QUIET_UNTIL_H = 7;
+
+// The favourites: always in the pass table's highlights and always alerted, however faint:
+// the ISS, Tiangong (CSS Tianhe), Hubble.
+constexpr uint32_t FAVOURITE_NORADS[] = {25544, 48274, 20580};
+inline bool isFavouriteSatellite(uint32_t norad) {
+    for (uint32_t f : FAVOURITE_NORADS)
+        if (f == norad) return true;
+    return false;
+}
 
 // The sky until the user says (or the light-pollution map is in): Bortle 5, suburban.
 constexpr uint8_t DEFAULT_BORTLE = 5;

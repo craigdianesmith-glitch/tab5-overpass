@@ -1217,3 +1217,63 @@ and dropped is in REUSE.md's row.
   framework's libraries rebuilt; writing the cache in one burst still flickers, only for less long.
 - **Still writing flash:** Settings (NVS, a few bytes when changed) and the daily CelesTrak element
   cache (LittleFS). Both are short; watch for a flicker when the elements are saved.
+
+## 28 Nov 2026: pass alerts (M5), with the automatic sky view (user-approved)
+
+- **Where it runs:** the schedule (lib/alerts, plain C++, host-tested) is checked once a second on
+  the UI loop (main.cpp checkAlerts()), not on a task: nothing new on core 0, no spin anywhere, and
+  AppState's lock taken only to copy the table pointer and the settings. The speaker's task
+  (M5Unified's, priority 2) is pinned to core 1; it waits on the I2S DMA. M5.begin() only configures
+  the Tab5's speaker (ES8388 codec, amplifier enable on the IO expander); passalerts::begin() starts
+  it (M5.Speaker.begin()) at boot. The amplifier then stays on.
+- **The filter** is DESIGN 6.5's: visible, and peak magnitude <= Settings' max (default 3.0,
+  stepped -3.0 to 6.0 by 0.5 on the Alerts page; the "maxmag" key already loaded since M0, now
+  saved), or a favourite (ISS, Tiangong, Hubble, moved to overpass_config.h so the pass list and the
+  alerts share them). Not the naked-eye judgement the pass list uses: the user's spec said the
+  magnitude setting. Unknown brightness: favourites only.
+- **Lead times count to the visible start**, not the geometric rise ("ISS in 5 min" means you can
+  see it in 5 minutes); "at rise" is that moment. The countdown in the banner is worked out when it
+  fires (a 5-minute alert sounded 40 s late says "in 4 min").
+- **De-dup:** keyed by norad + round(aosJd * 1440) + lead, matched within 2 minutes (the rounding can
+  tip between runs), the fired list kept across rebuilds for two days. More than 90 s late: let go.
+  Several due for one pass (late schedule, clock jump): one sound, the latest lead.
+- **Quiet hours and mute silence the sound only** (provisional): the banner and the automatic sky
+  view still happen - they are silent, and someone up at 01:00 watching for the ISS wants them; in a
+  Glasgow summer most dark passes fall inside 23:00-07:00. Whole hours (two steppers), the
+  location's zone (clock_zone's timeZoneLocal, with its summer time).
+- **Auto sky view idle rule** (alerts::autoSkyView): home or a globe, no finger down, untouched for
+  60 s -> open the dome. The pass's own dome at its rise -> Live, unless touched in the last 10 s
+  (a shorter guard: someone watching that dome wants Live, only not mid-scrub). Every other screen
+  is "busy". Another pass's dome: left alone.
+- **The banner over every screen:** screen.h's overlay, changed so it is painted into the canvas only
+  for the push and the screen's pixels put back after (screen.cpp keeps them in PSRAM, ~80 KB): the
+  canvas always holds the screen alone, so taking the banner down is one flush of its rect - no
+  screen needs a redraw function, and none loses its state (the WiFi screen, a half-typed search).
+  It sits in the top bar (x 440-1132, y 4-62): clear of Back and home's lens and cog, and above the
+  sky dome's page-drawn parts (y >= 66), so in page mode it is flushed into every page once and
+  survives the dome's frames. The globe draws whole frames into its pages, so it paints the banner
+  itself (screen::paintOverlay, three lines in GlobeScreen.cpp) and tells its page memory. A
+  screenshot (##S) draws the banner into the canvas for the dump.
+- **Sounds synthesised, nothing copied:** overhead's sound engine and recordings are PolyForm
+  Noncommercial and Overpass may be sold, so the two sounds are made from scratch in
+  lib/alerts/src/alert_sound.cpp (bell partials, 2-op FM), at boot, 48 kHz (M5Unified's output rate:
+  no resampling), peak 0.7 of full scale. Listen on a PC: tools/alert_wavs.cpp writes chime.wav and
+  rise.wav. No credit needed (CreditsScreen and LICENSES unchanged).
+- **Deferred:** "Remind me" (DESIGN 7.6): needs a pin on a pass row or the dome, and the dome is being
+  reworked by another helper; the schedule's filter is where a pinned pass would join.
+- **Dev:** `##J` (a synthetic pass 70 s off: 1-minute alert in 10 s, rise in 70 s) and `##U` (the
+  schedule) in development builds.
+
+
+## 28 Nov 2026: alerts on the Tab5; the defaults and three fixes
+
+- **Run on a real pass** (ISS, 16:49 GMT, mag -1.9): the 5-minute chime and banner at 16:44:51, the
+  sky dome opened by itself (home, untouched for 2 minutes); the rise sound at 16:49:51 and the dome
+  to Live.
+- **The default brightness limit is 1.0, not 3.0** (the user's choice): at 3.0 the schedule held 147
+  alerts for 48 hours, about three an hour, mostly rocket bodies and Starlinks. Favourites (ISS,
+  Tiangong, Hubble) alert whatever their brightness. Changeable on the Alerts page.
+- **The sounds are made from a sine table** with a decay factor a sample: made with sinf and expf a
+  sample they held the boot up 4.5 s. The samples differ from before by at most 13 in 32,767.
+- **The start's cloud fetch waits for the first pass table:** alongside the first prediction it broke
+  off three times in four (a read timeout at about 30 KB).

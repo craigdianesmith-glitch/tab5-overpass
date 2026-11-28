@@ -1,11 +1,11 @@
 // Settings: brightness, the time zone (from the location), the globe's live
-// clouds, and the way to the WiFi and location screens. Laid out in overhead's two columns, its widgets.
+// clouds, and the way to the WiFi, location and pass alerts screens. Laid out in overhead's two columns, its widgets.
 // More of DESIGN.md 7.5 joins it as the milestones need it.
 #pragma once
 
 #include <stdint.h>
 
-enum class SettingsAction { NONE, BACK, OPEN_WIFI, OPEN_LOCATION, OPEN_CREDITS };
+enum class SettingsAction { NONE, BACK, OPEN_WIFI, OPEN_LOCATION, OPEN_CREDITS, OPEN_ALERTS };
 
 void settingsEnter();  // reads the current settings from AppState and draws
 void settingsDraw();

@@ -24,3 +24,6 @@ uint32_t skyDomeNorad();
 void skyDomeDevZoom();
 // Leaving it: out of page mode (screen.h).
 void skyDomeLeave();
+// The pass alerts' (src/app/Alerts.cpp): to Live, as the Live button does, if its pass is in
+// progress; false (nothing changed) if it isn't, or no dome is up.
+bool skyDomeGoLive();

@@ -39,9 +39,11 @@ constexpr int ABOUT_LABEL_Y = 600, ABOUT_Y = 626, ABOUT_H = 80;
 constexpr int NAV_H = 90;
 constexpr int LOC_LABEL_Y = 84, LOC_Y = 110;
 constexpr int WIFI_LABEL_Y = 230, WIFI_Y = 256;
-// Then the sky (its Bortle class, with - and +), and the satellite data.
-constexpr int SKY_LABEL_Y = 376, SKY_Y = 402, SKY_H = 96, STEP_W = 80;
-constexpr int DATA_LABEL_Y = 530, DATA_Y = 556, DATA_H = 70, RETRY_W = 170;
+// Then the sky (its Bortle class, with - and +), the satellite data, and the way to the pass
+// alerts' page (28 Nov 2026: the sky 6 pixels shorter and the data 10, for it).
+constexpr int SKY_LABEL_Y = 376, SKY_Y = 402, SKY_H = 90, STEP_W = 80;
+constexpr int DATA_LABEL_Y = 506, DATA_Y = 530, DATA_H = 60, RETRY_W = 170;
+constexpr int ALERTS_LABEL_Y = 600, ALERTS_Y = 626, ALERTS_H = 80;
 
 uint8_t g_brightness = DEFAULT_BRIGHTNESS_PCT;
 bool g_sliding = false;
@@ -98,6 +100,20 @@ void drawNames() {
     drawToggle(COL1_X, NAMES_Y, COL_W, NAMES_H, "Country names", "On the Earth, where they fit", AppState::namesOn());
 }
 
+// The lead times and how they sound, in a line.
+void drawAlertsRow() {
+    const AlertPrefs a = AppState::alertPrefs();
+    const bool rise = a.leads & 8;
+    String mins;
+    const int minutes[3] = {15, 5, 1};
+    for (int i = 0; i < 3; ++i)
+        if (a.leads & (1 << i)) mins += (mins.length() ? ", " : "") + String(minutes[i]);
+    String d = mins.length() ? mins + (rise ? " min and at rise" : " min before") : String(rise ? "At rise" : "Off");
+    if (a.mute) d += "; muted";
+    else if (a.quiet && a.quietFrom != a.quietUntil) d += "; quiet " + String(a.quietFrom) + ":00-" + String(a.quietUntil) + ":00";
+    drawNavButton(COL2_X, ALERTS_Y, COL_W, ALERTS_H, "Pass alerts", d);
+}
+
 void drawLocation() {
     Location loc = AppState::location();
     char coords[64];
@@ -144,7 +160,7 @@ void drawSky() {
     c.drawString(bortleName(b), COL2_X + COL_W / 2, SKY_Y + 52);
     char t[64];
     snprintf(t, sizeof t, "naked eye to mag %.1f", astro::bortleLimit(b));
-    c.drawString(t, COL2_X + COL_W / 2, SKY_Y + 76);
+    c.drawString(t, COL2_X + COL_W / 2, SKY_Y + 72);
     screen::markDirty(COL2_X, SKY_Y, COL_W, SKY_H);
 }
 
@@ -158,8 +174,8 @@ void drawData() {
     const time_t fetched = catalogue::fetchedAt(), now = time(nullptr);
     if (refused) {
         c.setTextColor(theme::AMBER);
-        c.drawString("CelesTrak answered " + String(refused) + ":", COL2_X, DATA_Y + 18);
-        c.drawString("updates stopped (its rules)", COL2_X, DATA_Y + 44);
+        c.drawString("CelesTrak answered " + String(refused) + ":", COL2_X, DATA_Y + 17);
+        c.drawString("updates stopped (its rules)", COL2_X, DATA_Y + 43);
         c.fillRoundRect(COL2_X + COL_W - RETRY_W, DATA_Y + 6, RETRY_W, DATA_H - 12, 8, theme::BTN);
         c.setTextDatum(MC_DATUM);
         c.setTextColor(theme::WHITE);
@@ -214,6 +230,8 @@ void settingsDraw() {
     drawSky();
     sectionLabel("SATELLITE DATA", COL2_X, DATA_LABEL_Y);
     drawData();
+    sectionLabel("ALERTS", COL2_X, ALERTS_LABEL_Y);
+    drawAlertsRow();
 
     screen::markAllDirty();
     screen::flush();
@@ -263,6 +281,9 @@ SettingsAction settingsHandleTouch(int x, int y, bool pressed, bool clicked) {
     }
     if (inside(x, y, COL1_X, ABOUT_Y, COL_W, ABOUT_H)) {
         return SettingsAction::OPEN_CREDITS;
+    }
+    if (inside(x, y, COL2_X, ALERTS_Y, COL_W, ALERTS_H)) {
+        return SettingsAction::OPEN_ALERTS;
     }
     // The globe's live clouds: off stops their fetches too (CloudData), on brings back the map held.
     if (inside(x, y, COL1_X, CLOUDS_Y, COL_W, CLOUDS_H)) {
