@@ -233,7 +233,14 @@ void drawBands(globe::EarthScratch *scratch) {
         bandOverlay(y0, y1);
     }
     if (!g_withList || !np) return;
-    while (!g_listReady.load(std::memory_order_acquire)) taskYIELD();
+    // Waiting for core 1's list: a short spin, then a tick's sleep at a time. A spin alone at this
+    // task's priority starves core 0's lower ones, and core 1 may be waiting on one of them (a lock
+    // the predictor or the net task holds): on 28 Nov 2026 that deadlocked until the task watchdog
+    // restarted the Tab5 (AppState::namesOn() was read between g_go and g_listReady).
+    for (const uint32_t t0 = micros(); !g_listReady.load(std::memory_order_acquire);) {
+        if (micros() - t0 < 1000) taskYIELD();
+        else vTaskDelay(1);
+    }
     for (int i = 0; i < np; ++i) bandOverlay(pending[i] * BAND, std::min(pending[i] * BAND + BAND, h));
 }
 
@@ -458,6 +465,9 @@ void drawFrame(bool quick) {
     g_covered = coverButtons();
     // Both cores take the bands in turn, Earth and overlay; core 1 makes the overlay's list first
     // (core 0's first bands have theirs drawn once it is there).
+    // Settings read before core 0 is let go: nothing between g_go and g_listReady may wait on a lock
+    // (see drawBands()).
+    const bool namesOn = AppState::namesOn() && g_names;
     g_nextBand.store(0);
     g_listReady.store(false);
     g_withList = true;
@@ -497,7 +507,6 @@ void drawFrame(bool quick) {
     uint32_t namesUs = 0;
     g_namesShown = 0;
     g_bandNames = false;
-    const bool namesOn = AppState::namesOn() && g_names;
     if (namesOn) {
         const uint32_t tn = micros();
         globe::NameRect keep[BUTTONS + 8];
