@@ -1291,6 +1291,9 @@ void pagesEnd() {
 namespace {
 M5Canvas g_pageCanvas;
 int g_pageRotation = -1;
+// The screen's turn the rotation was found for: turning the Tab5 over flips the screen
+// (setRotation), and the sprite must turn with it.
+ppa_srm_rotation_angle_t g_pageRotationAngle = PPA_SRM_ROTATION_ANGLE_0;
 }  // namespace
 
 M5Canvas *pageCanvas(uint16_t *page) {
@@ -1299,7 +1302,9 @@ M5Canvas *pageCanvas(uint16_t *page) {
     uint16_t *base;
     int xs, ys;
     pageLayout(page, base, xs, ys);
-    if (g_pageRotation < 0) {
+    if (g_pageRotation < 0 || g_pageRotationAngle != g_angle) {
+        g_pageRotation = -1;
+        g_pageRotationAngle = g_angle;
         uint16_t *probe = base + 5 * xs + 9 * ys;
         const uint16_t keep = *probe;
         for (int r = 0; r < 4 && g_pageRotation < 0; ++r) {

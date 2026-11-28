@@ -359,6 +359,7 @@ struct Model {
 Model g_model;
 bool g_modelOk = false;
 bool g_needFull[kTargets] = {true, true, true, true};
+uint32_t g_pageWritesSeen = 0;  // screen::pageWrites() when the pages were last known
 Label g_markWas[kTargets] = {};  // the marker's box in each target
 std::vector<Label> g_staticLabels;
 
@@ -798,6 +799,16 @@ void redraw() {
         if (i < kTargets - 1 && !g_pagesSeen[i]) g_pagesSeen[i] = back;
         g_pt = i + 1;
     }
+    // Something else wrote into the pages (a flush of the canvas: the Tab5 turned over and
+    // the screen flipped): what each page was known to hold is gone, so each is drawn whole.
+    if (screen::pageWrites() != g_pageWritesSeen) {
+        g_pageWritesSeen = screen::pageWrites();
+        for (int k = 0; k < kTargets; ++k) {
+            g_needFull[k] = true;
+            g->panelStatic[k] = false;
+            g->vanishKey[k] = "";
+        }
+    }
     drawDome();
     const uint32_t t2 = micros();
     if (page) {
@@ -892,6 +903,7 @@ bool skyDomeEnter(uint32_t norad, double aosJd) {
     screen::flush();
     // Page mode when the panel has its pages: the dome drawn into a hidden one and flipped.
     if (screen::pagesBegin()) screen::setLiveRect(0, 0, 1280, 720);  // screenshots from the page shown
+    g_pageWritesSeen = screen::pageWrites();
     redraw();
     return true;
 }
