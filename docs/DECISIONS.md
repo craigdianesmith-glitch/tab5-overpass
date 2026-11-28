@@ -626,3 +626,42 @@ about 1.5 ms of each other (55-57 ms), inside the run-to-run spread: relief, lig
 glint all stay on. ##K with the texture: 0 of 921,600 pixels differ, both views, canvas and
 page layouts. Satellite view Earth and lines ~50 ms (##K). Screenshots checked: the ocean's
 fine pattern is the ordered dither over ETOPO's seabed shading, no seams.
+
+## 2026-11-28: Live clouds: NOAA's hourly infrared mosaic, a cloudiness cube on the Earth's faces
+Phase A (design and host prototype; docs/CLOUDS.md, tools/clouds_fetch.py,
+tools/preview_clouds.py). Nothing on the device yet.
+- **Infrared, not true colour.** Only a geostationary IR composite is "the clouds now" over the
+  whole Earth, night included, without swath seams; true colour (VIIRS/MODIS through GIBS) is a
+  day old and day-side only. The cost: IR sees cold, not white, so the ground's own temperature
+  has to be estimated (below), and night fog and low stratus show faintly or not at all.
+- **NOAA GMGSI through nowCOAST's WMS, EUMETView's geostationary ring as the fallback.** GMGSI is
+  hourly and under an hour late (EUMETView's 3-hourly, ~3 h late), has more contrast at the same
+  size, and is a US government product with open terms (attribution requested); its Meteosat
+  and Himawari parts are credited (EUMETSAT's Core image products are CC BY 4.0; JMA allows
+  commercial use with credit). GIBS's geostationary layers have no Meteosat (Europe missing).
+  Rejected: AWS NODD's NetCDF (7.3 MB, HDF5: a relay's input, not the device's).
+- **PNG, not JPEG:** the server's JPEG is progressive (the P4's hardware decoder can't) and its
+  blocks would show in the thresholds; a small inflate (PNGdec or lodepng, permissive) is
+  enough for 8-bit grey.
+- **Cloudiness against a local clear-surface estimate, land and sea apart, high ground taken to
+  sea level.** A fixed threshold marked Australia's noon desert clear and its sea cloudy (a
+  halo), and Tibet one big cloud; one estimate for land and sea together did the halo; no
+  height correction did Tibet; a tight latitude cap on land left Mongolia's winter inversion
+  as cloud (land's cap is 60 grey, sea's 28). The constants are clouds_fetch.py's, tuned on the
+  28 Nov 02:00 frame by eye against the IR and Himawari's visible; to be revisited on other
+  seasons.
+- **Stored as cloudiness with headroom (0-2), not opacity:** past "opaque" the value still says
+  how cold (high) the top is, which gives opaque decks a brightness and, with one sample towards
+  the Sun, relief. Two 256-entry tables turn it into opacity and brightness, so the look is tuned
+  on the device without new data.
+- **On the Earth texture's cube (same faces, warp, border), 512 or 1024 a face, level 1 128.**
+  At 512 the shading reuses the Earth fetch's indices and weights (~14 instructions); 1024 is
+  visibly sharper from the ISS (clouds get edges) for ~14 more and 4.7 MB more PSRAM, and needs
+  the face-by-face build (CLOUDS.md 4.5) to keep the transient memory under 2 MB. The device
+  step decides on the PSRAM budget.
+- **The shadow and relief sample is optional but the look:** without it cloud decks are a flat
+  white sheet. ~75 instructions a ray; Style::cloudShadows.
+- **Near the limb, level 1** (edge > 0.8): level 0 aliased the clouds' contrast into stairs there.
+- **Night:** a faint blue-grey (0.15, 0.165, 0.20), city lights 35% through. Clouds stay lit
+  ~2 degrees past the ground's terminator and take a sunset tint; a stronger tint went brown.
+- **Offline:** the last map from a flash partition with its age; faded past 6 hours, off past 24.

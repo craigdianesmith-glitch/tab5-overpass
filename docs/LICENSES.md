@@ -275,3 +275,77 @@ never committed (tools/gen_earth.py pins each by URL and SHA-256).
       "Relief and sea depths: ETOPO 2022, NOAA National Centers for Environmental Information "
       "(doi:10.25921/fd45-gt74), CC0.",
       "NASA and NOAA do not endorse Overpass.",
+
+## Live clouds (docs/CLOUDS.md; tools/clouds_fetch.py)
+Checked 28 Nov 2026. A service the device will call (not yet in the firmware): the image is
+fetched at run time and never shipped; downloads made while developing are never committed.
+
+- **NOAA/NESDIS Global Mosaic of Geostationary Satellite Imagery (GMGSI)**, longwave infrared,
+  through NOAA nowCOAST's WMS (nowcoast.noaa.gov/geoserver/satellite/wms, layer
+  `global_longwave_imagery_mosaic`). The service's capabilities document (fetched 28 Nov 2026):
+  `<AccessConstraints>NONE</AccessConstraints>`, `<Fees>NONE</Fees>`; its abstract: "Source data
+  includes NOAA/NESDIS Global Mosaic of Geostationary Satellite Imagery (GMGSI) products ...
+  GMGSI composites data from five geostationary satellites, Himawari-9, GOES-18, GOES-19,
+  Meteosat-9 and Meteosat-10". The same product's terms in NOAA's Open Data Dissemination
+  programme (registry.opendata.aws/noaa-gmgsi, fetched 28 Nov 2026): "NOAA data disseminated
+  through NODD are open to the public and can be used as desired." "NOAA requests attribution
+  for the use or dissemination of unaltered NOAA data." "it is not permissible to state or imply
+  endorsement by or affiliation with NOAA." "If you modify NOAA data, you may not state or imply
+  that it is original, unaltered NOAA data." Overpass modifies it (cloudiness from brightness
+  temperature), so the credit says "derived from". No key, no account; no stated rate limit
+  (the device asks once an hour: CLOUDS.md 3).
+- **The satellites in it.** EUMETSAT's (Meteosat-9, -10) and JMA's (Himawari-9) images are in
+  the mosaic NOAA makes and publishes:
+  - **EUMETSAT Data Policy** (www-cdn.eumetsat.int/files/2026-01/45173 - Data_Policy.pdf, "Last
+    amended on 25 November 2025"): Article 4 lists as "Core" "All SEVIRI, FCI, IRS and LI Advanced
+    Image Products" and "All Level 1 Hourly SEVIRI, FCI and IRS data with a Latency of more than
+    or equal to 1 hour"; Annex II: "'Advanced Image Product': the combination of different
+    channels allocating a colour to each channel (i.e. RGB), visualisations of individual
+    channels (e.g. used in Web Map Services) or the mathematical blending of several image
+    layers." Article 5.1: "Access to Core Data and Products is granted to all users world-wide on
+    a Free and Unrestricted basis under a CC-BY-4.0 licence, regardless of when and how these
+    are made available to the user." Article 6.1: "Users may redistribute all Core Data and
+    Products." Article 6.3: "Users are required to include the following attribution to
+    EUMETSAT in relation to EUMETSAT Data and Products, adapted as appropriate: '[Contains
+    modified] EUMETSAT [Meteosat/Metop] [data/product] [Year of publication or distribution]'."
+    Article 7.2: "The intellectual property rights to Value Added Services, including the
+    generation of images based on EUMETSAT Data and Products, are considered to be owned by the
+    Service Provider or Broadcaster generating the Value Added Service." (CC BY 4.0: commercial
+    use allowed, attribution, no share-alike.) Only Recommended Level 1 data under 1 hour old
+    carries fees (Article 14.2); an image product is Core whatever its age.
+  - **JMA** (Meteorological Satellite Center, ds.data.jma.go.jp/mscweb/en/general/note.html,
+    fetched 28 Nov 2026): "Commercial use of Content is also permitted." "The user must cite the
+    source when using the Content." "The Terms of Use is based on the Public Data License
+    (Version 1.0)." "The Terms of Use are compatible with the Creative Commons Attribution
+    License 4.0." Those are JMA's website terms; the Himawari data in GMGSI reach NOAA through
+    WMO exchange, not JMA's website, so they are quoted as JMA's stance, and JMA is credited.
+  - So: the mosaic is NOAA's value-added image (open, attribution requested), and each
+    satellite operator's terms allow commercial use with credit. The residual risk is that a
+    contributor objects to a commercial product built on NOAA's mosaic; it is low (all three
+    publish the imagery openly and the credits ship), and a relay fed from EUMETSAT's own
+    EUMETView (below) or NOAA-only GOES data would be the fallback.
+- **Fallback: EUMETSAT EUMETView WMS** (view.eumetsat.int/geoserver/wms, layer
+  `mumi:worldcloudmap_ir108`, "Geostationary Ring IR10.8 um Image - Multimission"): a
+  visualisation in a Web Map Service, so an Advanced Image Product, Core, CC BY 4.0 under the
+  Data Policy above (its capabilities: `<AccessConstraints>none</AccessConstraints>`,
+  `<Fees>none</Fees>`). Its rate limit is in its headers (20 requests, excess delayed 1 s, 8
+  concurrent). The ring includes other operators' satellites; their parts fall under those
+  operators' policies (EUMETSAT's terms of use, eumetsat.int/about-us/terms-use, fetched 28 Nov
+  2026: "Satellite data and products are not released under Creative Commons licence and remain
+  subject to the rules of EUMETSAT's Data Policy and/or applicable third party data policies."):
+  the same NOAA/JMA credits cover them. EUMETSAT's website content itself (pages, pictures) is
+  not used: "Unless otherwise noted, you may download and copy content from the EUMETSAT
+  website(s) for your own personal and non-commercial use." Nor its logo.
+- Not used: NASA GIBS (its geostationary layers lack Meteosat; its true colour is daily, day
+  side only), the MTG disc alone (no Pacific).
+- **Credits screen** (src/ui/CreditsScreen.cpp, under "#THE EARTH"; ASCII):
+
+      "Clouds: derived from the NOAA/NESDIS Global Mosaic of Geostationary Satellite Imagery "
+      "(GMGSI), via NOAA nowCOAST. Contains modified EUMETSAT Meteosat data 2026 (CC BY 4.0) "
+      "and Himawari data from the Japan Meteorological Agency.",
+      "When the fallback is used: Contains modified EUMETSAT data 2026 (EUMETView, CC BY 4.0).",
+      "NOAA, EUMETSAT and JMA do not endorse Overpass.",
+
+  On the globe, small, by the clouds' age (CLOUDS.md 8): "Clouds 02:00 UTC: NOAA GMGSI" (or
+  "EUMETSAT" for the fallback). The year in "EUMETSAT ... 2026" is the year of distribution:
+  the firmware's build year will do.
