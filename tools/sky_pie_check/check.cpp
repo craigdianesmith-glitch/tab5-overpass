@@ -13,11 +13,20 @@
 //   check stars [seed [cases]]     plotStars: every stamp at and over the clip's edges, both byte
 //                         orders, random looks and colours
 //   check frames [seed [count]]    whole domes into the panel's page (both ways up): assembly
-//                         against C, and drawn whole against drawn in odd slices
+//                         against C, and drawn whole against drawn in odd slices; half of the
+//                         screen's own domes zoomed in (1-4x) and moved anywhere the dome lets
+//                         them (DomeRenderer::setView, with the fine rings), their projection's
+//                         coordinates far past the int16s' reach
+//   check over [seed [count]]      DomeRenderer::drawOver: sequences of frames (views creeping,
+//                         jumping, zooming, back to 1x; junk over each page passed back as its
+//                         repairs), assembly against C and both against the frame drawn whole
 //   check digest [seed [count]]    a hash of whole C domes: the host's must equal the P4's
 //   check bench WHAT REPS ASM      for instruction counts (run.sh COUNT=1): WHAT is project
 //                         (1,800 stars), project3k, prepare, draw, fill, frame (prepare + draw),
-//                         frame3k, old (SkyDomeScreen's own C sums and plain pixel writes)
+//                         frame3k, old (SkyDomeScreen's own C sums and plain pixel writes); and
+//                         zoomed, following the ISS's 28 Nov pass at its highest: frameZ2 and
+//                         frameZ4 (setView + prepare + draw, the 1x limit 5.6 deepened as the
+//                         screen does), prepareZ4, drawZ4
 //   check render OUT.png [unix [lat lon [limit]]]  (host) the dome square as before (left:
 //                         SkyDomeScreen's C drawing, M5GFX's shapes imitated) and with the
 //                         kernels (right), through the panel's page, as a PNG
@@ -32,6 +41,7 @@
 #include <vector>
 
 #include "astro.h"
+#include "dome_view.h"
 #include "sky.h"
 #include "sky_kernels.h"
 
@@ -115,6 +125,10 @@ struct Scene {
     float limit;
     DomeColours col;
     bool swap;
+    bool zoomed = false;  // drawn with view (setView) in place of d
+    Dome view;
+    bool fine = false;
+    StarLook look;
 };
 // A rotation from a random quaternion in plain float sums (fp-contract off: the same bits on the
 // host and the P4, with no library sine in it), for the digest.
@@ -150,8 +164,22 @@ Scene randomScene(bool screensOwn, bool portable = false) {
         s.sh = std::min(kH, (int)(s.d.cy + r) + range(0, 20)) - s.sy;
     }
     s.limit = -1.0f + frand() * 8.0f;
-    s.col = {(uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd()};
+    s.col = {(uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd()};
     s.swap = (rnd() & 7) == 0;
+    s.view = s.d;
+    if (screensOwn && (rnd() & 1)) {
+        // Zoomed in, and moved anywhere the dome lets it go (often to the very edge).
+        DomeView v;
+        v.zoom = 1.0f + 3.0f * frand();
+        const float a = frand() * 6.2831853f, r = (rnd() & 3) ? frand() : 1.0f;
+        v.cu = std::cos(a) * r * maxPan(v.zoom), v.cv = std::sin(a) * r * maxPan(v.zoom);
+        clampView(v);
+        s.zoomed = true;
+        s.view = viewDome(s.d, v);
+        s.fine = (rnd() & 3) != 0;
+        s.limit += zoomStarBoost(v.zoom);
+        s.look = zoomStarLook(v.zoom);
+    }
     return s;
 }
 
@@ -163,8 +191,15 @@ int checkProject(int frames) {
     std::vector<uint32_t> xc(8193), xa(8193);
     long points = 0, kept = 0;
     for (int f = 0; f < frames; ++f) {
-        const Scene s = randomScene((f & 3) == 0);
-        const ProjParams p = projParams(s.m, s.d);
+        const Scene s = randomScene((f & 3) == 0 || (f & 7) == 5);
+        Dome pd = s.view;
+        if (s.zoomed) pd.cx -= s.sx + s.sw / 2 - 1024, pd.cy -= s.sy + s.sh / 2 - 1024;  // as setView's
+        if (f % 7 == 6) {
+            // Further still: a dome up to 6x the screen's, its zenith anywhere 3,000 px about.
+            pd.radius = 20.0f + frand() * 1800.0f;
+            pd.cx = (frand() - 0.5f) * 6000.0f, pd.cy = (frand() - 0.5f) * 6000.0f;
+        }
+        const ProjParams p = projParams(s.m, pd);
         int n;
         const StarRecord* in;
         if (f % 3 != 2) {
@@ -356,18 +391,20 @@ int checkStars(int cases) {
 int checkFrames(int count) {
     static Page a, b, c;
     long pixels = 0, stars = 0, segs = 0;
+    int zoomed = 0;
     for (int f = 0; f < count; ++f) {
         const Scene s = randomScene(f % 4 != 3);
         const int rot = (f & 1) ? 1 : 3;
         DomeRenderer r(s.d, s.sx, s.sy, s.sw, s.sh, (f % 5) != 4);
+        if (s.zoomed) r.setView(s.view, s.fine);
         const uint32_t seed = rnd();
         a.fill(seed), b.fill(seed), c.fill(seed);
         useAsm = false;
-        r.prepare(s.m, s.limit, s.col, s.swap);
+        r.prepare(s.m, s.limit, s.col, s.swap, s.look);
         const int sc = r.starsShown(), gc = r.segmentsShown();
         r.draw(a.target(rot));
         useAsm = true;
-        r.prepare(s.m, s.limit, s.col, s.swap);
+        r.prepare(s.m, s.limit, s.col, s.swap, s.look);
         if (r.starsShown() != sc || r.segmentsShown() != gc) {
             printf("frames: frame %d: C shows %d stars and %d pieces, asm %d and %d\n", f, sc, gc, r.starsShown(),
                    r.segmentsShown());
@@ -386,7 +423,7 @@ int checkFrames(int count) {
         }
         if (long d = differ(a.mem.data(), b.mem.data(), a.mem.size(), "frame")) {
             printf("frames: frame %d (rot %d, dome %.1f %.1f r %.1f, limit %.2f): %ld pixels differ, C against asm\n", f, rot,
-                   s.d.cx, s.d.cy, s.d.radius, s.limit, d);
+                   s.view.cx, s.view.cy, s.view.radius, s.limit, d);
             return 1;
         }
         if (long d = differ(b.mem.data(), c.mem.data(), b.mem.size(), "slices")) {
@@ -396,9 +433,92 @@ int checkFrames(int count) {
         pixels += (long)s.sw * s.sh;
         stars += sc;
         segs += gc;
+        zoomed += s.zoomed;
     }
-    printf("frames: %d domes (%ld pixels, %ld stars, %ld line pieces): 0 pixels differ, C against asm, whole against slices\n",
-           count, pixels, stars, segs);
+    printf("frames: %d domes, %d of them zoomed (%ld pixels, %ld stars, %ld line pieces): 0 pixels differ, C against asm, whole "
+           "against slices\n",
+           count, zoomed, pixels, stars, segs);
+    return 0;
+}
+// --- over ------------------------------------------------------------------------------------------
+// drawOver (the sky dome's frames drawn over each page's last one): sequences of frames whose view
+// creeps, jumps, zooms and comes back to 1x, with junk painted over the page after each frame and
+// passed back as its repairs - drawn with the assembly and with the C (each its own page and memory),
+// compared with each other and with the frame drawn whole.
+int checkOver(int count) {
+    static Page a, b, w;
+    long frames = 0, over = 0;
+    for (int sq = 0; sq < count; ++sq) {
+        const int rot = (sq & 1) ? 1 : 3;
+        DomeRenderer r(kDome, SQ_X, SQ_Y, SQ_W, SQ_H);
+        DomeRenderer::PageMemory ma, mb;
+        const uint32_t pageSeed = rnd();
+        a.fill(pageSeed), b.fill(pageSeed);
+        const double jd0 = 2433282.5 + rnd() % 36525 + frand();
+        const astro::Observer o{-90.0 + 180.0 * frand(), -180.0 + 360.0 * frand(), 0};
+        DomeColours col{(uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd(), (uint16_t)rnd()};
+        const bool swap = (rnd() & 3) == 0;
+        DomeView v;
+        double jd = jd0;
+        std::vector<DomeRenderer::Rect> junk;
+        for (int f = 0; f < 12; ++f) {
+            const uint32_t k = rnd() % 10;
+            if (k < 5) v.cu += (frand() - 0.5f) * 0.03f / v.zoom, v.cv += (frand() - 0.5f) * 0.03f / v.zoom;
+            else if (k < 7) v.zoom *= 0.7f + 0.6f * frand();
+            else if (k < 8) {
+                v.zoom = 1.0f + 3.0f * frand();
+                const float an = frand() * 6.2831853f, rr = (rnd() & 1) ? 1.0f : frand();
+                v.cu = std::cos(an) * rr, v.cv = std::sin(an) * rr;
+            } else if (k < 9) v = DomeView();
+            clampView(v);
+            jd += (rnd() & 3) == 0 ? 0.002 : 0.00001;
+            if (rnd() % 17 == 0) col.lines = (uint16_t)rnd();
+            const Mat3f m = j2000ToHorizon(jd, o);
+            const float limit = -1.0f + frand() * 8.0f;
+            r.setView(viewDome(kDome, v), v.zoom > 1 && (rnd() & 3));
+            useAsm = false;
+            r.prepare(m, limit, col, swap, zoomStarLook(v.zoom));
+            const bool whole = r.drawOver(a.target(rot), ma, junk.data(), (int)junk.size());
+            useAsm = true;
+            r.prepare(m, limit, col, swap, zoomStarLook(v.zoom));
+            if (r.drawOver(b.target(rot), mb, junk.data(), (int)junk.size()) != whole) {
+                printf("over: sequence %d frame %d: C and asm disagree on drawing whole\n", sq, f);
+                return 1;
+            }
+            if (long d = differ(a.mem.data(), b.mem.data(), a.mem.size(), "over")) {
+                printf("over: sequence %d frame %d (%.2fx at %.3f %.3f): %ld pixels differ, C against asm\n", sq, f, v.zoom,
+                       v.cu, v.cv, d);
+                return 1;
+            }
+            w.fill(9);
+            r.draw(w.target(rot));
+            long d = 0;
+            for (int y = SQ_Y; y < SQ_Y + SQ_H; ++y)
+                for (int x = SQ_X; x < SQ_X + SQ_W; ++x) d += a.at(rot, x, y) != w.at(rot, x, y);
+            if (d) {
+                printf("over: sequence %d frame %d (%.2fx at %.3f %.3f): %ld pixels differ from the frame drawn whole\n", sq, f,
+                       v.zoom, v.cu, v.cv, d);
+                return 1;
+            }
+            ++frames;
+            over += !whole;
+            // The screen's overlays: junk over the sky, the same in both pages.
+            junk.clear();
+            for (int j = range(0, 10); j > 0; --j) {
+                const int x0 = range(SQ_X - 10, SQ_X + SQ_W), y0 = range(SQ_Y - 10, SQ_Y + SQ_H);
+                const DomeRenderer::Rect rc{x0, y0, x0 + range(1, 90), y0 + range(1, 40)};
+                junk.push_back(rc);
+                const uint16_t c = (uint16_t)rnd();
+                for (int y = std::max(SQ_Y, rc.y0); y < std::min(SQ_Y + SQ_H, rc.y1); ++y)
+                    for (int x = std::max(SQ_X, rc.x0); x < std::min(SQ_X + SQ_W, rc.x1); ++x) {
+                        const size_t at = rot == 3 ? (size_t)(1279 - x) * 720 + y : (size_t)x * 720 + (719 - y);
+                        a.page[at] = b.page[at] = c;
+                    }
+            }
+        }
+    }
+    printf("over: %d sequences, %ld frames (%ld drawn over the last): 0 pixels differ, C against asm and against drawn whole\n",
+           count, frames, over);
     return 0;
 }
 #endif  // HAVE_ASM
@@ -410,8 +530,9 @@ int digest(int count) {
     for (int f = 0; f < count; ++f) {
         const Scene s = randomScene(f % 4 != 3, true);
         DomeRenderer r(s.d, s.sx, s.sy, s.sw, s.sh);
+        if (s.zoomed) r.setView(s.view, s.fine);
         useAsm = false;
-        r.prepare(s.m, s.limit, s.col, s.swap);
+        r.prepare(s.m, s.limit, s.col, s.swap, s.look);
         a.fill(7);
         r.draw(a.target(3));
         for (int y = s.sy; y < s.sy + s.sh; ++y)
@@ -570,10 +691,35 @@ int bench(const char* what, int reps, bool viaAsm) {
             spans[i] = s < 0 ? Span{0, 0} : Span{(int16_t)std::ceil(kDome.cy - s - 0.5), (int16_t)(std::floor(kDome.cy + s - 0.5) + 1)};
         }
         for (int i = 0; i < reps; ++i) fillColumns(t, spans.data(), col.outside, col.sky);
-    } else if (!strncmp(what, "frame", 5)) {
+    } else if (!strncmp(what, "frame", 5) && !strchr(what, 'Z')) {
         for (int i = 0; i < reps; ++i) {
             r.prepare(m, limit, col);
             r.draw(t);
+        }
+    } else if (!strncmp(what, "frameZ", 6) || !strcmp(what, "prepareZ4") || !strcmp(what, "drawZ4")) {
+        // Following the ISS at the top of its pass from Glasgow, 28 Nov 2026 18:00 UTC (as near as
+        // matters: 60 degrees up in the south-south-east), the screen's way.
+        const float zoom = strstr(what, "Z2") ? 2.0f : 4.0f;
+        DomeView v;
+        v.zoom = zoom;
+        float su, sv;
+        dirToUnit(kDome, fromAltAz(60.0f, 160.0f), su, sv);
+        followStep(v, kDome, su, sv, 0.033f);
+        const float lim = 5.6f + zoomStarBoost(zoom);
+        const StarLook look = zoomStarLook(zoom);
+        DomeColours zc = col;
+        zc.fineRings = zc.rings;
+        if (!strcmp(what, "drawZ4")) {
+            r.setView(viewDome(kDome, v), true);
+            r.prepare(m, lim, zc, false, look);
+            for (int i = 0; i < reps; ++i) r.draw(t);
+        } else {
+            for (int i = 0; i < reps; ++i) {
+                v.cu += 1e-4f;  // a view that moves: everything set up again each frame
+                r.setView(viewDome(kDome, v), true);
+                r.prepare(m, lim, zc, false, look);
+                if (strcmp(what, "prepareZ4")) r.draw(t);
+            }
         }
     } else if (!strcmp(what, "old")) {
         static Canvas c;
@@ -689,7 +835,8 @@ int main(int argc, char** argv) {
     if (!strcmp(what, "lines")) return checkLines(count ? count : 3000);
     if (!strcmp(what, "stars")) return checkStars(count ? count : 3000);
     if (!strcmp(what, "frames")) return checkFrames(count ? count : 24);
+    if (!strcmp(what, "over")) return checkOver(count ? count : 12);
 #endif
-    printf("check project|fill|lines|stars|frames|digest [seed [count]] | bench WHAT REPS ASM | render OUT.png ...\n");
+    printf("check project|fill|lines|stars|frames|over|digest [seed [count]] | bench WHAT REPS ASM | render OUT.png ...\n");
     return 2;
 }

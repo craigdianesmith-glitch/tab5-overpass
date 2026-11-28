@@ -3,6 +3,82 @@
 Judgement calls made while building Overpass, newest first (DESIGN.md section 12: pick the
 simpler option, note it here, carry on).
 
+## 2026-11-28: The sky dome zooms (pinch, drag, follow), and a new sky is drawn over the page's last
+The user's choice, confirmed: pinch 1x-4x, one finger looks around while zoomed, a double tap is
+the whole sky again, the zoomed view follows the satellite while the pass plays (a drag stops it;
+a Follow button - my addition, approved - brings it back), fainter stars as it zooms, everything
+on the dome following the zoom, and cues to where in the sky the view is (DESIGN.md 7.2, "Zoom").
+- **A magnified chart, not a new projection.** The zoomed dome is the same azimuthal equidistant
+  chart, its radius times the zoom and its zenith moved so the part looked at sits at the square's
+  centre: sky::viewDome(), so every projection on the dome (the kernels', domeProject for the
+  planets, Moon, track and labels) follows the zoom unchanged. Rejected: re-centring the projection
+  on the view's direction (less stretch near the horizon at 4x), because the kernels' horizon cut,
+  their polynomial and the track all assume the zenith at the centre, and the chart's north-up,
+  rings-round-the-zenith reading is what the user knows.
+- **The assembly is unchanged.** DomeRenderer::setView takes the view's dome; a zoomed one is
+  drawn in coordinates with the square's centre at (1024, 1024) (the kernels' Target base moved by
+  that origin), so whatever is near the square fits the kernels' 1/16-pixel int16s however far off
+  the zenith is (1,300 px at 4x looking at the horizon). What projects further off can wrap, so
+  prepare() keeps only stars and line pieces with both ends in a window - the square and a margin
+  as long as a 4-degree piece can be (0.075 R + 16 px) - inside which no wrapped value can land
+  (test_sky draws zoomed domes with only the stars allowed: 1,087 stray pixels without the window,
+  0 with it). The disc and the rings near the window are worked out again per view in float
+  (each run of 16 ring pieces from its own cosine and sine, so every joint is one point), and
+  15/45/75-degree rings and a zenith cross added. The constructor's dome keeps its geometry built
+  once in double: 1x is pixel for pixel what it was (test_sky), at +0.5% instructions a frame
+  (705k against 702k: the origin's adds). tools/sky_pie_check draws half its domes zoomed and
+  moved anywhere the dome lets them: assembly and C bit for bit, the host's digest the P4's.
+- **Stars, zoomed:** 0.625 mag deeper a doubling (1.25 at 4x) in the catalogue's 0.05 steps, the
+  stamps' thresholds moving half as much. The catalogue ends at V 6.0, so on a Bortle 5 night (5.6)
+  4x reaches all of it (+0.4 real); in twilight or moonlight the whole 1.25 shows. A deeper
+  catalogue (V 7: some 15,000 stars, 120 KB) would break DESIGN.md 9's 64 KB; left. Zoomed, the
+  stars are projected 256 at a time and only those in the window kept, so the renderer holds 73 KB
+  of internal RAM at 4x and 103 KB at 2x against 84 KB at 1x (not 127 KB with every star of V 6).
+- **The view's rules** (dome_view, host-tested): the zoom clamped to [1, 4] (within 1% of 1x is
+  1x); the centre within min(1.6 (1 - 1/z), 1 - 0.35/z) horizon radii of the zenith - nothing at
+  1x, and the horizon never nearer the centre than 0.35 R (104 px), so a satellite 10 degrees up
+  is centred at 4x and the horizon's compass letter comes into view; a pinch keeps the sky under
+  the fingers (following: zooms about the satellite); following puts the centre exactly on the
+  satellite each frame (no easing, so no lag at 60x), with a 0.4 s cubic ease-out glide only when
+  the Follow button starts it. The satellite is interpolated between the track's 5-second points
+  by direction now, not by azimuth and elevation, which curl round the zenith on a high pass (up
+  to 5 degrees at 1x; plainly wrong at 4x); the panel's position comes from the same.
+- **A new sky drawn over the page's last** (DomeRenderer::drawOver, PageMemory). A moving zoomed
+  view needs a new model every frame, and a whole frame's fill is 720 KB of PSRAM traffic, 11.5 ms
+  on the Tab5 whatever the zoom (the model in tools/dome_prof, globe_prof's plugin, confirms).
+  Each page now remembers the sky drawn into it (its stars, line pieces, rings and disc, in PSRAM)
+  and the screen the boxes it drew over it (labels, track pieces, Moon, marker, zoom label): the
+  next frame there paints the old stars and pieces in the sky's colour (those well inside the new
+  disc; the rest by filling their boxes), moves the disc's edge where it moved, fills the screen's
+  boxes, then draws the new sky (a band wholly inside the disc, as zoomed bands usually are, skips
+  looking at the old pieces one by one). In the cache model (tools/dome_prof; its compute plus its
+  PSRAM, a setView, prepare and draw of a moved view): 4x 8.6 ms (9.8 at a 60x step) against 14.1
+  drawn whole, 2x 12.2 against 15.4, 1x 12.3 against 14.4 - the PSRAM 4.9-6.9 ms against 11.5, the
+  compute up 1-2.7 ms (the old pieces drawn a second time). Same pixels as drawn whole: test_sky (135 frames in three layouts, junk over the pages
+  passed back as repairs, the view creeping, jumping, zooming, back to 1x, colours changing) and
+  tools/sky_pie_check `over` (288 frames, assembly against C and both against whole); mutations
+  (no edge move, everything taken as inside, no repairs) are caught, and one that dropped the old
+  disc's test was not - that test was redundant and went. 1x benefits too: its sky's new model
+  every few seconds (the sky turning) is drawn over, not whole.
+- **Frame time, estimated** (not yet measured: the [dome] log's second line now says how many new
+  skies were drawn over and how many whole, the zoom and whether following): a moving zoomed frame
+  is the sky above (8.6 ms at 4x, 12.2 at 2x; the model put the 1x whole draw 1.6 ms over the Tab5's
+  11.5, so these may be high), the M5GFX overlays (2-4 ms drawn whole at 1x, fewer in view zoomed)
+  and the panel and push (2.5 ms): about 13-15 ms at 4x and 16-18 at 2x, where the most stars and
+  line pieces are in view; 1x's new sky every few seconds about 17 (20 before). A view that moves
+  under half a pixel isn't drawn again, and following redraws at most every 33 ms: at live speed
+  and 4x a few frames a second, at 60x 30. If the Tab5 says over 16 ms, next: the PPA filling the
+  repair boxes (a DMA fill writes without reading a line first), or fewer stars projected at 2x.
+- **Live** is greyed outside the pass ("Live at 18:27" before its rise, "Pass over" after, overhead's
+  GREYED look), its state in the panel's button key so it changes by itself at AOS and LOS; a tap on
+  it greyed does nothing. **The panel's status line** "lit, but the sky is too bright or it's too
+  low" (46 letters, off the screen's edge at the end of a pass) is "lit, but in a bright sky or too
+  low"; static_asserts now hold every panel line at its longest (zone names up to 7 letters) to the
+  space between the panel's edge and the screen's.
+- Tools: tools/dome_preview (the dome's square as the screen draws it, at any zoom, following a
+  pass worked out from CelesTrak elements: the kernels' sky exactly, the M5GFX overlays imitated),
+  tools/dome_prof (the sky layer's frame under the P4 cache model, whole or drawn over).
+
 ## 2026-11-27: The search's orbit and elevation in RV32 assembly (-DASTRO_ASM), the C made exact first
 - The user's direction: assembly for the heavy lifting. FastOrbit::positionFrom (float SGP4)
   and FastSky::elevation are lib/astro/src/fast_orbit_p4.S on the Tab5; the C stays as their

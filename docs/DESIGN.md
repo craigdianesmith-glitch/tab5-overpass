@@ -223,6 +223,27 @@ Match overhead's visual language (fonts, colours, buttons). Dark theme with red-
 - Stars at the **pass time**, not now (use the simulated time).
 - **Simulation controls:** play/pause, speed (1×, 10×, 60×), scrub bar from AOS to LOS, "Live" button that snaps to real time when the pass is in progress.
 - Satellite marker is a tap target (≥ 60 px hit area). Tap → Detail.
+- **Zoom** (the user's choice, 28 Nov 2026; lib/sky/src/dome_view.h, docs/DECISIONS.md): **pinch**
+  zooms the dome from 1x (the whole sky) to 4x, about the fingers; zoomed in, **one finger drags**
+  to look around (at 1x a drag does nothing); a **double tap** is the whole sky again (1x, centred,
+  following). The zoomed dome is the same chart magnified: the projection's radius times the zoom,
+  the zenith moved so the part looked at is at the square's centre, which may go out until the
+  horizon is 0.35 R from it (so the sky is never lost, and a low satellite is still centred).
+  - **Follow:** while the pass plays (live, 10x, 60x, or scrubbed) the view keeps the satellite at
+    its centre, exactly, frame after frame (no lag, no jitter); a drag stops it and a **Follow**
+    button at the square's top right brings it back, the view gliding there in 0.4 s.
+  - **Deeper stars:** the limit goes 0.625 magnitudes deeper a doubling (1.25 at 4x), to the
+    catalogue's V 6.0, the stars' stamps moving half as much (faint pixels become crosses, the
+    brighter discs a step bigger).
+  - **Everything follows the zoom:** lines, rings, planets, the Moon (a little bigger), the pass's
+    track (each 5 s piece cut in up to 4 so its curve and its shadow's dashes keep their look) and
+    its labels; constellation names, rank 2 too from 2x and all from 3x.
+  - **Where you are:** the horizon circle with N/E/S/W just outside it whenever it is in view (the
+    letters round the square go while zoomed), fainter 15/45/75-degree rings and a cross at the
+    zenith, and "2.5x  SSE, 40 deg up" (or "overhead") at the square's top left.
+- **Live** is greyed outside the pass (outlined, grey words): "Live at 18:27" (its rise) before it,
+  "Pass over" after; it becomes an ordinary button by itself as the pass rises, and a tap on it
+  greyed does nothing.
 
 ### 7.3 Detail
 - Header: name, NORAD ID, international designator, country/operator (from facts if present).

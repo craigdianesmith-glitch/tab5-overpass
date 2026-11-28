@@ -9,6 +9,7 @@
 #include "app/AppState.h"
 #include "clock_zone.h"
 #include "data/Catalogue.h"
+#include "dome_view.h"
 #include "overpass_config.h"
 #include "passes.h"
 #include "screen.h"
@@ -23,8 +24,12 @@ namespace {
 // The dome on the left (DESIGN.md 7.2), the panel on the right.
 const sky::Dome kDome{380.0f, 392.0f, 296.0f, true};
 // The square round the disc: all that changes from frame to frame (the N/E/S/W letters
-// outside it are drawn once), and all that's pushed.
+// outside it are drawn once, and taken away while zoomed in), and all that's pushed.
 constexpr int DOME_X = 80, DOME_Y = 92, DOME_W = 600, DOME_H = 600;
+// Zoomed in (DESIGN.md 7.2, "Zoom"): the zoom and where it looks at the square's top left; the
+// Follow button at its top right while not following.
+constexpr int ZLABEL_X = DOME_X + 8, ZLABEL_Y = DOME_Y + 8, ZLABEL_H = 28;
+constexpr int FOLLOW_W = 124, FOLLOW_H = 48, FOLLOW_X = DOME_X + DOME_W - 8 - FOLLOW_W, FOLLOW_Y = DOME_Y + 8;
 constexpr int PANEL_X = 740, PANEL_W = 520;
 constexpr int SCRUB_Y = 470, SCRUB_H = 60, SCRUB_X = PANEL_X + 10, SCRUB_W = PANEL_W - 30;
 constexpr int BTN_Y = 560, BTN_H = 64;
@@ -32,8 +37,23 @@ constexpr int PLAY_X = PANEL_X, PLAY_W = 150;
 constexpr int SPEED_X = PANEL_X + 166, SPEED_W = 108;  // three of them, 1x 10x 60x
 constexpr int ROW2_Y = 640;
 constexpr int LIVE_X = PANEL_X, LIVE_W = 170;
+static_assert((int)(sizeof("Live at 00:00") - 1) * 12 <= LIVE_W - 8, "the greyed Live button's words");
 constexpr int DETAILS_X = PANEL_X + 186, DETAILS_W = 314;
 constexpr float kSpeeds[3] = {1.0f, 10.0f, 60.0f};
+// The panel's words (Font0: 6 px a letter at size 1): what fits between PANEL_X and the screen's
+// right edge, checked here for every status line at its longest.
+constexpr int panelChars(int size) { return (1280 - PANEL_X) / (6 * size); }
+constexpr char kSubShadow[] = "in the Earth's shadow: can't be seen";
+constexpr char kSubLit[] = "lit, but in a bright sky or too low";  // was 46 letters: off the screen
+static_assert(sizeof kSubShadow - 1 <= panelChars(2) && sizeof kSubLit - 1 <= panelChars(2), "the panel's status line");
+static_assert(sizeof("brightness ~-9.9") - 1 <= panelChars(2), "the panel's status line");
+static_assert(sizeof("NNW, 90 deg up") - 1 <= panelChars(3) && sizeof("not risen yet") - 1 <= panelChars(3), "the position");
+// The clock with seconds and a zone name of up to 7 letters (clock_zone), at size 5 and in the
+// vanishing line; that line's countdown and its end.
+static_assert(sizeof("00:00:00 ") - 1 + 7 <= panelChars(5), "the clock");
+static_assert(sizeof("Vanishes into shadow at 00:00:00 ") - 1 + 7 <= panelChars(2), "the vanishing line");
+static_assert(sizeof("Vanishes into shadow in 59 min 59 s") - 1 <= panelChars(2), "the vanishing line");
+static_assert(sizeof("Gone: into the Earth's shadow") - 1 <= panelChars(2), "the vanishing line");
 // What the dome is drawn into: the canvas, and up to three panel pages (screen.h page mode).
 constexpr int kTargets = 4;
 
@@ -58,6 +78,17 @@ struct State {
     bool down = false, scrubbing = false, moved = false;
     int startX = 0, startY = 0, lastX = 0, lastY = 0;
     float markerX = -1, markerY = -1;
+    // The view (DESIGN.md 7.2, "Zoom"; dome_view.h): pinched in, dragged about, following.
+    sky::DomeView view;
+    uint32_t viewMs = 0;      // when the view last stepped (a glide's clock)
+    bool onDome = false;      // the touch began on the dome
+    int fingers = 0;          // on the screen in the last loop
+    float pinchDist = 0, pinchX = 0, pinchY = 0;
+    uint32_t tapMs = 0;       // a single tap on the dome (a double tap's first), when and where
+    int tapX = 0, tapY = 0;
+    bool compassOut = true;   // the N/E/S/W round the square are drawn (1x)
+    int liveSeen = -1;        // the Live button's state (sky::LiveState) when last looked at
+    bool devRedraw = false;   // ##Z set the view
     // What the panel's parts last showed (redrawn only on a change).
     // Per target: [0] the canvas, [1] to [3] the panel's pages (page mode), each keeping
     // what it last showed, as each page is drawn into every other frame.
@@ -116,23 +147,49 @@ float trackIndexAt(double jd) {
     return (float)((jd - g->track.front().jd) * 86400.0 / 5.0);
 }
 
-// Where the satellite is at jd, interpolated along the cached track.
-bool satAt(double jd, float &az, float &el, bool &lit, float &mag) {
+// Between two directions (east, north, up), a fraction t of the way: the chord's point made a
+// unit vector again (as good as the great circle over a track's 5 seconds).
+sky::Vec3f towards(sky::Vec3f a, sky::Vec3f b, float t) {
+    sky::Vec3f r{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
+    const float l = sqrtf(sky::dot(r, r));
+    if (l > 1e-6f) r = {r.x / l, r.y / l, r.z / l};
+    return r;
+}
+
+// Where the satellite is at jd, interpolated along the cached track: between its 5-second
+// points by their directions rather than their azimuths (which swing round near the zenith, a
+// curl that the zoomed dome would show).
+bool satDirAt(double jd, sky::Vec3f &dir, bool &lit, float &mag) {
     const float f = trackIndexAt(jd);
     const int n = (int)g->track.size();
     if (f < 0 || n < 2 || f > n - 1) return false;
     const int i = std::min((int)f, n - 2);
     const float t = f - i;
     const auto &a = g->track[i], &b = g->track[i + 1];
-    float da = b.az - a.az;
-    if (da > 180) da -= 360;
-    if (da < -180) da += 360;
-    az = a.az + da * t;
-    if (az < 0) az += 360;
-    if (az >= 360) az -= 360;
-    el = a.el + (b.el - a.el) * t;
+    dir = towards(sky::fromAltAz(a.el, a.az), sky::fromAltAz(b.el, b.az), t);
     lit = t < 0.5f ? a.sunlit : b.sunlit;
     mag = t < 0.5f ? a.mag : b.mag;
+    return true;
+}
+
+bool satAt(double jd, float &az, float &el, bool &lit, float &mag) {
+    sky::Vec3f d;
+    if (!satDirAt(jd, d, lit, mag)) return false;
+    sky::altAz(d, el, az);
+    if (az < 0) az += 360;
+    if (az >= 360) az -= 360;
+    return true;
+}
+
+// The satellite at jd as the whole-sky dome's unit coordinates (dome_view.h), on the horizon if
+// it's just below: where following puts the view's centre.
+bool satUnitAt(double jd, float &u, float &v) {
+    sky::Vec3f d;
+    bool lit;
+    float mag;
+    if (!satDirAt(jd, d, lit, mag)) return false;
+    if (d.z < 0) d = towards(d, {d.x, d.y, 0}, 1);
+    sky::dirToUnit(kDome, d, u, v);
     return true;
 }
 
@@ -283,6 +340,14 @@ bool culled(int x0, int y0, int x1, int y1) {
     return g_cull.w > 0 && (x1 < g_cull.x || x0 >= g_cull.x + g_cull.w || y1 < g_cull.y || y0 >= g_cull.y + g_cull.h);
 }
 
+// What this frame drew over the sky (screen boxes): given back to the sky's renderer as the places
+// to put the sky back next time this page is drawn (DomeRenderer::drawOver).
+std::vector<sky::DomeRenderer::Rect> g_boxes;
+void drew(int x0, int y0, int x1, int y1) {
+    x0 = std::max(x0, DOME_X), y0 = std::max(y0, DOME_Y), x1 = std::min(x1, DOME_X + DOME_W), y1 = std::min(y1, DOME_Y + DOME_H);
+    if (x1 > x0 && y1 > y0) g_boxes.push_back({x0, y0, x1, y1});
+}
+
 // gap: from the point to the label's near edge (more round a ring).
 void placeLabel(const char *text, int x, int y, uint16_t colour, int size = 2, int gap = 10) {
     auto &c = *g_dc;
@@ -301,28 +366,41 @@ void placeLabel(const char *text, int x, int y, uint16_t colour, int size = 2, i
             c.setTextDatum(TL_DATUM);
             c.setTextColor(colour);
             c.drawString(text, r.x, r.y);
+            drew(r.x, r.y, r.x + r.w, r.y + r.h);
         }
         g_labels.push_back(r);  // placed all the same, so the labels after land where they did
         return;
     }
 }
 
-bool project(sky::Vec3f enu, float &x, float &y) { return sky::domeProject(kDome, enu, x, y); }
+// The dome being drawn: kDome, or zoomed in and moved (the model's view: dome_view.h).
+sky::Dome g_vd = kDome;
+bool zoomedIn() { return g_vd.radius > kDome.radius; }
+bool project(sky::Vec3f enu, float &x, float &y) { return sky::domeProject(g_vd, enu, x, y); }
+// Whether a box (screen pixels) reaches the dome's square: what doesn't is not drawn.
+bool inSquare(float x0, float y0, float x1, float y1) {
+    return x1 >= DOME_X && x0 < DOME_X + DOME_W && y1 >= DOME_Y && y0 < DOME_Y + DOME_H;
+}
 
 // A disc labels keep off.
 void keepClear(float x, float y, int r) { g_labels.push_back({(int)x - r, (int)y - r, 2 * r + 1, 2 * r + 1}); }
+
+// The Moon's disc: 11 px at 1x, a little bigger zoomed in (15 at 4x).
+int moonRadius() { return (int)lroundf(11.0f * sqrtf(sqrtf(g_vd.radius / kDome.radius))); }
 
 void drawMoon(const sky::MoonView &mv, uint16_t bg) {
     float x, y;
     if (mv.altDeg < 0 || !project(mv.enu, x, y)) return;
     auto &c = *g_dc;
-    const int R = 11;
+    const int R = moonRadius();
+    if (!inSquare(x - R, y - R, x + R, y + R)) return;
     // The bright limb faces the Sun; the dark part is the disc less a circle moved towards the
     // Sun by twice the radius times the lit fraction (a fair likeness of the phase).
-    const float ang = sky::domeAngleTowards(kDome, mv.enu, mv.sunEnu);
+    const float ang = sky::domeAngleTowards(g_vd, mv.enu, mv.sunEnu);
     const float off = 2.0f * R * mv.illuminated;
     const float sx = x - cosf(ang) * off, sy = y - sinf(ang) * off;
     const uint16_t lit = theme::rgb(0xee, 0xea, 0xd8), dark = mix(bg, theme::rgb(0x50, 0x50, 0x58), 0.5f);
+    if (!culled((int)x - R - 1, (int)y - R - 1, (int)x + R + 1, (int)y + R + 1)) drew((int)x - R - 1, (int)y - R - 1, (int)x + R + 2, (int)y + R + 2);
     if (!culled((int)x - R - 1, (int)y - R - 1, (int)x + R + 1, (int)y + R + 1))
     for (int dy = -R; dy <= R; ++dy)
         for (int dx = -R; dx <= R; ++dx) {
@@ -355,6 +433,7 @@ struct Model {
     sky::Mat3f m;
     float sunAlt = 0, limit = 0;
     uint16_t bg = 0, lineCol = 0;
+    sky::DomeView view;  // the view it was drawn with (g_vd is its dome)
 };
 Model g_model;
 bool g_modelOk = false;
@@ -362,35 +441,63 @@ bool g_needFull[kTargets] = {true, true, true, true};
 uint32_t g_pageWritesSeen = 0;  // screen::pageWrites() when the pages were last known
 Label g_markWas[kTargets] = {};  // the marker's box in each target
 std::vector<Label> g_staticLabels;
+std::vector<sky::DomeRenderer::Rect> g_staticBoxes;  // drawStatic's boxes for the model (drew())
+// Each page's memory of the sky drawn into it (in PSRAM), and the boxes drawn over that sky
+// (static overlays, marker, zoom label): a frame with a new model is drawn over the page's last
+// one - its stars, lines and rings taken out, these boxes put back - not the whole square filled
+// again (DomeRenderer::drawOver: 720 KB of PSRAM traffic, 11.5 ms, saved).
+sky::DomeRenderer::PageMemory *g_mem[kTargets] = {};
+std::vector<sky::DomeRenderer::Rect> g_overBoxes[kTargets];
 
-void newModel(double jd) {
-    const astro::Observer o = observer();
-    float sunAz;
-    sky::altAz(sky::sunHorizon(jd, o), g_model.sunAlt, sunAz);
-    g_model.jd = jd;
-    g_model.bodiesJd = g->bodiesJd;
-    g_model.bg = skyColour(g_model.sunAlt);
-    g_model.m = sky::j2000ToHorizon(jd, o);
-    const Settings st = AppState::settings();
-    g_model.limit = (float)astro::skyLimit(st.bortle, g_model.sunAlt, g->moon.altDeg, g->moon.illuminated);
-    g_model.lineCol = mix(g_model.bg, LINE_COL, g_model.sunAlt < -12 ? 1.0f : 0.5f);
+// sky: the sky worked out again for jd (its turn, the Sun's colour, the star limit); else only
+// the view changed (a pinch, a drag, the satellite followed), and the sky is as it was.
+void newModel(double jd, bool sky) {
+    if (sky || !g_modelOk) {
+        const astro::Observer o = observer();
+        float sunAz;
+        sky::altAz(sky::sunHorizon(jd, o), g_model.sunAlt, sunAz);
+        g_model.jd = jd;
+        g_model.bodiesJd = g->bodiesJd;
+        g_model.bg = skyColour(g_model.sunAlt);
+        g_model.m = sky::j2000ToHorizon(jd, o);
+        const Settings st = AppState::settings();
+        g_model.limit = (float)astro::skyLimit(st.bortle, g_model.sunAlt, g->moon.altDeg, g->moon.illuminated);
+        g_model.lineCol = mix(g_model.bg, LINE_COL, g_model.sunAlt < -12 ? 1.0f : 0.5f);
+    }
+    g_model.view = g->view;
+    g_vd = sky::viewDome(kDome, g_model.view);
     if (g_renderer && g_renderer->ok()) {
         const uint32_t k0 = micros();
-        const sky::DomeColours col{theme::BG, g_model.bg, theme::BORDER, mix(g_model.bg, RING_COL, 0.7f), g_model.lineCol};
-        g_renderer->prepare(g_model.m, g_model.limit, col);
+        sky::DomeColours col{theme::BG, g_model.bg, theme::BORDER, mix(g_model.bg, RING_COL, 0.7f), g_model.lineCol};
+        col.fineRings = mix(g_model.bg, RING_COL, 0.4f);
+        g_renderer->setView(g_vd, zoomedIn());
+        // Zoomed in, fainter stars (dome_view.h: to the catalogue's V 6.0 at the most).
+        const float zoom = g_model.view.zoom;
+        g_renderer->prepare(g_model.m, g_model.limit + sky::zoomStarBoost(zoom), col, false, sky::zoomStarLook(zoom));
         g_prepUs = micros() - k0;
     }
     g_modelOk = true;
     for (auto &f : g_needFull) f = true;
 }
 
-bool modelStale(double jd) {
-    if (!g_modelOk || g->bodiesJd != g_model.bodiesJd) return true;
-    const float turnPx = (float)(fabs(jd - g_model.jd) * 360.9856) * (kDome.radius / 90.0f);
-    if (turnPx > 0.35f) return true;
+// How far the view has moved from the model's, in screen pixels at its zoom; a change of zoom or
+// of following (the Follow button comes or goes) counts as far.
+float viewMovedPx(const sky::DomeView &a, const sky::DomeView &b) {
+    if (a.zoom != b.zoom || a.follow != b.follow) return 1e9f;
+    return hypotf(a.cu - b.cu, a.cv - b.cv) * kDome.radius * a.zoom;
+}
+constexpr float kViewStepPx = 0.25f;  // a view moved less than this is drawn as it was
+
+// 2: the sky has to be worked out again; 1: only the view moved; 0: as it is.
+int modelStale(double jd) {
+    if (!g_modelOk || g->bodiesJd != g_model.bodiesJd) return 2;
+    // The sky's turn at the rim, at the zoom drawn.
+    const float turnPx = (float)(fabs(jd - g_model.jd) * 360.9856) * (g_vd.radius / 90.0f);
+    if (turnPx > 0.35f) return 2;
     float sunAlt, sunAz;
     sky::altAz(sky::sunHorizon(jd, observer()), sunAlt, sunAz);
-    return skyColour(sunAlt) != g_model.bg;
+    if (skyColour(sunAlt) != g_model.bg) return 2;
+    return viewMovedPx(g->view, g_model.view) >= kViewStepPx ? 1 : 0;
 }
 
 // The sky layer (square, disc, rings, lines, stars) inside a clip, from the model.
@@ -406,13 +513,22 @@ void drawSky(int x0, int y0, int x1, int y1) {
         g_skyUs += micros() - k0;
         return;
     }
-    // Through M5GFX into the canvas (no page mode): always whole.
-    const int cx = (int)kDome.cx, cy = (int)kDome.cy, R = (int)kDome.radius;
+    // Through M5GFX into the canvas (no page mode): always whole, the view's dome.
+    const int cx = (int)g_vd.cx, cy = (int)g_vd.cy, R = (int)g_vd.radius;
     c.fillRect(DOME_X, DOME_Y, DOME_W, DOME_H, theme::BG);
     c.fillCircle(cx, cy, R, md.bg);
     c.drawCircle(cx, cy, R, theme::BORDER);
     c.drawCircle(cx, cy, R * 2 / 3, mix(md.bg, RING_COL, 0.7f));   // 30 degrees up
     c.drawCircle(cx, cy, R / 3, mix(md.bg, RING_COL, 0.7f));       // 60 degrees up
+    if (zoomedIn()) {
+        // 15, 45 and 75 degrees up, fainter, and a cross at the zenith (the renderer's fine rings).
+        const uint16_t fine = mix(md.bg, RING_COL, 0.4f);
+        c.drawCircle(cx, cy, R * 5 / 6, fine);
+        c.drawCircle(cx, cy, R / 2, fine);
+        c.drawCircle(cx, cy, R / 6, fine);
+        c.drawFastHLine(cx - 6, cy, 13, mix(md.bg, RING_COL, 0.7f));
+        c.drawFastVLine(cx, cy - 6, 13, mix(md.bg, RING_COL, 0.7f));
+    }
     const int nv = sky::lineVertexCount();
     static std::vector<sky::Vec3f> v;
     v.resize(nv);
@@ -439,20 +555,23 @@ void drawSky(int x0, int y0, int x1, int y1) {
             prevOk = ok;
         }
     }
-    const int ns = sky::starsBrighterThan(md.limit);
+    // Zoomed in, deeper and their stamps a step on (dome_view.h); at 1x the limit and look as ever.
+    const float limit = md.limit + sky::zoomStarBoost(md.view.zoom);
+    const sky::StarLook look = sky::zoomStarLook(md.view.zoom);
+    const int ns = sky::starsBrighterThan(limit);
     if (ns > 0) {
         static std::vector<sky::Vec3f> sv;
         sv.resize(ns);
         sky::starsToFrame(md.m, ns, sv.data());
         for (int i = 0; i < ns; ++i) {
             float x, y;
-            if (!project(sv[i], x, y)) continue;
+            if (!project(sv[i], x, y) || !inSquare(x - 4, y - 4, x + 4, y + 4)) continue;
             const float mag = sky::starMag(i);
             const uint16_t col = sky::starColor565(i);
             const int px = (int)x, py = (int)y;
-            if (mag < 2.5f) {
-                c.fillCircle(px, py, mag < 0.5f ? 4 : (mag < 1.5f ? 3 : 2), col);
-            } else if (mag < md.limit - 1.2f) {
+            if (mag < look.discMag) {
+                c.fillCircle(px, py, mag < look.disc4Mag ? 4 : (mag < look.disc3Mag ? 3 : 2), col);
+            } else if (mag < limit - look.crossBelowLimit) {
                 const uint16_t edge = mix(md.bg, col, 0.5f);
                 c.drawPixel(px, py, col);
                 c.drawPixel(px - 1, py, edge);
@@ -460,11 +579,29 @@ void drawSky(int x0, int y0, int x1, int y1) {
                 c.drawPixel(px, py - 1, edge);
                 c.drawPixel(px, py + 1, edge);
             } else {
-                c.drawPixel(px, py, mix(md.bg, col, 0.7f + 0.3f * sky::starLevel(mag, md.limit)));
+                c.drawPixel(px, py, mix(md.bg, col, 0.7f + 0.3f * sky::starLevel(mag, limit)));
             }
         }
     }
 }
+
+// Zoomed in (DESIGN.md 7.2, "Zoom"): "2.5x  SSE, 40 deg up" - how far in, and where the view's
+// centre looks - at the square's top left; and while not following, the Follow button at its top
+// right. Over the sky, each frame after the marker.
+String zoomText() {
+    const sky::DomeView &v = g_model.view;
+    float x, y;
+    sky::unitToScreen(kDome, sky::DomeView(), v.cu, v.cv, x, y);
+    float alt, az;
+    sky::altAz(sky::domeUnproject(kDome, x, y), alt, az);
+    if (az < 0) az += 360;
+    char t[40];
+    if (alt > 85) snprintf(t, sizeof t, "%.1fx  overhead", v.zoom);
+    else snprintf(t, sizeof t, "%.1fx  %s, %d deg up", v.zoom, compass(az), (int)lroundf(std::max(0.0f, alt)));
+    return String(t);
+}
+Label zoomLabelBox() { return {ZLABEL_X, ZLABEL_Y, 12 * (int)zoomText().length() + 16, ZLABEL_H}; }
+bool followShown() { return zoomedIn() && !g_model.view.follow; }
 
 // What stays put while the model does: the pass's track and its appear/vanish rings, the
 // planets, the Moon, the constellation names, and their labels (placed the same way every time,
@@ -473,21 +610,64 @@ void drawStatic() {
     auto &c = *g_dc;
     const Model &md = g_model;
     g_labels.clear();
+    g_boxes.clear();
+    if (zoomedIn()) {
+        // The zoom's label and the Follow button (drawOverlays) kept clear of the labels.
+        g_labels.push_back(zoomLabelBox());
+        if (!md.view.follow) g_labels.push_back({FOLLOW_X, FOLLOW_Y, FOLLOW_W, FOLLOW_H});
+        // The compass letters at the horizon, where it is in the square: each 18 px outside it.
+        static const char *const letters[4] = {"N", "E", "S", "W"};
+        c.setTextSize(3);
+        c.setTextDatum(MC_DATUM);
+        c.setTextColor(theme::GREY);
+        for (int k = 0; k < 4; ++k) {
+            float x, y;
+            project(sky::fromAltAz(0, 90.0f * k), x, y);
+            const int lx = (int)lroundf(x + (x - g_vd.cx) / g_vd.radius * 18), ly = (int)lroundf(y + (y - g_vd.cy) / g_vd.radius * 18);
+            const Label r{lx - 10, ly - 12, 20, 24};
+            if (r.x < DOME_X || r.x + r.w > DOME_X + DOME_W || r.y < DOME_Y || r.y + r.h > DOME_Y + DOME_H) continue;
+            if (!culled(r.x, r.y, r.x + r.w, r.y + r.h)) {
+                c.drawString(letters[k], lx, ly);
+                drew(r.x, r.y, r.x + r.w, r.y + r.h);
+            }
+            g_labels.push_back(r);
+        }
+        c.setTextDatum(TL_DATUM);
+    }
+    // The track: every 5 s piece, and zoomed in each cut in up to 4 between its ends' directions
+    // (a pass's curve, and its shadow's dashes about as long as at 1x).
     const int n = (int)g->track.size();
+    const int cuts = zoomedIn() ? std::max(1, std::min(4, (int)ceilf(md.view.zoom))) : 1;
+    sky::Vec3f ld;
     float lx = 0, ly = 0;
     bool lok = false;
     for (int i = 0; i < n; ++i) {
         const auto &p = g->track[i];
+        const sky::Vec3f d = sky::fromAltAz(std::max(p.el, 0.0f), p.az);
         float x, y;
-        const bool ok = p.el > -0.5f && project(sky::fromAltAz(std::max(p.el, 0.0f), p.az), x, y);
-        if (ok && lok && !culled((int)std::min(lx, x) - 3, (int)std::min(ly, y) - 3, (int)std::max(lx, x) + 3, (int)std::max(ly, y) + 3)) {
+        const bool ok = p.el > -0.5f && project(d, x, y);
+        if (ok && lok) {
             const auto &a = g->track[i - 1];
-            if (inVisible(a.jd) && inVisible(p.jd)) c.drawWideLine(lx, ly, x, y, 2.0f, theme::WHITE);
-            else if (a.sunlit) c.drawLine((int)lx, (int)ly, (int)x, (int)y, theme::GREY);
-            else if (i % 2 == 0) c.drawLine((int)lx, (int)ly, (int)x, (int)y, theme::DIM);
+            const int style = inVisible(a.jd) && inVisible(p.jd) ? 2 : (a.sunlit ? 1 : 0);
+            float px = lx, py = ly;
+            for (int j = 1; j <= cuts; ++j) {
+                float qx = x, qy = y;
+                if (j < cuts) project(towards(ld, d, (float)j / cuts), qx, qy);
+                const bool gap = style == 0 && (i * cuts + j - 1) % 2 != 0;  // in shadow: dashed
+                const int bx0 = (int)std::min(px, qx) - 3, by0 = (int)std::min(py, qy) - 3, bx1 = (int)std::max(px, qx) + 3,
+                          by1 = (int)std::max(py, qy) + 3;
+                if (!gap && inSquare(bx0, by0, bx1, by1) && !culled(bx0, by0, bx1, by1)) {
+                    drew(bx0, by0, bx1 + 1, by1 + 1);
+                    if (style == 2) c.drawWideLine(px, py, qx, qy, 2.0f, theme::WHITE);
+                    else c.drawLine((int)px, (int)py, (int)qx, (int)qy, style == 1 ? theme::GREY : theme::DIM);
+                }
+                px = qx;
+                py = qy;
+            }
         }
         lx = x;
         ly = y;
+        ld = d;
         lok = ok;
     }
     auto ringAt = [&](double when, uint16_t col, const char *word) {
@@ -495,7 +675,8 @@ void drawStatic() {
         bool lit;
         float x, y;
         if (!satAt(when, az, el, lit, mag) || !project(sky::fromAltAz(std::max(el, 0.0f), az), x, y)) return;
-        if (!culled((int)x - 9, (int)y - 9, (int)x + 9, (int)y + 9)) {
+        if (inSquare(x - 9, y - 9, x + 9, y + 9) && !culled((int)x - 9, (int)y - 9, (int)x + 9, (int)y + 9)) {
+            drew((int)x - 9, (int)y - 9, (int)x + 10, (int)y + 10);
             c.drawCircle((int)x, (int)y, 7, col);
             c.drawCircle((int)x, (int)y, 8, col);
         }
@@ -512,27 +693,34 @@ void drawStatic() {
     }
     {
         float x, y;
-        if (g->moon.altDeg >= 0 && project(g->moon.enu, x, y)) keepClear(x, y, 13);
+        if (g->moon.altDeg >= 0 && project(g->moon.enu, x, y)) keepClear(x, y, moonRadius() + 2);
     }
     for (const auto &p : g->planets) {
         float x, y;
         if (!project(md.m.apply(p.dir), x, y)) continue;
         const int r = std::max(2, std::min(6, (int)lroundf(4.0f - (float)p.mag * 0.7f)));
         const uint16_t col = theme::rgb((p.rgb >> 16) & 255, (p.rgb >> 8) & 255, p.rgb & 255);
-        if (!culled((int)x - r - 1, (int)y - r - 1, (int)x + r + 1, (int)y + r + 1)) c.fillCircle((int)x, (int)y, r, col);
+        if (inSquare(x - r - 1, y - r - 1, x + r + 1, y + r + 1) && !culled((int)x - r - 1, (int)y - r - 1, (int)x + r + 1, (int)y + r + 1)) {
+            drew((int)x - r - 1, (int)y - r - 1, (int)x + r + 2, (int)y + r + 2);
+            c.fillCircle((int)x, (int)y, r, col);
+        }
         char t[24];
         snprintf(t, sizeof t, "%s %.1f", p.name, p.mag);
         placeLabel(t, (int)x + 2, (int)y, theme::AMBER);
     }
     drawMoon(g->moon, md.bg);
     c.setTextSize(1);
+    // The best-known constellations' names; zoomed in, with room for them, the rest too (rank 2
+    // from 2x, 3 from 3x).
+    const int ranks = !zoomedIn() || md.view.zoom < 2.0f ? 1 : (md.view.zoom < 3.0f ? 2 : 3);
     for (int k = 0; k < sky::constellationCount(); ++k) {
-        if (sky::constellationRank(k) != 1) continue;
+        if (sky::constellationRank(k) > ranks) continue;
         float x, y;
         if (!project(md.m.apply(sky::constellationLabelJ2000(k)), x, y)) continue;
         placeLabel(sky::constellationName(k), (int)x - 10, (int)y, mix(md.bg, LABEL_COL, 0.9f), 1);
     }
     g_staticLabels = g_labels;
+    if (g_cull.w == 0) g_staticBoxes = g_boxes;
 }
 
 // The satellite where it is at jd, and its name beside it (kept off the static labels): the box
@@ -545,7 +733,7 @@ Label drawMarker(double jd) {
     g->markerX = g->markerY = -1;
     if (!satAt(jd, az, el, lit, mag) || el < 0) return box;
     float x, y;
-    if (!project(sky::fromAltAz(el, az), x, y)) return box;
+    if (!project(sky::fromAltAz(el, az), x, y) || !inSquare(x - 11, y - 11, x + 11, y + 11)) return box;
     if (lit) {
         c.fillCircle((int)x, (int)y, 8, inVisible(jd) ? theme::WHITE : theme::GREY);
         c.drawCircle((int)x, (int)y, 11, theme::KNOB);
@@ -567,6 +755,34 @@ Label drawMarker(double jd) {
     return box;
 }
 
+// Zoomed in: the label and the Follow button (zoomText and the rest, above), over the sky.
+void drawOverlays() {
+    if (!zoomedIn()) return;
+    auto &c = *g_dc;
+    const String t = zoomText();
+    const Label b = zoomLabelBox();
+    drew(b.x, b.y, b.x + b.w, b.y + b.h);
+    c.fillRoundRect(b.x, b.y, b.w, b.h, 6, theme::BG);
+    c.setTextSize(2);
+    c.setTextDatum(ML_DATUM);
+    const int sp = t.indexOf(' ');
+    c.setTextColor(theme::WHITE);
+    c.drawString(t.substring(0, sp), b.x + 8, b.y + b.h / 2);
+    c.setTextColor(theme::DIM);
+    c.drawString(t.substring(sp), b.x + 8 + 12 * sp, b.y + b.h / 2);
+    if (followShown()) {
+        drew(FOLLOW_X, FOLLOW_Y, FOLLOW_X + FOLLOW_W, FOLLOW_Y + FOLLOW_H);
+        c.fillRoundRect(FOLLOW_X, FOLLOW_Y, FOLLOW_W, FOLLOW_H, 8, theme::BTN);
+        c.drawRoundRect(FOLLOW_X, FOLLOW_Y, FOLLOW_W, FOLLOW_H, 8, theme::KNOB);
+        c.setTextDatum(MC_DATUM);
+        c.setTextColor(theme::WHITE);
+        c.drawString("Follow", FOLLOW_X + FOLLOW_W / 2, FOLLOW_Y + FOLLOW_H / 2);
+    }
+    c.setTextDatum(TL_DATUM);
+}
+
+uint32_t g_wholeFrames = 0, g_overFrames = 0;  // sky drawn whole, or over the page's last, for the log
+
 void drawDome() {
     auto &c = *g_dc;
     const double jd = g->simJd;
@@ -576,11 +792,28 @@ void drawDome() {
         g_renderer = new sky::DomeRenderer(
             kDome, DOME_X, DOME_Y, DOME_W, DOME_H, true,
             [](size_t n) { return heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT); }, heap_caps_free);
+        for (auto &m : g_mem)
+            m = new sky::DomeRenderer::PageMemory([](size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); },
+                                                  heap_caps_free);
     }
     const bool pages = g_backPage && g_renderer && g_renderer->ok();
-    if (!pages || modelStale(jd)) newModel(jd);
+    // The sky worked out again (2), or only the view moved (1): either way drawn whole.
+    const int stale = pages ? modelStale(jd) : 2;
+    if (stale) newModel(jd, stale == 2);
     const int t = g_pt;
-    if (!pages || g_needFull[t]) {
+    if (pages && g_needFull[t]) {
+        // A new model: the sky over what this page last showed (whole if it can't be).
+        const uint32_t k0 = micros();
+        uint16_t *base;
+        int xs, ys;
+        screen::pageLayout(g_backPage, base, xs, ys);
+        const bool whole = g_renderer->drawOver({base, xs, ys, DOME_X, DOME_Y, DOME_X + DOME_W, DOME_Y + DOME_H}, *g_mem[t],
+                                                g_overBoxes[t].data(), (int)g_overBoxes[t].size());
+        g_skyUs += micros() - k0;
+        ++(whole ? g_wholeFrames : g_overFrames);
+        drawStatic();
+        g_needFull[t] = false;
+    } else if (!pages) {
         drawSky(DOME_X, DOME_Y, DOME_X + DOME_W, DOME_Y + DOME_H);
         drawStatic();
         g_needFull[t] = false;
@@ -599,6 +832,12 @@ void drawDome() {
         }
     }
     g_markWas[t] = drawMarker(jd);
+    // What lies over this page's sky now, for its next new model: the static overlays (as drawn
+    // whole for this model), the marker and the zoom's label and button.
+    g_boxes = g_staticBoxes;
+    if (g_markWas[t].w > 0) drew(g_markWas[t].x, g_markWas[t].y, g_markWas[t].x + g_markWas[t].w, g_markWas[t].y + g_markWas[t].h);
+    drawOverlays();
+    if (pages) g_overBoxes[t] = g_boxes;
     if (!screen::pagesActive()) {
         screen::markDirty(DOME_X, DOME_Y, DOME_W, DOME_H);
         screen::keepApart();  // the dome and the panel's parts pushed separately, not as one box
@@ -635,10 +874,21 @@ void button(int x, int y, int w, int h, const char *text, bool on) {
     c.drawString(text, x + w / 2, y + h / 2);
 }
 
-bool live() {
-    const double now = astro::jdFromUnix((double)time(nullptr));
-    return now >= g->row.aosJd && now <= g->row.losJd;
+// A button with nothing behind it for now (overhead's GREYED look): outlined, its label grey.
+void greyButton(int x, int y, int w, int h, const String &text) {
+    auto &c = *g_pc;
+    c.drawRoundRect(x, y, w, h, 8, theme::GREYED);
+    c.setTextSize(2);
+    c.setTextDatum(MC_DATUM);
+    c.setTextColor(theme::GREYED);
+    c.drawString(text, x + w / 2, y + h / 2);
 }
+
+// The pass against the clock: not risen yet, up now (Live can join it), or set (dome_view.h).
+sky::LiveState liveState() {
+    return sky::liveState(astro::jdFromUnix((double)time(nullptr)), g->row.aosJd, g->row.losJd);
+}
+bool live() { return liveState() == sky::LiveState::During; }
 
 // The panel in parts, each redrawn only when what it shows changes (the threads text and the
 // scrub bar's fixed marks once; the clock and position as the time moves).
@@ -664,9 +914,9 @@ void drawPanel() {
     if (satAt(jd, az, el, lit, mag) && el >= 0) {
         snprintf(pos, sizeof pos, "%s, %.0f deg up", compass(az), el);
         posCol = inVisible(jd) ? theme::ON : theme::WHITE;
-        if (!lit) snprintf(sub, sizeof sub, "in the Earth's shadow: can't be seen");
+        if (!lit) snprintf(sub, sizeof sub, "%s", kSubShadow);
         else if (inVisible(jd) && !std::isnan(mag)) snprintf(sub, sizeof sub, "brightness %s%.1f", g->row.magApprox ? "~" : "", mag);
-        else snprintf(sub, sizeof sub, "lit, but the sky is too bright or it's too low");
+        else snprintf(sub, sizeof sub, "%s", kSubLit);
     } else {
         snprintf(pos, sizeof pos, "%s", jd < g->row.aosJd ? "not risen yet" : "has set");
     }
@@ -756,15 +1006,23 @@ void drawPanel() {
         }
     }
     // Controls: redrawn when their state changes.
-    const bool liveOn = live() && g->playing && g->speed == 0 && fabs(g->simJd - astro::jdFromUnix((double)time(nullptr))) < 3.0 / 86400;
-    const int buttons = (g->playing ? 1 : 0) | (g->speed << 1) | (liveOn ? 8 : 0);
+    // Live: an ordinary button while the pass is up; before it, greyed with when it can be
+    // joined ("Live at 18:27", its rise); after it, greyed "Pass over". The pass's state is in the
+    // key, so the button changes by itself at the rise and the set (skyDomeLoop redraws then).
+    const sky::LiveState ls = liveState();
+    const bool liveOn = ls == sky::LiveState::During && g->playing && g->speed == 0 &&
+                        fabs(g->simJd - astro::jdFromUnix((double)time(nullptr))) < 3.0 / 86400;
+    const int buttons = (g->playing ? 1 : 0) | (g->speed << 1) | (liveOn ? 8 : 0) | ((int)ls << 4);
     if (buttons != g->buttonsKey[g_pt] || !g->panelStatic[g_pt]) {
         g->buttonsKey[g_pt] = buttons;
         panelPart(BTN_Y - 4, 720 - BTN_Y + 4);
         button(PLAY_X, BTN_Y, PLAY_W, BTN_H, g->playing ? "Pause" : "Play", g->playing);
         static const char *const names[3] = {"1x", "10x", "60x"};
         for (int k = 0; k < 3; ++k) button(SPEED_X + k * (SPEED_W + 8), BTN_Y, SPEED_W, BTN_H, names[k], g->speed == k);
-        button(LIVE_X, ROW2_Y, LIVE_W, BTN_H, "Live", liveOn);
+        if (ls == sky::LiveState::During) button(LIVE_X, ROW2_Y, LIVE_W, BTN_H, "Live", liveOn);
+        else if (ls == sky::LiveState::Before)
+            greyButton(LIVE_X, ROW2_Y, LIVE_W, BTN_H, "Live at " + timetext::clock(unixOf(g->row.aosJd), z, false).substring(0, 5));
+        else greyButton(LIVE_X, ROW2_Y, LIVE_W, BTN_H, "Pass over");
         button(DETAILS_X, ROW2_Y, DETAILS_W, BTN_H, "Satellite details", false);
     }
     g->panelStatic[g_pt] = true;
@@ -777,8 +1035,38 @@ void bodiesFor(double jd) {
     g->bodiesJd = jd;
 }
 
+// The N/E/S/W round the square, drawn once on the canvas (and so into every page): at 1x; zoomed
+// in they would say the horizon is just off the square's edge, so they go (the ones at the
+// horizon, inside the square, take over while it is in view). A flush into the pages, so every
+// page is then drawn whole (pageWrites).
+void outerCompass(bool show) {
+    auto &c = screen::canvas();
+    const int cx = (int)kDome.cx, cy = (int)kDome.cy, R = (int)kDome.radius;
+    const int at[4][2] = {{cx, cy - R - 16}, {cx, cy + R + 16}, {cx - R - 18, cy}, {cx + R + 18, cy}};
+    static const char *const letters[4] = {"N", "S", "E", "W"};
+    c.setFont(&fonts::Font0);
+    c.setTextSize(3);
+    c.setTextDatum(MC_DATUM);
+    c.setTextColor(theme::GREY);
+    for (int k = 0; k < 4; ++k) {
+        c.fillRect(at[k][0] - 10, at[k][1] - 12, 20, 24, theme::BG);
+        const char *l = letters[k];
+        if (!kDome.eastLeft && k >= 2) l = letters[5 - k];
+        if (show) c.drawString(l, at[k][0], at[k][1]);
+        screen::markDirty(at[k][0] - 10, at[k][1] - 12, 20, 24);
+    }
+    c.setTextDatum(TL_DATUM);
+    screen::keepApart();
+    screen::flush();
+}
+
 void redraw() {
     const uint32_t t0 = micros();
+    const bool out = g->view.zoom <= 1.0f;
+    if (out != g->compassOut) {
+        g->compassOut = out;
+        outerCompass(out);
+    }
     bodiesFor(g->simJd);
     const uint32_t t1 = micros();
     // Page mode: the dome straight into the hidden page; otherwise into the canvas.
@@ -805,6 +1093,7 @@ void redraw() {
         g_pageWritesSeen = screen::pageWrites();
         for (int k = 0; k < kTargets; ++k) {
             g_needFull[k] = true;
+            if (g_mem[k]) g_mem[k]->forget();
             g->panelStatic[k] = false;
             g->vanishKey[k] = "";
         }
@@ -832,9 +1121,12 @@ void redraw() {
         Serial.printf("[dome] 50-frame means: bodies %u us, dome %u us, panel %u us, push %u us, frame %u us\n",
                       (unsigned)(sum[0] / n), (unsigned)(sum[1] / n), (unsigned)(sum[2] / n), (unsigned)(sum[3] / n),
                       (unsigned)(sum[4] / n));
-        Serial.printf("[dome] of the dome: sky kernels prepare %u us + draw %u us, the rest (labels, track, Moon) %u us\n",
-                      (unsigned)(prep / n), (unsigned)(sky / n), (unsigned)((sum[1] - prep - sky) / n));
+        Serial.printf("[dome] of the dome: sky kernels prepare %u us + draw %u us, the rest (labels, track, Moon) %u us; "
+                      "of the 50, a new sky %u times drawn over the page's last and %u whole; at %.1fx%s\n",
+                      (unsigned)(prep / n), (unsigned)(sky / n), (unsigned)((sum[1] - prep - sky) / n), (unsigned)g_overFrames,
+                      (unsigned)g_wholeFrames, g->view.zoom, g->view.zoom > 1 ? (g->view.follow ? " following" : " looking about") : "");
         prep = sky = 0;
+        g_wholeFrames = g_overFrames = 0;
         n = 0;
         for (auto &v : sum) v = 0;
     }
@@ -856,7 +1148,10 @@ bool skyDomeEnter(uint32_t norad, double aosJd) {
     if (!row) return false;
     g.reset(new State);
     g_modelOk = false;  // a new pass: every target drawn whole first
+    g_vd = kDome;       // the whole sky (State's view)
     for (auto &w : g_markWas) w = {0, 0, 0, 0};
+    for (auto *m : g_mem)
+        if (m) m->forget();
     g->norad = norad;
     g->row = *row;
     for (const auto &t : table->tracks)
@@ -880,7 +1175,7 @@ bool skyDomeEnter(uint32_t norad, double aosJd) {
         g->speed = 1;
     }
     g->playing = true;
-    g->lastMs = millis();
+    g->lastMs = g->viewMs = millis();
     screen::clear(theme::BG);
     char sub[64];
     snprintf(sub, sizeof sub, "the sky at its pass");
@@ -923,9 +1218,11 @@ SkyDomeAction skyDomeLoop() {
         }
     }
 
-    // Touch: a finger on the scrub bar moves the time; a lift that hardly moved is a tap.
+    // Touch: a finger on the scrub bar moves the time; on the dome two fingers pinch (zoom) and,
+    // zoomed in, one looks around (as the globe: GlobeScreen); a lift that hardly moved is a tap.
     bool changed = false;
-    if (M5.Touch.getCount() > 0) {
+    const int fingers = M5.Touch.getCount();
+    if (fingers > 0) {
         const auto t = M5.Touch.getDetail(0);
         if (!g->down) {
             g->down = true;
@@ -933,18 +1230,54 @@ SkyDomeAction skyDomeLoop() {
             g->startX = g->lastX = t.x;
             g->startY = g->lastY = t.y;
             g->scrubbing = ui::inside(t.x, t.y, SCRUB_X - 20, SCRUB_Y, SCRUB_W + 40, SCRUB_H);
-        } else {
+            g->onDome = ui::inside(t.x, t.y, DOME_X, DOME_Y, DOME_W, DOME_H);
+            g->pinchDist = 0;
+            g->fingers = fingers;
+        }
+        if (g->scrubbing) {
             if (abs(t.x - g->startX) > 12 || abs(t.y - g->startY) > 12) g->moved = true;
             g->lastX = t.x;
             g->lastY = t.y;
-        }
-        if (g->scrubbing) {
             setTimeFromScrub(t.x);
             g->playing = false;
             changed = true;
+        } else if (fingers >= 2) {
+            // A pinch: the change in the fingers' spacing zooms, about their midpoint (or, following,
+            // the satellite at the centre). Never a tap.
+            g->moved = true;
+            if (g->onDome) {
+                const auto u = M5.Touch.getDetail(1);
+                const float d = hypotf((float)(t.x - u.x), (float)(t.y - u.y));
+                const float mx = 0.5f * (t.x + u.x), my = 0.5f * (t.y + u.y);
+                if (g->pinchDist > 0 && d > 0) {
+                    const sky::DomeView was = g->view;
+                    sky::pinchView(g->view, kDome, d / g->pinchDist, g->pinchX, g->pinchY, mx, my);
+                    changed |= g->view.zoom != was.zoom || g->view.cu != was.cu || g->view.cv != was.cv;
+                }
+                g->pinchDist = d;
+                g->pinchX = mx;
+                g->pinchY = my;
+            }
+        } else if (g->fingers != fingers) {
+            // Down to one finger from a pinch: it carries on from where it is.
+            g->pinchDist = 0;
+            g->lastX = t.x;
+            g->lastY = t.y;
+        } else if (t.x != g->lastX || t.y != g->lastY) {
+            if (abs(t.x - g->startX) > 12 || abs(t.y - g->startY) > 12) g->moved = true;
+            // One finger on the dome, zoomed in: the sky moves with it, and following stops.
+            if (g->moved && g->onDome && g->view.zoom > 1.0f) {
+                sky::dragView(g->view, kDome, (float)(t.x - g->lastX), (float)(t.y - g->lastY));
+                changed = true;
+            }
+            g->lastX = t.x;
+            g->lastY = t.y;
         }
+        g->fingers = fingers;
     } else if (g->down) {
         g->down = false;
+        g->fingers = 0;
+        g->pinchDist = 0;
         const int x = g->lastX, y = g->lastY;
         if (g->scrubbing) {
             g->scrubbing = false;
@@ -965,23 +1298,69 @@ SkyDomeAction skyDomeLoop() {
                     g->playing = true;
                     changed = true;
                 }
-            if (ui::inside(x, y, LIVE_X, ROW2_Y, LIVE_W, BTN_H) && live()) {
+            if (ui::inside(x, y, LIVE_X, ROW2_Y, LIVE_W, BTN_H) && live()) {  // greyed: nothing
                 g->simJd = astro::jdFromUnix((double)time(nullptr));
                 g->speed = 0;
                 g->playing = true;
                 changed = true;
             }
+            // On the dome (the satellite itself opened its details, above): the Follow button,
+            // or a second tap soon after the first - the whole sky again.
+            if (ui::inside(x, y, DOME_X, DOME_Y, DOME_W, DOME_H)) {
+                if (followShown() && ui::inside(x, y, FOLLOW_X - 8, FOLLOW_Y - 8, FOLLOW_W + 16, FOLLOW_H + 16)) {
+                    float su, sv;
+                    if (satUnitAt(g->simJd, su, sv)) sky::startFollow(g->view, su, sv);
+                    else g->view.follow = true;
+                    g->tapMs = 0;
+                    changed = true;
+                } else if (sky::isDoubleTap(g->tapMs, g->tapX, g->tapY, now, x, y)) {
+                    sky::resetView(g->view);
+                    g->tapMs = 0;
+                    changed = true;
+                } else {
+                    g->tapMs = now;
+                    g->tapX = x;
+                    g->tapY = y;
+                }
+            }
         }
+    }
+    // The view: following, the satellite at its centre (or on its way there after Follow).
+    {
+        const float dt = (float)(now - g->viewMs) / 1000.0f;
+        g->viewMs = now;
+        float su, sv;
+        if (g->view.follow && satUnitAt(g->simJd, su, sv)) sky::followStep(g->view, kDome, su, sv, dt);
     }
     // Redrawn as the time moves: about ten times a second while playing (the panel's clock
     // shows seconds).
     const bool due = g->playing && now - g->lastDrawMs >= 100 && fabs(g->simJd - g->drawnJd) * 86400 >= 0.5;
+    // Zoomed in, the view moving (following as it plays, a glide): up to 30 times a second, once
+    // it has moved half a pixel - smooth at 60x, a few frames a second at 1x.
+    const bool viewDue = g_modelOk && viewMovedPx(g->view, g_model.view) >= 0.5f && now - g->lastDrawMs >= 33;
+    // The pass rising or setting in real time: the Live button changes.
+    const int ls = (int)liveState();
+    const bool liveDue = ls != g->liveSeen;
+    g->liveSeen = ls;
+    const bool dev = g->devRedraw;
+    g->devRedraw = false;
     // A flush into the pages (the Tab5 turned over) wiped the dome from the page shown: at once.
-    if (changed || due || screen::pageWrites() != g_pageWritesSeen) redraw();
+    if (changed || due || viewDue || liveDue || dev || screen::pageWrites() != g_pageWritesSeen) redraw();
     return SkyDomeAction::NONE;
 }
 
 uint32_t skyDomeNorad() { return g ? g->norad : 0; }
+
+void skyDomeDevZoom() {
+    if (!g) return;
+    const float z = g->view.zoom < 1.5f ? 2.0f : (g->view.zoom < 3.0f ? 4.0f : 1.0f);
+    sky::resetView(g->view);
+    g->view.zoom = z;
+    float su, sv;
+    if (satUnitAt(g->simJd, su, sv)) sky::followStep(g->view, kDome, su, sv, 0);
+    g->devRedraw = true;
+    Serial.printf("[dome] %.0fx (##Z), following\n", z);
+}
 
 void skyDomeLeave() {
     screen::setLiveRect(0, 0, 0, 0);
@@ -995,6 +1374,13 @@ bool skyDomeGoLive() {
     g->simJd = astro::jdFromUnix((double)time(nullptr));
     g->speed = 0;
     g->playing = true;
+    // Zoomed in and looking elsewhere: following again, gliding to the satellite (the Follow
+    // button's way), so "go Live at rise" finds it at the centre whatever the zoom.
+    if (!g->view.follow) {
+        float su, sv;
+        if (satUnitAt(g->simJd, su, sv)) sky::startFollow(g->view, su, sv);
+        else g->view.follow = true;
+    }
     redraw();
     return true;
 }

@@ -8,6 +8,9 @@
 #   COUNT=1 tools/sky_pie_check/run.sh [WORK_DIR]  instruction counts, C and assembly
 #   tools/sky_pie_check/run.sh WORK_DIR render     the host's PNG, WORK_DIR/dome.png
 #
+# The frames check draws half of the screen's own domes zoomed in and moved (DomeRenderer::setView,
+# the sky dome's pinch and drag): the same kernels, fed coordinates relative to the square's centre.
+#
 # The C is built twice, with -ffp-contract=off and with GCC's default (fast, as the Tab5's build):
 # sky_kernels.cpp sets fp-contract off itself, so both must match the assembly. The host's C (g++,
 # no assembly) must give the same digest of whole domes as the P4's built with contraction off
@@ -29,7 +32,8 @@ QEMU=${QEMU:-$HOME/.cache/qemu-pie/bin/qemu-riscv32-pie}
 mkdir -p "$OUT"
 
 INC=(-I"$REPO/lib/sky/src" -I"$REPO/lib/astro/src")
-CSRC=("$HERE/check.cpp" "$REPO/lib/sky/src/sky.cpp" "$REPO/lib/sky/src/sky_kernels.cpp" "$REPO/lib/astro/src/astro.cpp")
+CSRC=("$HERE/check.cpp" "$REPO/lib/sky/src/sky.cpp" "$REPO/lib/sky/src/sky_kernels.cpp" "$REPO/lib/sky/src/dome_view.cpp"
+      "$REPO/lib/astro/src/astro.cpp")
 
 if [ "${2:-}" = render ]; then
     g++ -std=gnu++17 -O2 "${INC[@]}" "${CSRC[@]}" -o "$OUT/check-host"
@@ -50,7 +54,11 @@ echo "built $OUT/check-off.elf, $OUT/check-fast.elf"
 if [ "${COUNT:-0}" = 1 ]; then
     QC=${QEMU_COUNT:?QEMU_COUNT: qemu-pie built with plugins}
     PL=${INSN_PLUGIN:?INSN_PLUGIN: its tests/tcg/plugins/libinsn.so}
-    n() { "$QC" -plugin "$PL" -d plugin "$OUT/check-fast.elf" bench "$@" 2>&1 | awk '/total insns/ {print $3}'; }
+    # inline=on and a log file: the plugin's total (qemu 11's libinsn prints nothing otherwise).
+    n() {
+        "$QC" -plugin "$PL,inline=on" -d plugin -D "$OUT/insn.log" "$OUT/check-fast.elf" bench "$@" >/dev/null
+        awk '/total insns/ {print $3}' "$OUT/insn.log"
+    }
     per() {  # instructions per repetition: (2N - N) / N
         local a b
         a=$(n "$1" "$2" "$3"); b=$(n "$1" $((2 * $2)) "$3")
@@ -58,7 +66,7 @@ if [ "${COUNT:-0}" = 1 ]; then
     }
     "$QEMU" "$OUT/check-fast.elf" bench frame 1 1
     "$QEMU" "$OUT/check-fast.elf" bench frame3k 1 1
-    for w in project:4 project3k:4 prepare:4 fill:4 draw:4 frame:4 frame3k:4; do
+    for w in project:4 project3k:4 prepare:4 fill:4 draw:4 frame:4 frame3k:4 prepareZ4:4 drawZ4:4 frameZ2:4 frameZ4:4; do
         what=${w%:*} reps=${w#*:}
         printf '%-10s C %9d  asm %9d  instructions\n' "$what" "$(per "$what" "$reps" 0)" "$(per "$what" "$reps" 1)"
     done
@@ -91,6 +99,9 @@ for fpc in off fast; do
         "$QEMU" "$E" stars 1 3000
         "$QEMU" "$E" frames 1 24
         "$QEMU" "$E" frames 0x51ed270b 24
+        "$QEMU" "$E" frames 0x7a3f5c11 32
+        "$QEMU" "$E" over 1 12
+        "$QEMU" "$E" over 0x33d1c0de 12
     done
 done
 echo "PASS"
