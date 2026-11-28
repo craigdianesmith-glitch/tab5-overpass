@@ -8,7 +8,8 @@ sources and licences in LICENSES.md ("Earth texture"); the decisions in DECISION
 (`Style::earth`; C and RV32 assembly bit for bit): sections 4.5, 6.1, 6.2, 7, 8 and 9 say what the
 device does. The second look (28 Nov 2026, after the Tab5 showed the first grey-blue, hazy and
 soft): the colours regraded and sharpened (section 5, the same format), the haze kept to the rim
-(6.1) and the texture's lightness per pixel where its texels are small on the screen (6.2).
+(6.1) and the texture's lightness per pixel where its texels are small on the screen (6.2). Live
+clouds go over the texture in the same kernel, on the same faces and indices (docs/CLOUDS.md 11).
 
 ## 1. In one table
 
@@ -259,9 +260,12 @@ these choices, each the same in the C and the assembly:
   fetch has them), its bilinear green (the blend's G field, 32nds of a step), the face (4 f; 0xFF
   off the Earth) and the texture colour's share in its colour, `m = clamp(((2 br k) keep)[1.07]
   32, 0, 255)` (the [1.07] in the footprint; 32nds: m 64 is the texture as fetched, at br 1 by
-  day). The night's share and the lights' are left out: the detail is by day.
+  day). The night's share and the lights' are left out: the detail is by day. With live clouds, `(2
+  br k)` times `1 - A` (the cloud's opacity) before the limb: what the cloud leaves of the ground, so
+  that the detail doesn't sharpen the ground under a cloud (CLOUDS.md 11.1).
 - **Switches** (`Style`): earthRelief, earthLights, earthGlint, reliefGain, earthLevelTexels,
-  farLightsGain, earthDetailPx; their costs in section 7.
+  farLightsGain, earthDetailPx; their costs in section 7. The clouds over it: clouds,
+  cloudShadows, cloudOpacity, cloudFarTexels (CLOUDS.md 11).
 - **Lines:** with the texture the coastlines fade by day to `Style::coastDayAlpha` (0.2) of their
   alpha and the graticule to `gridDayAlpha` (0.5), across the shading's own terminator band
   (smooth(sd / 2 tw + 1/2) at each piece's middle): the 1:110m outline is crude against the
@@ -352,7 +356,8 @@ Tab5 (compute / 2 + PSRAM + texture, the model that matched the Tab5 on 28 Nov 2
 | < 4 px | 66.6 (+7.6) | 51.6 (+12.6) | 72.9 (+18.2) | 56.5 (+19.2) |
 
 Dusk: the ISS over Glasgow at 16:04:30 UTC on 27 Nov 2026 (the frames of section 7), much of the
-view at night (no detail by night). Noon: 80 minutes on, over the Gulf of Mexico at local noon,
+view at night (no detail by night). With live clouds the detail costs less (under a cloud a block
+fails its test): docs/CLOUDS.md 11.4 has the frames with them. Noon: 80 minutes on, over the Gulf of Mexico at local noon,
 every block by day: the worst case. In the noon frames at 2 px the detail is 5.8M (outside: 3.9M
 the pixels, 51,700 of them, 1.8M the blocks' tests and set-up) and 6.6M cycles (satellite's
 view: 70,300 pixels). The blocks' tests cost about 25 instructions each over every block on the
@@ -380,7 +385,8 @@ on a development build `##X` cycles the source - the PSRAM copy, the flash in pl
 flat colours) - and the `[globe]` timing lines say which and the level, so both can be measured
 (the model, section 7: the flash costs 2-3 ms a frame more if a flash line is 2.8 PSRAM lines).
 `##Y` cycles the switches (everything; no glint; no glint or lights; the colour alone) to measure
-what each costs; `##K` compares the C and the assembly with the texture on.
+what each costs; `##K` compares the C and the assembly with the texture on (and the clouds as the
+frames draw them); `##L` cycles the live clouds (on, with shadows, off: CLOUDS.md 11.3).
 The notes from before the decision:
 
 
@@ -435,5 +441,5 @@ The header, byte by byte (little-endian):
 - With the same bytes, a 3-byte texel (palettised colour: 8-bit index into 256 graded colours,
   relief 8, lights 8) would allow about 590 a face; not worth the palette's extra load and the
   quantisation for 15%.
-- Clouds (a monthly cloud fraction, 4 bits) and a separate winter colour set (snow) would each
-  need about 1.5-3 MB more.
+- A separate winter colour set (snow) would need about 1.5-3 MB more. (Clouds came another way:
+  today's, live, over the texture in its own 1.7 MB map: docs/CLOUDS.md.)

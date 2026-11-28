@@ -4,6 +4,7 @@
 #   python3 report.py ELF PROF_OUT            the functions, most costly first
 #   STEPS=1 python3 report.py ELF PROF_OUT    the frame's steps (shading, blend, fill, overlay...)
 #   DETAIL=NAME python3 report.py ELF OUT     the hottest blocks of functions whose name has NAME
+#                                             (TOP=N of them, 40 by default)
 #
 # The model: single issue, each instruction when its sources are ready, with the latencies the
 # Tab5's benches measured (lw/flw 2, mul 2, fadd/fsub 4, fmul/fmadd 3, fdiv 6 with the unit busy
@@ -142,11 +143,11 @@ L2, WB = sum(m[2] for m in mem.values()), sum(m[3] for m in mem.values())
 
 if os.environ.get('DETAIL'):
     rows = sorted(((sim(pc, n) * e, pc, n, e) for pc, n, e, f in blocks if os.environ['DETAIL'] in f), reverse=True)
-    for c, pc, n, e in rows[:40]:
+    for c, pc, n, e in rows[:int(os.environ.get("TOP", "40"))]:
         print(f'{pc:8x} {n:4d} instructions {sim(pc, n):4d} cycles x {e:8d} = {c:9d}')
 elif os.environ.get('STEPS'):
     groups = [
-        ('shading (rays)', ['globe_shade_fpu', 'globe_shade_tex_fpu', 'makeK', 'makeTexK', 'shadeSpan', 'shadeK',
+        ('shading (rays)', ['globe_shade_fpu', 'globe_shade_tex', 'makeK', 'makeTexK', 'shadeSpan', 'shadeK',
                             'shadeTexK']),
         ('texture detail (pixels)', ['globe_detail_asm', 'earthDetail', 'detailBlocks']),
         ('blend: lerp + expand', ['globe_expand4_pie', 'globe_expand2_pie', 'globe_lerp8_pie', 'lerpColumns',

@@ -404,9 +404,9 @@ ScreenCircle sphereOutline(const Camera& cam, float rho) {
 // --- The Earth texture (docs/EARTH_TEXTURE.md) -----------------------------------------------
 // The level of earth.bin a frame is drawn from (the coarser once the rays are more than
 // Style::earthLevelTexels level-0 texels apart on the ground nearest the eye: spacing, in Earth
-// radii), and the shading's look. False (the flat colours) without a file, or for one this code
-// doesn't read.
-bool earthLevel(const uint8_t* file, float spacing, const Style& st, kernels::TexParams& tp, int& level) {
+// radii), and the shading's look; rayAngle the rays' angle apart at the view's centre (S / F), for
+// the clouds' far rays. False (the flat colours) without a file, or for one this code doesn't read.
+bool earthLevel(const uint8_t* file, float spacing, float rayAngle, const Style& st, kernels::TexParams& tp, int& level) {
     float texel0 = 0;
     int levels = 0;
     if (!kernels::texLevel(file, 0, tp, &texel0, &levels)) return false;
@@ -426,6 +426,36 @@ bool earthLevel(const uint8_t* file, float spacing, const Style& st, kernels::Te
     // The haze only near the rim (edge^12; the flat colours' edge^3 / 2 washed over the whole disc).
     tp.haze = 0.5f;
     tp.limbDark = 0.25f;
+    // The clouds (docs/CLOUDS.md 6): the cloud map's level with the texture level's N, so that the
+    // texture fetch's place and weights index it; with the texture on level 0, level 1 for the rays
+    // near the limb, which needs level 1's N a quarter of level 0's. A map that doesn't fit: none.
+    tp.cloud = tp.cloudFar = nullptr;
+    const uint8_t *c0, *c1;
+    int n0, n1;
+    int32_t fb0, fb1;
+    if (st.clouds && kernels::cloudLevel(st.clouds, 0, c0, n0, fb0) && kernels::cloudLevel(st.clouds, 1, c1, n1, fb1) &&
+        n1 * 4 == n0 && (level ? n1 : n0) == tp.n) {
+        tp.cloud = level ? c1 : c0;
+        tp.cloudFaceBytes = level ? fb1 : fb0;
+        tp.cloudRowBytes = (level ? n1 : n0) + 2;
+        if (!level) tp.cloudFar = c1, tp.cloudFarFaceBytes = fb1, tp.cloudFarRowBytes = n1 + 2;
+        // A ray tn (in |d|) along lands tn rayAngle / cos(view to ground) from the next, along the view
+        // (stereographic: |d| cancels); far past cloudFarTexels level-0 texels: tn^2 > K (1 - edge).
+        const float far = st.cloudFarTexels * texel0 / std::max(rayAngle, 1e-9f);
+        tp.cloudFarK = far * far;
+        tp.cloudTab = kernels::cloudTable();
+        tp.cloudGain = std::min(1.0f, std::max(0.0f, st.cloudOpacity));
+        tp.flags |= kernels::kTexClouds | (st.cloudShadows ? kernels::kTexShadows : 0u);
+        // The look (tools/preview_clouds.py's).
+        tp.cloudLift = 0.04f;
+        tp.cloudDiffuseMin = 0.52f, tp.cloudDiffuseMax = 1.0f, tp.cloudDiffuseSd = 0.45f, tp.cloudSunsetW = 5.0f;
+        tp.cloudDay = {0.97f, 0.98f, 1.00f};
+        tp.cloudSunset = {1.00f, 0.76f, 0.58f};
+        tp.cloudNight = {0.15f, 0.165f, 0.20f};
+        tp.cloudLightsThrough = 0.35f;
+        tp.cloudHeight = 7.0f / kEarthRadiusKm, tp.cloudShadowMax = 60.0f / kEarthRadiusKm;
+        tp.cloudShadow = 0.55f, tp.cloudEmboss = 1.6f;
+    }
     return true;
 }
 
@@ -737,7 +767,7 @@ void drawSpaceAndEarth(const Scene& s, const Camera& cam, const Style& st, const
     }
     const int S = blockSize(cam, st);
     int level;
-    if (!earthLevel(st.earth, raySpacing(cam, S), st, ep.p.tex, level)) ep.p.tex.level = nullptr;
+    if (!earthLevel(st.earth, raySpacing(cam, S), (float)S / cam.focal, st, ep.p.tex, level)) ep.p.tex.level = nullptr;
     if (st.blend && (S == 2 || S == 4) && cv.w / S + 2 <= EarthScratch::kCols) {
         static EarthScratch shared;
         earthGrid(ep, cv, bg, clean, S, rowBegin, rowEnd, scratch ? *scratch : shared, samples, st.earthDetailPx);
@@ -1231,8 +1261,10 @@ void overlayInto(const Scene& s, const View& view, const Frame& f, Emitter& em, 
     out.blockSize = blockSize(cam, st);
     kernels::TexParams tex;
     int level = -1;
-    const bool textured = earthLevel(st.earth, raySpacing(cam, out.blockSize), st, tex, level);
+    const bool textured =
+        earthLevel(st.earth, raySpacing(cam, out.blockSize), (float)out.blockSize / cam.focal, st, tex, level);
     out.earthLevel = textured ? level : -1;
+    out.clouds = textured && tex.cloud != nullptr;
     const float invTw = 0.5f / std::max(std::sin(st.terminatorDeg * kDeg), 1e-4f);
     if (st.stars) drawStars(s, cam, st, em);
     const uint32_t t3 = nowUs();

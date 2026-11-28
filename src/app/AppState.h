@@ -69,6 +69,9 @@ void setBrightness(uint8_t pct);
 // The sky's class; bumps filtersVersion(), so the predictor works the passes out again.
 void setBortle(uint8_t bortle);
 uint32_t filtersVersion();
+// Settings' live clouds switch, cheap enough for every frame of the globe.
+bool cloudsOn();
+void setClouds(bool on);
 
 // The network the net task joins and rejoins; ssid empty for none.
 void credentials(String &ssid, String &pass);

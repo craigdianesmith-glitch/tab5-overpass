@@ -6,15 +6,16 @@
 # model of the P4's caches; report.py turns that into each function's or step's instructions,
 # in-order cycles and PSRAM lines.
 #
-#   tools/globe_prof/run.sh WORK_DIR VIEW [N [PIE [FLOW [ZOOM [EARTH_BIN [SWITCHES [MINUTES]]]]]]]
+#   tools/globe_prof/run.sh WORK_DIR VIEW [N [PIE [FLOW [ZOOM [EARTH_BIN [SWITCHES [MINUTES [CLOUDS_BIN]]]]]]]]
 #   STEPS=1 tools/globe_prof/run.sh ...           by step instead of by function
 #   GLOBE_SRC=DIR tools/globe_prof/run.sh ...     another lib/globe/src (with this one's API)
 #
 # VIEW sat | chase, N the frame counted (4: page 1's second use), PIE 1 | 0, FLOW paged (as
 # GlobeScreen draws now) | classic (the flow before 28 Nov 2026 - no page memory, the overlay
 # after all the bands - with today's kernels), ZOOM the view's (1), EARTH_BIN the Earth texture
-# (- none), SWITCHES its relief, lights and glint (rlg: all; x: no per-pixel detail), MINUTES the
-# frame's time past 16:04:30 UTC (80: the Gulf of Mexico at noon). The texture's lines are counted
+# (- none), SWITCHES its relief, lights and glint (rlg: all; x: no per-pixel detail; s: the clouds'
+# shadows), MINUTES the frame's time past 16:04:30 UTC (80: the Gulf of Mexico at noon), CLOUDS_BIN a
+# cloud map over the texture (- none: its lines are counted with the texture's). The texture's lines are counted
 # apart and costed both ways (report.py): a copy in the PSRAM, and read in place from the mapped
 # flash (FLASHX times a PSRAM line, 2.8 by default: unmeasured).
 #

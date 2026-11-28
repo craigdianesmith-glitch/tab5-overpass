@@ -26,7 +26,12 @@ struct Steps {
 
 // The Earth texture as the shading reads it (docs/EARTH_TEXTURE.md): one level of earth.bin,
 // set up once a frame by globe.cpp from Style::earth. level null: the flat colours.
-enum : uint32_t { kTexRelief = 1, kTexLights = 2, kTexGlint = 4 };
+// kTexClouds: live clouds over the texture (docs/CLOUDS.md 6; TexParams::cloud); kTexShadows with
+// it: one more sample of the clouds towards the Sun, for their shadows on the ground and their relief.
+enum : uint32_t { kTexRelief = 1, kTexLights = 2, kTexGlint = 4, kTexClouds = 8, kTexShadows = 16 };
+// A cloud map's bilinear value (32 times the stored byte) under which a ray has no cloud: the
+// opacity table's entries below 5 are 0 (under half a percent: a veil no one sees).
+constexpr int kCloudMinV = 5, kCloudMin32 = 32 * kCloudMinV;
 struct TexParams {
     const uint8_t* level = nullptr;  // the level's face 0, its first stored texel (the border's corner)
     int32_t faceBytes = 0;           // between faces
@@ -47,7 +52,48 @@ struct TexParams {
     // ground: the haze only near the rim, the disc's middle clear. (The flat colours keep their
     // edge^3 / 2 and 0.3 edge^2.)
     float haze = 0.5f, limbDark = 0.25f;
+
+    // --- Live clouds (docs/CLOUDS.md 6), with kTexClouds in flags --------------------------------
+    // The cloud map's level with the texture's N (the same faces, warp and border: the texture
+    // fetch's place and weights index it too): face 0's first stored texel, one byte a texel (the
+    // cloudiness, 0..255), faceBytes and rowBytes (N + 2) apart. null: no clouds, whatever flags say.
+    const uint8_t* cloud = nullptr;
+    int32_t cloudFaceBytes = 0, cloudRowBytes = 0;
+    // With the texture on level 0: the cloud map's level 1 (N / 4 a face) for the far rays, whose
+    // spacing on the ground (along the view: the distance tn times the rays' angle over the cosine of
+    // the view's angle to the ground) is so wide that level 0's clouds alias into stairs (CLOUDS.md
+    // 6.3): tn^2 > cloudFarK (1 - edge), edge the sin^2 of that angle, tn the distance along the ray
+    // in units of its |d| (globe.cpp sets cloudFarK from Style::cloudFarTexels). null: none (cloud is
+    // level 1 already).
+    const uint8_t* cloudFar = nullptr;
+    int32_t cloudFarFaceBytes = 0, cloudFarRowBytes = 0;
+    float cloudFarK = 0.05f;
+    const float* cloudTab = nullptr;  // 256 x (opacity, brightness) by the stored value: cloudTable()
+    float cloudGain = 1.0f;           // the opacity times this (the stale fade, CLOUDS.md 8)
+    float cloudLift = 0.04f;          // the clouds lit this far (in sd) past the ground's terminator
+    float cloudDiffuseMin = 0.52f;    // their brightness with the Sun on their horizon ...
+    float cloudDiffuseMax = 1.0f;     // ... rising to this ...
+    float cloudDiffuseSd = 0.45f;     // ... from this sd up
+    float cloudSunsetW = 5.0f;        // the sunset tint over the last 1 / this of sd
+    Steps cloudDay = {0.97f, 0.98f, 1.00f};     // a sunlit top, 0..1
+    Steps cloudSunset = {1.00f, 0.76f, 0.58f};  // its tint as the Sun sets on it
+    Steps cloudNight = {0.15f, 0.165f, 0.20f};  // by night: faint, the weather still there
+    float cloudLightsThrough = 0.35f;           // the share of a town's light under an opaque cloud
+    // kTexShadows: the ground point's shadow from the cloud cloudHeight above it towards the Sun (the
+    // offset at most cloudShadowMax, Earth radii), the light it loses under an opaque one, and the
+    // clouds' relief (a side away from the Sun darker by cloudEmboss times the step in cloudiness).
+    float cloudHeight = 7.0f / 6371.0f, cloudShadowMax = 60.0f / 6371.0f;
+    float cloudShadow = 0.55f, cloudEmboss = 1.6f;
 };
+
+// Level `level` (0 or 1) of a cloud map in clouds.bin's layout (docs/CLOUDS.md 5: the "OVPC" header,
+// then the levels) into base (face 0's first stored texel), n and faceBytes; false for a map this
+// code doesn't read or a level it hasn't.
+bool cloudLevel(const uint8_t* map, int level, const uint8_t*& base, int& n, int32_t& faceBytes);
+// The clouds' look by the stored value v (the cloudiness c = v / 127.5, CLOUDS.md 6): pairs of
+// (opacity, brightness), opacity 0.97 smoothstep(c) (0 below kCloudMinV), brightness 0.76 + 0.24
+// clamp(c - 1). The same bits everywhere (filled once, plain single-precision operations).
+const float* cloudTable();
 
 // What a textured ray leaves for the texture's per-pixel detail (detailBlocks): its place on the
 // face it hit (32nds of a texel, as the fetch's iu and iv), its bilinear green (32nds of a step),
@@ -181,8 +227,8 @@ void lineSpan(const LineSpan& l);
 
 // The C versions of the seven above, always: on the P4 with -DGLOBE_PIE the seven above are
 // assembly - lerpColumns, expandRow565, fill565 and blockRow4 in PIE (globe_kernels_pie.S)
-// wherever the alignment allows, shadeSpan (flat or textured) and lineSpan in scalar floating
-// point (globe_kernels_fpu.S), detailBlocks in scalar integer (globe_kernels_detail.S) - and these
+// wherever the alignment allows, shadeSpan (flat, textured, textured with clouds and with their
+// shadows) and lineSpan in scalar floating point (globe_kernels_fpu.S), detailBlocks in scalar integer (globe_kernels_detail.S) - and these
 // are the reference it is checked against (tools/globe_pie_check); elsewhere the seven above are
 // these.
 void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b,

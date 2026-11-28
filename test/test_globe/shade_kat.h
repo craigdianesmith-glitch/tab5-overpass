@@ -24,6 +24,9 @@ struct Span {
 constexpr int kSpans = 4;
 constexpr uint32_t kExpected = 0x91282c44;
 constexpr uint32_t kExpectedTex = 0x03dbd799;
+// With synth_clouds.h's map (seed 1) over that texture as well, globe.cpp's cloud look: levels 0
+// and 1, without and with the shadows (cloudsLook()), the colours and TexRay.
+constexpr uint32_t kExpectedClouds = 0x5ac6e58c;
 
 // globe.cpp's look for the textured shading, every switch on.
 inline void texLook(globe::kernels::TexParams& tp) {
@@ -31,6 +34,21 @@ inline void texLook(globe::kernels::TexParams& tp) {
     tp.reliefGain = 1, tp.darkest = 0.25f;
     tp.nightMul = {0.06f, 0.07f, 0.09f}, tp.lightColour = {1.0f, 0.82f, 0.55f}, tp.lightGain = 0.9f;
     tp.glintColour = {0.42f, 0.40f, 0.35f}, tp.glintMin = 0.6f;
+}
+
+// globe.cpp's clouds (earthLevel) from a map that fits the texture's level: the far rays (past
+// edge 0.8) from level 1 with level 0.
+inline bool cloudsLook(globe::kernels::TexParams& tp, const uint8_t* map, int level, bool shadows) {
+    const uint8_t *c0, *c1;
+    int n0, n1;
+    int32_t fb0, fb1;
+    if (!globe::kernels::cloudLevel(map, 0, c0, n0, fb0) || !globe::kernels::cloudLevel(map, 1, c1, n1, fb1)) return false;
+    tp.cloud = level ? c1 : c0, tp.cloudFaceBytes = level ? fb1 : fb0, tp.cloudRowBytes = (level ? n1 : n0) + 2;
+    tp.cloudFar = level ? nullptr : c1, tp.cloudFarFaceBytes = fb1, tp.cloudFarRowBytes = n1 + 2;
+    tp.cloudFarK = 0.05f;  // the rim's rays (synth_earth.h's texels are too big for globe.cpp's rule)
+    tp.cloudTab = globe::kernels::cloudTable();
+    tp.flags |= globe::kernels::kTexClouds | (shadows ? globe::kernels::kTexShadows : 0u);
+    return true;
 }
 
 inline void spans(Span out[kSpans]) {

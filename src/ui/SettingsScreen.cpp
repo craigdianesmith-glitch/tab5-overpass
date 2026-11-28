@@ -27,9 +27,10 @@ constexpr int SLIDER_X = COL1_X + SLIDER_INSET, SLIDER_Y = 186;
 constexpr int CAPS_Y = 228;
 constexpr int MIN_PCT = 10, MAX_PCT = 100;
 
-constexpr int ZONE_LABEL_Y = 290, ZONE_Y = 316, ZONE_H = 160;
-// Then About: the credits and licences.
-constexpr int ABOUT_LABEL_Y = 530, ABOUT_Y = 556, ABOUT_H = 90;
+constexpr int ZONE_LABEL_Y = 270, ZONE_Y = 296, ZONE_H = 150;
+// Then the globe's live clouds (on or off), and About: the credits and licences.
+constexpr int CLOUDS_LABEL_Y = 470, CLOUDS_Y = 496, CLOUDS_H = 70;
+constexpr int ABOUT_LABEL_Y = 590, ABOUT_Y = 616, ABOUT_H = 80;
 
 // Right column: where to, and the network.
 constexpr int NAV_H = 90;
@@ -84,6 +85,10 @@ void drawZone() {
     c.drawString("Zone map (c) OpenStreetMap, ODbL", COL1_X + 24, ZONE_Y + 122);
     screen::markDirty(COL1_X, ZONE_Y, COL_W, ZONE_H);
     g_zoneMinute = (int)(now / 60);
+}
+
+void drawClouds() {
+    drawToggle(COL1_X, CLOUDS_Y, COL_W, CLOUDS_H, "Live clouds", "NOAA's satellite mosaic, hourly", AppState::cloudsOn());
 }
 
 void drawLocation() {
@@ -188,6 +193,8 @@ void settingsDraw() {
     drawBrightness();
     sectionLabel("TIME ZONE", COL1_X, ZONE_LABEL_Y);
     drawZone();
+    sectionLabel("GLOBE", COL1_X, CLOUDS_LABEL_Y);
+    drawClouds();
     sectionLabel("ABOUT", COL1_X, ABOUT_LABEL_Y);
     drawNavButton(COL1_X, ABOUT_Y, COL_W, ABOUT_H, "Credits and licences", "The data and code Overpass is built on");
 
@@ -248,6 +255,15 @@ SettingsAction settingsHandleTouch(int x, int y, bool pressed, bool clicked) {
     }
     if (inside(x, y, COL1_X, ABOUT_Y, COL_W, ABOUT_H)) {
         return SettingsAction::OPEN_CREDITS;
+    }
+    // The globe's live clouds: off stops their fetches too (CloudData), on brings back the map held.
+    if (inside(x, y, COL1_X, CLOUDS_Y, COL_W, CLOUDS_H)) {
+        const bool on = !AppState::cloudsOn();
+        AppState::setClouds(on);
+        saveClouds(on);
+        drawClouds();
+        screen::flush();
+        return SettingsAction::NONE;
     }
     // The sky's class, a step at a time; saved and the passes worked out again.
     const int b = AppState::settings().bortle;

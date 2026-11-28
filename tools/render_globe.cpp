@@ -5,13 +5,18 @@
 //   ./render_globe OMM_CSV_FILE NORAD UNIX_TIME LAT LON ALT_M
 //       [--mode sat|chase] [--yaw D] [--pitch D] [--zoom Z] [--step 0-4] [--blend 0|1] [--land 0|1]
 //       [--size WxH] [--reps N] [--frames N --every SECONDS] [--earth EARTH_BIN] [--relief 0|1]
-//       [--lights 0|1] [--glint 0|1] [--detail PX] [--out FILE.png]
-//   ./render_globe --scene NAME [the options above]     tools/preview_earth.py's scenes, for
-//       comparing its look with lib/globe's: the satellite 420 km over the scene's place, the Sun
-//       by preview_earth.py's own formula at its time; NAME list for the names
+//       [--lights 0|1] [--glint 0|1] [--detail PX] [--clouds CLOUDS_BIN] [--shadows 0|1] [--far TEXELS]
+//       [--out FILE.png]
+//   ./render_globe --scene NAME [the options above]     tools/preview_earth.py's and
+//       tools/preview_clouds.py's scenes, for comparing their looks with lib/globe's: the satellite 420
+//       km over the scene's place, the Sun by preview_earth.py's own formula at its time; NAME list
+//       for the names
 //
 // --earth: the Earth texture (docs/EARTH_TEXTURE.md), the whole of earth.bin read into memory.
 // --detail: Style::earthDetailPx (the texture's per-pixel detail where a texel is smaller; 0 none).
+// --clouds: a cloud map (docs/CLOUDS.md 5: tools/clouds_fetch.py's clouds.bin) over the texture,
+// Style::clouds; --shadows 1 with their shadows and relief (Style::cloudShadows); --far
+// Style::cloudFarTexels.
 // --frames N --every S: N frames S seconds of simulated time apart (FILE_00.png ...), each
 // scene built afresh at its own time as the device does every frame (at 60x, 30 s of
 // simulated time is half a second of real time).
@@ -130,6 +135,7 @@ struct PreviewScene {
     double lat, lon;
     int y, mo, d, h, mi;
     float zoom;
+    float north = 0.6f;  // the heading: east plus this much north
 };
 const PreviewScene kScenes[] = {
     {"glasgow_day", false, 55.86, -4.25, 2026, 11, 28, 12, 0, 1},
@@ -142,6 +148,13 @@ const PreviewScene kScenes[] = {
     {"outside_zoom12", false, 20.0, 30.0, 2026, 11, 28, 18, 0, 12},
     {"atlantic_glint", false, 2.0, -5.0, 2026, 11, 28, 12, 0, 1},
     {"chase_alps", true, 47.5, 6.0, 2026, 11, 28, 8, 30, 1},
+    // tools/preview_clouds.py's (its europe_dusk is the one above): over Glasgow at noon and at
+    // 02:00 UTC (the cloud frame's own time, night), the mid-Atlantic in the afternoon, and from
+    // outside heading north-north-east towards Scotland (its chase_scotland).
+    {"glasgow_noon", false, 55.86, -4.25, 2026, 11, 28, 12, 0, 1},
+    {"glasgow_night", false, 55.86, -4.25, 2026, 11, 28, 2, 0, 1},
+    {"atlantic", false, 42.0, -32.0, 2026, 11, 28, 14, 0, 1},
+    {"chase_scotland", true, 54.0, -9.0, 2026, 11, 28, 11, 0, 1, 2.22f},
 };
 
 void previewSun(const PreviewScene& p, double out[3]) {
@@ -184,7 +197,7 @@ int main(int argc, char** argv) {
     int w = 1280, h = 720, reps = 1, frames = 1;
     double every = 30;
     const char* out = "globe.png";
-    std::vector<uint8_t> earth;
+    std::vector<uint8_t> earth, clouds;
     const PreviewScene* scene0 = nullptr;
     if (preview) {
         for (const PreviewScene& p : kScenes)
@@ -220,6 +233,16 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (!std::strcmp(argv[i], "--clouds")) {
+            std::ifstream in(argv[i + 1], std::ios::binary);
+            clouds.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            if (clouds.size() < 64) {
+                std::fprintf(stderr, "can't read the cloud map %s\n", argv[i + 1]);
+                return 1;
+            }
+        }
+        else if (!std::strcmp(argv[i], "--shadows")) style.cloudShadows = std::atoi(argv[i + 1]) != 0;
+        else if (!std::strcmp(argv[i], "--far")) style.cloudFarTexels = (float)std::atof(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--size")) std::sscanf(argv[i + 1], "%dx%d", &w, &h);
         else if (!std::strcmp(argv[i], "--out")) out = argv[i + 1];
         else {
@@ -228,6 +251,7 @@ int main(int argc, char** argv) {
         }
     }
     if (!earth.empty()) style.earth = earth.data();  // a vector's data: aligned well past 16 bytes
+    if (!clouds.empty()) style.clouds = clouds.data();
     static globe::Scene scene;  // 12 KB: not on the stack
     std::vector<uint16_t> px((size_t)w * h);
     globe::Frame frame{px.data(), w, h, w, false};
@@ -236,14 +260,15 @@ int main(int argc, char** argv) {
         const globe::Vec3f up = globe::fromLatLon((float)scene0->lat, (float)scene0->lon);
         scene.satValid = true;
         scene.sat = up * (1.0f + 420.0f / globe::kEarthRadiusKm);
-        scene.satVel = globe::cross(globe::Vec3f{0, 0, 1}, up) + globe::Vec3f{0, 0, 0.6f};
+        scene.satVel = globe::normalize(globe::cross(globe::Vec3f{0, 0, 1}, up) + globe::Vec3f{0, 0, scene0->north});
         double sun[3];
         previewSun(*scene0, sun);
         scene.sun = {(float)sun[0], (float)sun[1], (float)sun[2]};
         globe::RenderInfo info;
         globe::render(scene, view, frame, &info, &style);
-        std::printf("%s: earth %.2f ms, %u rays, %dx%d blocks, level %d\n", scene0->name, info.usEarth / 1000.0,
-                    info.earthSamples, info.blockSize, info.blockSize, info.earthLevel);
+        std::printf("%s: earth %.2f ms, %u rays, %dx%d blocks, level %d%s\n", scene0->name, info.usEarth / 1000.0,
+                    info.earthSamples, info.blockSize, info.blockSize, info.earthLevel,
+                    info.clouds ? (style.cloudShadows ? ", clouds and shadows" : ", clouds") : "");
         if (!writePng(out, px, w, h)) {
             std::fprintf(stderr, "can't write %s\n", out);
             return 1;

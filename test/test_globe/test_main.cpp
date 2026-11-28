@@ -5,7 +5,8 @@
 // invented orbit, the land mask, the pixel blend, the shading's bits against the P4's, a
 // line's pixels, and whole renders in both view modes; with the Earth texture (a small synthetic
 // one, synth_earth.h): its bits against the P4's, its level, its switches, the flat look when the
-// file can't be read.
+// file can't be read; and the live clouds over it (synth_clouds.h): their bits against the P4's, the
+// picture as without them when there are none, what they cover, their shadows, the night side.
 #include <unity.h>
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include "globe_scene.h"
 #include "satellite.h"
 #include "shade_kat.h"
+#include "synth_clouds.h"
 #include "synth_earth.h"
 
 using namespace globe;
@@ -844,6 +846,184 @@ static void texture_switches() {
     TEST_ASSERT_EQUAL_INT(0, night);
 }
 
+// --- Live clouds ---------------------------------------------------------------------------------
+static const std::vector<uint8_t>& synthClouds() {
+    static const std::vector<uint8_t> c = synth_clouds::make(1);
+    return c;
+}
+
+// The clouds' C gives the P4's bits on this host too: shade_kat.h's spans with synth_earth.h's
+// texture and synth_clouds.h's map, both levels, without and with the shadows; tools/globe_pie_check
+// (check kat) gives the same hash with the P4's C and its assembly (globe_shade_texc_fpu, _texs_fpu).
+static void clouds_shading_gives_the_p4s_bits() {
+    static shade_kat::Span sp[shade_kat::kSpans];
+    shade_kat::spans(sp);
+    uint32_t h = 2166136261u;
+    for (int shadows = 0; shadows < 2; ++shadows)
+        for (int level = 0; level < 2; ++level)
+            for (const shade_kat::Span& s : sp) {
+                kernels::ShadeParams p = s.p;
+                TEST_ASSERT_TRUE(kernels::texLevel(synthEarth().data(), level, p.tex));
+                shade_kat::texLook(p.tex);
+                TEST_ASSERT_TRUE(shade_kat::cloudsLook(p.tex, synthClouds().data(), level, shadows != 0));
+                int16_t r[400], g[400], b[400];
+                kernels::TexRay x[400];
+                kernels::shadeSpan(p, s.u0, s.du, s.n, r, g, b, x);
+                h = shade_kat::hashRays(x, s.n, shade_kat::hash(r, g, b, s.n, h));
+            }
+    TEST_ASSERT_EQUAL_HEX32(shade_kat::kExpectedClouds, h);
+}
+
+// The tables: no opacity below kCloudMinV, rising to 0.97 at cloudiness 1 (v 128 on); brightness
+// 0.76 up to cloudiness 1, then to 1 at 2.
+static void cloud_table_as_documented() {
+    const float* t = kernels::cloudTable();
+    for (int v = 0; v < kernels::kCloudMinV; ++v) TEST_ASSERT_EQUAL_FLOAT(0.0f, t[2 * v]);
+    TEST_ASSERT_TRUE(t[2 * kernels::kCloudMinV] > 0 && t[2 * kernels::kCloudMinV] < 0.005f);
+    for (int v = kernels::kCloudMinV + 1; v < 256; ++v) TEST_ASSERT_TRUE(t[2 * v] >= t[2 * v - 2]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.97f, t[2 * 128]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.97f, t[2 * 255]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.76f, t[2 * 100 + 1]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 1.0f, t[2 * 255 + 1]);
+}
+
+// No clouds is the picture as without them, bit for bit: a clear map (every byte 0), a map whose
+// opacity is faded to nothing, and maps this code doesn't take (another magic or version, level 1
+// not a quarter of level 0, levels not the texture's N) - and with the flat colours (no texture)
+// clouds are never drawn. RenderInfo says whether they were.
+static void no_clouds_is_the_picture_without_them() {
+    const Scene s = sceneOver(48.0f, 8.0f, 420);
+    for (int mode = 0; mode < 2; ++mode) {
+        View v;
+        v.mode = mode ? ViewMode::Chase : ViewMode::Satellite;
+        Style plain;
+        plain.earth = synthEarth().data();
+        std::vector<uint16_t> a(W * H), b(W * H);
+        Frame fa{a.data(), W, H, W, false}, fb{b.data(), W, H, W, false};
+        RenderInfo info;
+        render(s, v, fa, &info, &plain);
+        TEST_ASSERT_FALSE(info.clouds);
+        std::vector<uint8_t> clear = synthClouds();
+        std::fill(clear.begin() + 64, clear.end(), 0);
+        for (int k = 0; k < 7; ++k) {
+            std::vector<uint8_t> c = synthClouds();
+            Style st = plain;
+            st.cloudShadows = (k & 1) != 0;
+            if (k <= 1) c = clear;
+            if (k == 2) st.cloudOpacity = 0;
+            if (k == 3) c[0] = 'X';
+            if (k == 4) c[4] = 2;
+            if (k == 5) c[16] = 16, c[18] = 18;                   // level 0 16 a face: not 4 times level 1
+            if (k == 6) c[28] = 4, c[30] = 6, c[16] = 16, c[18] = 18;  // 16 and 4: not the texture's
+            st.clouds = c.data();
+            render(s, v, fb, &info, &st);
+            TEST_ASSERT_EQUAL_MEMORY(a.data(), b.data(), a.size() * 2);
+            TEST_ASSERT_EQUAL(k <= 2, info.clouds);
+        }
+        Style flat, flatClouds;
+        flatClouds.clouds = synthClouds().data();
+        render(s, v, fa, nullptr, &flat);
+        render(s, v, fb, &info, &flatClouds);
+        TEST_ASSERT_EQUAL_MEMORY(a.data(), b.data(), a.size() * 2);
+        TEST_ASSERT_FALSE(info.clouds);
+    }
+}
+
+// What clouds do: an opaque deck hides the ground (by day the disc is the cloud's own near-white,
+// the texture's per-pixel detail gone from under it; by night a faint grey, the towns' lights
+// dimmed); the synthetic map's patches change both sides; the shadows change only the day side.
+// The Sun over 0N 0E, the eye far out over 0N 90E: day on the left, night on the right.
+static void clouds_cover_the_ground() {
+    Scene s = sceneOver(0, 90, 30000);
+    s.hasHome = false;
+    const Camera c = makeCamera(s, View{}, W, H);
+    const int r = (int)discRadiusPx(c);
+    std::vector<uint16_t> a(W * H), b(W * H);
+    Frame fa{a.data(), W, H, W, false}, fb{b.data(), W, H, W, false};
+    auto differ = [&](int& day, int& night) {
+        day = night = 0;
+        for (int y = H / 2 - r / 2; y < H / 2 + r / 2; ++y)
+            for (int x = W / 2 - r; x < W / 2 + r; ++x) {
+                const bool d = a[(size_t)y * W + x] != b[(size_t)y * W + x];
+                if (x < W / 2 - r / 3) day += d;
+                if (x > W / 2 + r / 3) night += d;
+            }
+    };
+    Style st;
+    st.earth = synthEarth().data();
+    st.stars = st.graticule = false;
+    st.footprintFill = false;
+    st.coastAlpha = st.trackPastAlpha = st.trackFutureAlpha = 0;  // the Earth alone
+    // The opaque deck: every byte 255.
+    std::vector<uint8_t> deck = synthClouds();
+    std::fill(deck.begin() + 64, deck.end(), 255);
+    Style ds = st;
+    ds.clouds = deck.data();
+    render(s, View{}, fa, nullptr, &ds);
+    int bright = 0, n = 0, dark = 0, m = 0;
+    for (int y = H / 2 - r / 4; y < H / 2 + r / 4; ++y)
+        for (int x = W / 2 - r + r / 4; x < W / 2 - r / 3; ++x, ++n) {
+            const uint16_t p = a[(size_t)y * W + x];
+            bright += ((p >> 11) & 31) >= 26 && ((p >> 5) & 63) >= 52 && (p & 31) >= 26;
+        }
+    for (int y = H / 2 - r / 4; y < H / 2 + r / 4; ++y)
+        for (int x = W / 2 + r / 2; x < W / 2 + r - r / 4; ++x, ++m) {
+            const uint16_t p = a[(size_t)y * W + x];
+            dark += ((p >> 11) & 31) <= 6 && ((p >> 5) & 63) <= 14 && (p & 31) <= 8;
+        }
+    TEST_ASSERT_TRUE(bright > n * 9 / 10);
+    TEST_ASSERT_TRUE(dark > m * 9 / 10);
+    // Under the deck the per-pixel detail draws nothing: its share is the cloud's 3% left of the ground.
+    Style dd = ds;
+    dd.earthDetailPx = 1000;
+    render(s, View{}, fb, nullptr, &dd);
+    int day, night;
+    differ(day, night);
+    TEST_ASSERT_EQUAL_INT(0, day + night);
+    // The synthetic map: both sides change; the lights less bright under it.
+    Style cs = st;
+    cs.clouds = synthClouds().data();
+    render(s, View{}, fa, nullptr, &st);
+    render(s, View{}, fb, nullptr, &cs);
+    differ(day, night);
+    TEST_ASSERT_TRUE(day > 1000);
+    TEST_ASSERT_TRUE(night > 100);
+    // The shadows: the day side only.
+    Style ss = cs;
+    ss.cloudShadows = true;
+    render(s, View{}, fa, nullptr, &cs);
+    render(s, View{}, fb, nullptr, &ss);
+    differ(day, night);
+    TEST_ASSERT_TRUE(day > 1000);
+    TEST_ASSERT_EQUAL_INT(0, night);
+}
+
+// The clouds in bands draw the same frame as whole, every pixel written, in both views and at every
+// ray spacing (the far rays' level 1 included: the satellite's view at zoom 1 is on level 0).
+static void clouds_render_in_bands() {
+    const Scene s = sceneOver(48.0f, 8.0f, 420);
+    for (int mode = 0; mode < 2; ++mode)
+        for (int step : {0, 2, 4}) {
+            View v;
+            v.mode = mode ? ViewMode::Chase : ViewMode::Satellite;
+            Style st;
+            st.shadeStep = step;
+            st.earth = synthEarth().data();
+            st.clouds = synthClouds().data();
+            st.cloudShadows = step == 2;
+            std::vector<uint16_t> a(W * H, 0xDEAD), b(W * H, 0xDEAD);
+            Frame fa{a.data(), W, H, W, false}, fb{b.data(), W, H, W, false};
+            renderEarth(s, v, fa, 0, H, &st);
+            static EarthScratch s0, s1;
+            renderEarth(s, v, fb, 0, 360, &st, &s0);
+            renderEarth(s, v, fb, 360, H, &st, &s1);
+            TEST_ASSERT_EQUAL_MEMORY(a.data(), b.data(), a.size() * 2);
+            int unwritten = 0;
+            for (uint16_t p : a) unwritten += p == 0xDEAD;
+            TEST_ASSERT_EQUAL_INT(0, unwritten);
+        }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(subpoint_at_screen_centre);
@@ -872,5 +1052,10 @@ int main(int, char**) {
     RUN_TEST(texture_switches);
     RUN_TEST(texture_detail_is_the_blend_plus_the_detail);
     RUN_TEST(texture_detail_only_where_texels_are_small_and_by_day);
+    RUN_TEST(clouds_shading_gives_the_p4s_bits);
+    RUN_TEST(cloud_table_as_documented);
+    RUN_TEST(no_clouds_is_the_picture_without_them);
+    RUN_TEST(clouds_cover_the_ground);
+    RUN_TEST(clouds_render_in_bands);
     return UNITY_END();
 }

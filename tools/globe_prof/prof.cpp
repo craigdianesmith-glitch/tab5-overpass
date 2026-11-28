@@ -2,16 +2,18 @@
 // p4prof.so to count. Three 720 x 1280 portrait pages (the screen turned, native byte order) in
 // turn, each frame 4 s of simulated time after the last (60x at about 67 ms a frame), the ISS over
 // Glasgow; the count is of frame N (4 by default: page 1 drawn into the second time).
-//   prof VIEW [N [PIE [FLOW [ZOOM [EARTH_BIN [SWITCHES [MINUTES]]]]]]]   VIEW sat | chase; PIE 1 | 0; FLOW
+//   prof VIEW [N [PIE [FLOW [ZOOM [EARTH_BIN [SWITCHES [MINUTES [CLOUDS_BIN]]]]]]]]   VIEW sat | chase; PIE 1 | 0; FLOW
 //     paged    (default) as GlobeScreen draws now: each page's memory, the overlay's list made
 //              once and drawn into each 48-row band right after that band's Earth
 //     classic  as it drew before 28 Nov 2026: every band's Earth, then renderOverlay() whole
 //   ZOOM the view's zoom (1); EARTH_BIN the Earth texture (docs/EARTH_TEXTURE.md), or - for none;
 //   SWITCHES (after EARTH_BIN) the texture's: r relief, l lights, g glint (rlg by default); 0 or 1
 //   draws that level whatever the rays' spacing; x without the per-pixel detail (Style::earthDetailPx
-//   0), dPX with it at PX (d2.5); MINUTES later than 16:04:30 UTC (0: over Glasgow at dusk; 80: the Gulf of Mexico at noon).
+//   0), dPX with it at PX (d2.5), s the clouds' shadows; MINUTES later than 16:04:30 UTC (0: over Glasgow at dusk; 80:
+//   the Gulf of Mexico at noon); CLOUDS_BIN a cloud map (docs/CLOUDS.md 5) over the texture, or - for none.
 // The pages, the list and the memories are one object, g_psram, the range the plugin models; the
-// texture another, g_tex, which it models apart (a PSRAM copy or the mapped flash: report.py).
+// texture another, g_tex, which it models apart (a PSRAM copy or the mapped flash: report.py), with the
+// cloud map after it (in the PSRAM on the device: its lines are counted with the texture's).
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,8 +35,8 @@ struct Psram {
     PageMemory mem[3];
 };
 alignas(64) Psram g_psram;
-constexpr size_t kTexMax = 7u << 20;
-alignas(64) uint8_t g_tex[kTexMax];  // the texture: a PSRAM copy or the flash partition on the device
+constexpr size_t kTexMax = 7u << 20, kCloudMax = 2u << 20;
+alignas(64) uint8_t g_tex[kTexMax + kCloudMax];  // the texture (a PSRAM copy or the flash partition), then the clouds
 static EarthScratch g_s0, g_s1;  // internal RAM on the device: not modelled
 
 int main(int argc, char** argv) {
@@ -72,8 +74,17 @@ int main(int argc, char** argv) {
         if (strchr(argv[7], '1')) st.earthLevelTexels = 0;
         if (strchr(argv[7], 'x')) st.earthDetailPx = 0;
         if (const char* d = strchr(argv[7], 'd')) st.earthDetailPx = (float)atof(d + 1);
+        st.cloudShadows = strchr(argv[7], 's') != nullptr;
     }
     const double minutes = argc > 8 ? atof(argv[8]) : 0;
+    if (argc > 9 && strcmp(argv[9], "-")) {
+        FILE* f = fopen(argv[9], "rb");
+        if (!f) return printf("can't read %s\n", argv[9]), 2;
+        const size_t n = fread(g_tex + kTexMax, 1, kCloudMax, f);
+        fclose(f);
+        if (n < 64) return printf("can't read %s\n", argv[9]), 2;
+        st.clouds = g_tex + kTexMax;
+    }
     uint32_t h = 0;
     for (int fr = 0; fr <= N; ++fr) {
         buildScene(*sat, astro::Observer{55.8642, -4.2518, 40}, jd0 + minutes / 1440.0 + fr * 4.0 / 86400.0, sc);
@@ -104,7 +115,8 @@ int main(int argc, char** argv) {
         h = 2166136261u;
         for (uint16_t px : g_psram.page[p]) h = (h ^ px) * 16777619u;
     }
-    printf("%s frame %d pie %d %s zoom %.1f %s +%.0f min: hash %08x\n", chase ? "chase" : "sat", N, (int)kernels::usePie,
-           paged ? "paged" : "classic", zoom, earth ? "textured" : "flat", minutes, h);
+    printf("%s frame %d pie %d %s zoom %.1f %s%s +%.0f min: hash %08x\n", chase ? "chase" : "sat", N, (int)kernels::usePie,
+           paged ? "paged" : "classic", zoom, earth ? "textured" : "flat",
+           st.clouds ? (st.cloudShadows ? " with clouds and shadows" : " with clouds") : "", minutes, h);
     return 0;
 }

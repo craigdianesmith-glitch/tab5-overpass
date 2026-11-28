@@ -39,6 +39,9 @@ uint32_t version();
 // The UI loop, every pass: whether the globe is on screen (the fetch schedule and the cache
 // write both depend on it).
 void setGlobeOnScreen(bool on);
+// The UI loop, every pass: Settings' live clouds switch. Off: no fetches and no cache writes at all;
+// the map held stays (it is shown again as soon as the switch is on).
+void setEnabled(bool on);
 
 // The net task, every pass, with the WiFi up and the clock set: fetches, builds and swaps when
 // the schedule says, and writes the flash cache when it is due and the globe isn't on screen.

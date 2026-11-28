@@ -75,6 +75,16 @@ void setBortle(uint8_t bortle) {
     g_filtersVersion++;
 }
 
+bool cloudsOn() {
+    Lock l;
+    return g_settings.clouds;
+}
+
+void setClouds(bool on) {
+    Lock l;
+    g_settings.clouds = on;
+}
+
 uint32_t filtersVersion() {
     Lock l;
     return g_filtersVersion;

@@ -7,8 +7,9 @@ design and a host prototype: `tools/clouds_fetch.py` fetches and converts,
 `tools/preview_clouds.py` renders it over the texture. Phase B (28 Nov 2026, section 10) is the
 device's data side: lib/clouds (the decode, the cloudiness and the cube, plain C++, checked on the
 host against clouds_fetch.py) and src/data/CloudData.cpp (the fetch, the swap, the flash cache).
-The shading in lib/globe is the next step (section 9). Sources and terms: LICENSES.md ("Live
-clouds"); the choices: DECISIONS.md (28 Nov 2026, live clouds).
+Phase C (28 Nov 2026, section 11) is the shading: lib/globe's textured kernel in C and RV32
+assembly bit for bit, the globe screen's map, label and switches, Settings' switch. Sources and
+terms: LICENSES.md ("Live clouds"); the choices: DECISIONS.md (28 Nov 2026, live clouds).
 
 ## 1. In one table
 
@@ -23,7 +24,7 @@ clouds"); the choices: DECISIONS.md (28 Nov 2026, live clouds).
 | On the device | PNG -> cloudiness (8 bits) -> cube map on the Earth texture's faces and warp |
 | Cloud map | level 0 512 a face (1.6 MB) or 1024 a face (6.3 MB), level 1 128 a face (0.1 MB), in PSRAM |
 | Shading | opacity and brightness from two 256-entry tables, lit by the Sun (sunset tint, lit past the terminator), faint grey at night, city lights dimmed under it; optional shadow and relief from one more sample towards the Sun |
-| Cost | about 65 instructions a ray, 140 with the shadow and relief (section 7) |
+| Cost | modelled on the Tab5 (section 11.4): from outside +3 ms at noon, +7 at dusk; the satellite's view +0.5 / +2.5; the shadows about +9 / +5 more |
 | Offline | the last cloud map from a flash cache, with its age; faded after 6 hours, off after 24 |
 | Licence | NOAA: open, attribution requested; contains EUMETSAT (CC BY 4.0) and JMA data: credits in LICENSES.md |
 
@@ -291,8 +292,13 @@ warp and the fetch again (about 55 instructions) plus about 20.
 
 ### 6.3 Near the limb
 The rays spread out on the ground towards the limb (30-200 km apart in the last tenth at zoom 1)
-and the clouds' contrast aliases into stairs. Past `edge > 0.80` (edge = sin^2 of the view angle,
-already computed) the clouds come from level 1: one compare and the other level's constants.
+and the clouds' contrast aliases into stairs. The prototype's rule, `edge > 0.80` (edge = sin^2 of
+the view angle), fits the satellite's view but not the view from outside, where it takes most of
+the middle distance to level 1 and blurs it for nothing (there the rays are still close on the
+ground). The device's rule is the cause itself: a ray's spacing on the ground along the view,
+`tn (S / F) / cos(view to ground)` (tn the distance along the ray in units of its |d|; with the
+stereographic lens |d| cancels), past `Style::cloudFarTexels` (1.5) level-0 texels takes level 1:
+`tn^2 > K (1 - edge)` with K per frame, two multiplies a ray (section 11.1).
 
 ## 7. Cost a ray, and a frame (estimated; to be measured)
 
@@ -347,10 +353,12 @@ The device step needs:
    steps of section 4, the swap, the cache, the age. Done (section 10).
 4. lib/globe: the fetch and shading of section 6 in shadeTexK and globe_shade_tex_fpu (C and
    assembly, bit for bit, the tables in Style), the limb's level switch, the switches; a host
-   check against preview_clouds.py as preview_earth.py has.
+   check against preview_clouds.py as preview_earth.py has. Done (section 11; the tables are
+   lib/globe's, Style has the switches and the opacity's gain).
 5. The attribution and age on the globe, the Credits lines (LICENSES.md), the Settings toggles.
+   Done (section 11.3; the shadows are ##L's, not Settings').
 6. Measure: the frame with clouds, with and without shadows, 512 and 1024; the build time a
-   download; the fetch on the Tab5's WiFi.
+   download; the fetch on the Tab5's WiFi. Modelled (section 11.4); the Tab5 is next.
 
 ## 10. On the device (phase B, built 28 Nov 2026)
 
@@ -440,3 +448,142 @@ Flash: about 340 KB (the elevation grid 259 KB, lib/globe's land mask a second t
 6. Offline: WiFi off at a slot: "no answer", retries at +1, +2, +5, +15 minutes.
 7. PSRAM free in the build line: room left for everything else with the Earth's 6.4 MB copy.
 
+
+## 11. The shading on the device (phase C, built 28 Nov 2026)
+
+### 11.1 What a ray does (shadeTexK in lib/globe/src/globe_kernels.cpp is the definition)
+Section 6's formula in single precision, the colours in RGB565 steps times 64 as the texture's,
+with these choices, each the same in the C and the assembly:
+
+- **The fetch is the texture's.** The cloud map's level with the texture level's N (level 0, 512,
+  with the texture's level 0; level 1, 128, with its level 1) is indexed by the texture fetch's own
+  place and 5-bit weights: `v32 = w00 c00 + w01 c01 + w10 c10 + w11 c11` (0 .. 8160). In the
+  assembly a texel's cloud byte is at its texture word's address / 4 + `cdelta[f]` (4 bytes a texel
+  to 1, the same rows), so the fetch is 4 bytes and 7 integer operations.
+- **The far rays** (with the texture on level 0) take level 1: a ray's spacing on the ground along
+  the view is `tn (S / F) / cos(view to ground)` (tn its distance in units of |d|; |d| cancels with
+  the stereographic lens), and past `Style::cloudFarTexels` (1.5) level-0 texels level 0 aliases
+  into stairs: far when `tn^2 > K (1 - edge)`, `K = (1.5 texel0 F / S)^2` per frame (globe.cpp),
+  edge = sin^2 of the view's angle to the ground. Their place is the texture's `(iu + 48) >> 2`
+  (32nds of a level-1 texel: its centres are level 0's / 4 + 3/8), bilinear one axis after the other
+  (`cloudBilinear`: `top = c00 32 + (c01 - c00) fu`, the same below, `(top 32 + (bottom - top) fv) >>
+  5`). The prototype's `edge > 0.8` (6.3) fits the satellite's view but took most of the view from
+  outside to level 1 and blurred its middle distance; this rule gives the same rim in the
+  satellite's view (1 and 2 texels compared: clean; 3 shows stairs) and keeps level 0 out to the
+  horizon's last stretch from outside.
+- **The tables** (`kernels::cloudTable()`): (opacity, brightness) by `v32 >> 5`: opacity `0.97
+  smoothstep(v / 127.5)` but 0 below v 5 (under half a percent: rays under it skip the clouds - 40%
+  of the 28 Nov map's texels), brightness `0.76 + 0.24 clamp(v / 127.5 - 1)`. Filled once before any
+  core draws, in plain single-precision operations: the same bits on the PC and the P4. The opacity
+  times `Style::cloudOpacity` (the stale fade).
+- **The order:** after the ground's colour and the Sun's glint (so a cloud covers the glint), before
+  the lights' screen blend (their gain times `1 - 0.65 A`) and the limb.
+- **The texture's share** (TexRay::m, which the per-pixel detail scales its detail by) times `1 - A`:
+  under a thick cloud the block fails the detail's test (its shares under 16), and the ground isn't
+  sharpened through it.
+- **Two shortcuts that are the formula's own values:** with the Sun high on the cloud (sd from
+  `csdHi` up: where kc, the brightness's ramp and the warmth have all stopped changing, with 0.01 in
+  sd to spare, so far past rounding that the values are the formula's exactly) the colour is `cb =
+  cAB TB` times the day colour; with the tops unlit (kc's t not above 0: kc 0) it is the night colour.
+  The known-answer hash did not change when each went in.
+- **Shadows and relief** (`Style::cloudShadows`, kTexShadows; off by default: 11.4): one more sample
+  for the rays whose cloud tops are lit (kc's t > 0), at `Ps = P + (sun - P sd) off`, `off = H / sd`
+  while `H <= M sd`, else `M` (the offset `H tan z` capped at `M sin z` with the Sun low: the
+  prototype's `min(H / sd, M / sin z)` but for the sin z there, which saves a square root), its own
+  face, divide and warp, level 1 for a far ray, bilinear one axis after the other; then `br *= 1 -
+  0.55 As (1 - A)` and `cb *= clamp(1 - 1.6 (vs - v) / (32 255), 0.55, 1.15)`.
+- **No map, or one that doesn't fit** (not "OVPC" version 1, level 1 not a quarter of level 0, the
+  texture's N not the map's): the picture bit for bit as without clouds; RenderInfo::clouds says
+  whether they were drawn. Without the texture (the flat colours) there are no clouds.
+
+### 11.2 The assembly (globe_kernels_fpu.S)
+One macro, `SHADETEX name, clouds, shadows`, makes three kernels: `globe_shade_tex_fpu` (the texture
+alone: the same instructions as before the clouds, checked by disassembly), `globe_shade_texc_fpu`
+(clouds) and `globe_shade_texs_fpu` (clouds and shadows); shadeSpan() picks by the flags. The pair
+section works out each ray's far flag (two multiplies and a compare) and keeps it, the ray's sd and,
+with the shadows, P on the stack for the tails. In each ray's tail (TEXTAIL) the cloud is fetched
+between the relief and the day/night colour, where t4, fa6, fa7 and ft1 are free to carry the
+cloudiness, A, the brightness and 1 - A to the blend after the glint; the far rays' level-1 fetch,
+the night shortcut and the sample towards the Sun (SHADOWSAMPLE, at the tail's start, into the
+frame) are out of line. Instructions, from tools/globe_prof's counts (the view from outside at
+dusk): the pair 11 more; a ray's fetch about 32 (a far ray's 36 more); a cloudy ray's colour 19 with
+the Sun high, 12 by night, about 52 in the twilight band, where at dusk most of them are.
+
+### 11.3 On the screen (src/ui/GlobeScreen.cpp, SettingsScreen.cpp)
+- `clouddata::map()` once a frame, before the frame's bands start: a map swapped in while a frame is
+  drawn comes with the next. Its age: past 6 hours the opacity falls to 0.4 at 24 hours, past 24
+  none (8).
+- The attribution, small, under the satellite's lines: "Clouds 02:00 UTC, NOAA" (UTC as the globe's
+  other times), "Clouds 7 h old, NOAA" past 3 hours, amber past 6; only when clouds are drawn.
+- Settings, GLOBE: "Live clouds" on or off (saved as `clouds`, on by default). Off: none drawn,
+  and `clouddata::setEnabled(false)` stops the fetches and the cache writes (the map held stays, for
+  when it is on again).
+- `##L` (development builds): on, on with their shadows, off, in turn; logged (`[clouds] the globe
+  draws ...`), and the `[globe]` timing lines say which. `##K` compares the C and the assembly with
+  the clouds as the frames draw them (its line says which).
+- PSRAM: GlobeScreen's two landscape frames (3.7 MB) are now taken only without page mode, or for
+  `##K`'s check of the canvas layout (given back after); see DECISIONS.md for the budget.
+
+### 11.4 Cost (modelled: tools/globe_prof, the page frames, 28 Nov's 02:00 NOAA map at 512)
+The Earth and lines on the Tab5 by the model that matched its frames (compute / 2 + PSRAM + the
+texture's and clouds' lines), the outside view at 30 degrees and the satellite's view, zoom 1; dusk
+the ISS over Glasgow at 16:04:30 UTC on 27 Nov 2026 (EARTH_TEXTURE.md 7.1's frames), noon 80
+minutes on over the Gulf of Mexico:
+
+| | no clouds | clouds (the default) | clouds and shadows |
+|---|---|---|---|
+| from outside, dusk | 63.5 ms | 70.6 (+7.1) | 78.4 (+14.9) |
+| from outside, noon | 64.0 | 67.0 (+3.0) | 75.8 (+11.8) |
+| satellite's view, dusk | 45.6 | 48.2 (+2.6) | 52.4 (+6.8) |
+| satellite's view, noon | 47.3 | 47.8 (+0.5) | 52.3 (+5.0) |
+
+No clouds is the frame as before them, to the cycle. The shading's instructions with clouds: from
+outside 13.7M -> 17.8M at dusk, 12.1M -> 14.7M at noon; the satellite's view 7.0M -> 9.2M and 6.4M ->
+7.8M. The per-pixel detail gets cheaper under clouds (from outside at noon 5.3M -> 4.3M, the
+satellite's view 6.3M -> 4.9M: blocks under thick cloud fail its test). The cloud map's lines: +400 to
++500 a frame (+0.2 to +0.4 ms). Dusk costs most: from outside, 16,400 of 18,800 cloudy rays a tail
+are in the twilight band and take the whole formula (about 52 instructions; 19 with the Sun high,
+12 by night). The shadows' sample (its divide, face and warp, about 70 instructions a lit ray) is
++4.5 to +9 ms: off by default, on with `##L` to see it.
+
+Next, not tried: the cloud's light by sd from a per-frame table (kc, the brightness and the warmth
+depend on sd alone: about 25 instructions less a twilight ray, -1.5 ms at dusk from outside; it needs
+a single place to build the table before the bands start, as Style or the frame's set-up); the
+per-pixel detail's arithmetic in PIE (EARTH_TEXTURE.md 6.2; not tried in this step: no 32 x 32
+vector multiply, so `(g - y) m` has to be split in 16-bit halves, and the four texels' gather stays
+scalar, about 18 of its 58 instructions a pixel).
+
+### 11.5 Bit for bit
+tools/globe_pie_check (EARTH= the real earth.bin, CLOUDS= the real clouds.bin), both readings of the
+PIE manual's open questions: shadetex 3 x 20,000 random spans, three in four with clouds (half of
+those with shadows), synthetic maps (test/test_globe/synth_clouds.h, plausible and wild) over the
+synthetic textures and the real map over the real texture, any far rule, gain and odd look (every
+colour, lift, brightness, warmth, shadow and relief knob anywhere near and past its range): 0
+differ; kat (the clouds' hash 0x5ac6e58c on the PC's C, the P4's C and the assembly, both levels,
+without and with shadows); frames: the 82 frames without clouds hash exactly as before the clouds,
+82 more with them (synthetic and real, both views and levels, every layout, the detail everywhere
+and none, without and with shadows): 0 differ. Mutations of the new assembly: 90 tried, 87 caught,
+3 equivalent by construction (the two early-outs below v 5, where the opacity table is 0 anyway,
+and kc = 0 taking the between-path, whose fma(x, 0, n) is n). test_globe: the host C's hash, the
+tables, no clouds as without them (a clear map, opacity 0, four kinds of map that doesn't fit, the
+flat colours), an opaque deck (by day near white, by night dark grey, the detail gone from under
+it), the shadows on the day side only, bands as whole frames.
+
+### 11.6 Check on the Tab5 (in this order)
+1. Build and flash as usual (pio run -e tab5; the image under 14,680,064 bytes; flash only when the
+   log shows the Tab5 idle). Boot: `[clouds] cached ... read` or `no cached map`.
+2. `##O` (from outside at 60x), wait for the map (`[clouds] ... built`), then the `[globe]` lines:
+   they now name the clouds; Earth and lines against 11.4 (outside about 67-71 ms; the frame about
+   +3 to +7 ms over the 56-57 ms measured before the second look's detail).
+3. `##K` with clouds: `PIE check (..., clouds)`: 0 of 921,600 pixels differ, canvas and page layouts;
+   the line also proves the landscape frames are borrowed and given back (no `no room` line).
+4. `##L` twice (shadows), `##K` again: 0 differ; note the frame time (+5 to +9 ms by the model). `##L`
+   (off): the frame time back to the no-cloud figure.
+5. `##V` (the satellite's view), `##S` screenshots by day and at night: the clouds' look against
+   tools/preview_clouds.py's and the host previews; the label "Clouds HH:00 UTC, NOAA" under the
+   satellite's lines; city lights through the clouds at night; no seams at the cube's edges.
+6. Settings: "Live clouds" off - the globe without clouds and no `[clouds]` fetch lines at the next
+   slot; on again - the map comes back at once. Reboot: the switch remembered.
+7. The PSRAM: the `PSRAM free` in the `[clouds] ... built` line with the globe open (page mode). The
+   big buffers are 17.8 MB of the 32 (20.8 during a build: DECISIONS.md); what is left is the rest of
+   the app's and the heap's, so the figure itself is the measurement.

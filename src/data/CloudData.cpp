@@ -40,6 +40,7 @@ constexpr int kSectorsAPass = 8;  // the cache written a few sectors a pass of t
 std::atomic<const uint8_t *> g_map{nullptr};
 std::atomic<uint32_t> g_version{0};
 std::atomic<bool> g_onScreen{false};
+std::atomic<bool> g_enabled{true};
 uint8_t *g_buf[2] = {nullptr, nullptr};
 int g_front = -1;
 uint32_t g_swapMs = 0;
@@ -389,8 +390,10 @@ uint32_t version() { return g_version.load(); }
 
 void setGlobeOnScreen(bool on) { g_onScreen.store(on); }
 
+void setEnabled(bool on) { g_enabled.store(on); }
+
 void service() {
-    if (!g_began) return;
+    if (!g_began || !g_enabled.load()) return;
     const time_t now = time(nullptr);
     if (now < 1700000000) return;  // the clock isn't set yet
     const clouds::Ask ask = g_sched.next(now, g_onScreen.load());

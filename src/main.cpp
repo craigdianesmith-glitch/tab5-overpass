@@ -261,7 +261,8 @@ void asmSearchCheck() {
 //   ##K  the globe drawn with the assembly and with the C, compared and timed (the Earth texture
 //        on when it is in use); ##X where the globe reads the Earth texture from, in turn: the
 //        PSRAM copy, the flash in place, none; ##Y the texture's switches, in turn: everything,
-//        no glint, no glint or lights, the colour alone (development builds only)
+//        no glint, no glint or lights, the colour alone; ##L the live clouds, in turn: on, on with
+//        their shadows, off (development builds only)
 void serialCommands() {
     static int hashes = 0;
     while (Serial.available()) {
@@ -291,6 +292,7 @@ void serialCommands() {
         if (c == 'K' && g_screen == Screen::VIEW) globePieCheck();
         if (c == 'X') globeEarthSource();
         if (c == 'Y') globeEarthSwitches();
+        if (c == 'L') globeClouds();
         // ##A the pass search with the assembly and with the C, every satellite, 48 hours:
         // compared field for field (bit for bit) and timed.
         if (c == 'A') asmSearchCheck();
@@ -467,8 +469,10 @@ void loop() {
         clicked = t.wasClicked();
     }
 
-    // Live clouds fetch while the globe is in use, and write their flash cache only while it isn't.
+    // Live clouds fetch while the globe is in use, and write their flash cache only while it isn't;
+    // neither with Settings' switch off.
     clouddata::setGlobeOnScreen(g_screen == Screen::VIEW);
+    clouddata::setEnabled(AppState::cloudsOn());
 
     switch (g_screen) {
     case Screen::HOME:

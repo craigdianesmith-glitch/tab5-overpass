@@ -1,5 +1,5 @@
-// Settings: brightness, the time zone (from the location), and the way to the
-// WiFi and location screens. Laid out in overhead's two columns, its widgets.
+// Settings: brightness, the time zone (from the location), the globe's live
+// clouds, and the way to the WiFi and location screens. Laid out in overhead's two columns, its widgets.
 // More of DESIGN.md 7.5 joins it as the milestones need it.
 #pragma once
 

@@ -772,3 +772,63 @@ map's pointer next.
 - **Not tried yet:** PIE assembly for the cube's bilinear and the cloudiness pass (the C is about
   33 instructions a sample, 6.5 M samples), the polar faces' 8-fold symmetry. Worth it if the
   Tab5's build time (step 6 of CLOUDS.md 10's checks) hurts the globe.
+
+## 2026-11-28: Live clouds, phase C: shaded over the Earth texture, in C and assembly bit for bit
+docs/CLOUDS.md 11 has what was built, the costs and the checks. The Tab5 was away: everything here
+is modelled and checked under qemu.
+- **In the textured kernel, on the texture's own fetch.** The cloud map's level with the texture
+  level's N is indexed by the texture fetch's place and 5-bit weights (4 bytes, 7 integer
+  operations; in the assembly a cloud byte is at its texture word's address / 4 + a per-face delta).
+  Opacity and brightness from one table of 256 (opacity, brightness) pairs, filled once before any
+  core draws. After the ground's colour and the glint, before the lights (dimmed to 1 - 0.65 A) and
+  the limb, as tools/preview_clouds.py draws them.
+- **Kept: three kernels from one macro** (SHADETEX: the texture alone, + clouds, + shadows), not
+  run-time branches in one: the texture-only kernel is the same instructions as before (checked by
+  disassembly), so no clouds costs nothing, and each cloud kernel carries only what it uses.
+- **Kept: the far rays by their spacing on the ground, not by edge > 0.8.** CLOUDS.md 6.3's rule
+  fits the satellite's view's rim but took most of the view from outside to level 1 and blurred its
+  middle distance, where the rays are still close on the ground. `tn^2 > K (1 - edge)`, K per frame
+  from Style::cloudFarTexels (1.5): the same clean rim in the satellite's view (1, 1.5 and 2 texels
+  compared; 3 shows stairs), level 0 out to the last stretch before the horizon from outside. Two
+  multiplies a ray, and the tails' test is a flag.
+- **Kept: no opacity below v 5** (the table's entries 0: under half a percent, a veil no one sees):
+  a third or more of the rays then skip the cloud's colour.
+- **Kept: two shortcuts that are the formula's own values**: the Sun high on the cloud (sd past where
+  kc, the brightness and the warmth all saturate, with 0.01 in sd to spare) and the tops unlit (kc's
+  t not above 0). -1.2 ms from outside at noon; the known-answer hash unchanged by each.
+- **Kept: the ground's share for the per-pixel detail times 1 - A**, so a cloud isn't sharpened into
+  ground detail (blocks under thick cloud fail the detail's test: the detail gets cheaper with
+  clouds, -1.0M to -1.5M cycles at noon).
+- **Kept: the shadows and relief as Style::cloudShadows, off by default.** They are the look of
+  CLOUDS.md 6.2 (decks with texture at a low Sun, shadows beside the clouds), but +4.5 to +9 ms a
+  frame by the model (a second face, divide and warp a lit ray). ##L turns them on to see them on
+  the Tab5. The offset is H / sd while H <= M sd, else M (the prototype's min(H / sd, M / sin z) but
+  for the sin z there, which saves a square root).
+- **Kept: the cloud map taken once a frame, before its bands start**; past 6 hours it fades (opacity
+  to 0.4 at 24 hours), past 24 none; the label "Clouds 02:00 UTC, NOAA" ("7 h old" past 3 hours,
+  amber past 6) under the satellite's lines when clouds are drawn. Settings' "Live clouds" (GLOBE,
+  on by default) off also stops the fetches and the cache writes. ##L: on, shadows, off.
+- **Kept: GlobeScreen's two landscape frames (3.7 MB) only when needed** - no page mode, or ##K's
+  canvas-layout check (taken and given back) - not from the globe's first visit on. The PSRAM's big
+  buffers with the globe open in page mode: the Earth's copy 6.75 MB, the clouds 3.64 MB held (two
+  maps and the land bits; +3.0 MB while a map is built, 6.6 MB at the peak), the three DPI pages 5.53
+  MB, the screen's canvas 1.84 MB: 17.8 MB of the 32 (20.8 during a build), against 21.5 (24.4) with
+  the frames held as before.
+- **The cost** (tools/globe_prof, the page frames; the Earth and lines on the Tab5 by the model):
+  from outside 63.5 -> 70.6 ms at dusk, 64.0 -> 67.0 at noon; the satellite's view 45.6 -> 48.2 and
+  47.3 -> 47.8; with the shadows 78.4, 75.8, 52.4, 52.3. Over the budget at dusk from outside: there
+  most cloudy rays are in the twilight band and take the whole formula (about 52 instructions).
+- **Bit for bit:** tools/globe_pie_check with the real texture and map, both readings of the PIE
+  manual: shadetex 60,000 spans (three in four with clouds, half of those with shadows; synthetic
+  maps plausible and wild, the real one; any far rule, gain and odd look), kat (the clouds' hash
+  0x5ac6e58c on the PC's C, the P4's C and the assembly), frames (the 82 without clouds hash as
+  before; 82 more with them): 0 differ. 90 mutations of the new assembly: 87 caught, 3 equivalent by
+  construction (two early-outs where the table is 0 anyway; kc = 0 down the between-path). One
+  survivor showed the high-Sun shortcut's cb = ((1 - min) + min) TB was 1 TB for every look:
+  TexParams gained cloudDiffuseMax (1 by default, the same bits) so that the odd looks reach it, and
+  it is caught.
+- **Tried and dropped:** edge > 0.8 for the far rays (above); the opacity's gain folded into the
+  table (it would need a table built per frame, by one core, before the bands).
+- **Next, not tried:** the cloud's light by sd from a per-frame table (about -1.5 ms at dusk from
+  outside); the per-pixel detail's arithmetic in PIE (no 32 x 32 vector multiply: (g - y) m split
+  into 16-bit halves; the gather stays scalar); 1024 a face (CLOUDS.md 4.5).

@@ -9,6 +9,8 @@
 #   COUNT=1 tools/globe_pie_check/run.sh [WORK_DIR]  instruction counts, C and PIE
 #   EARTH=OUT/earth.bin tools/globe_pie_check/run.sh  the checks with the real Earth texture too
 #                                                     (tools/gen_earth.py's; never committed)
+#   EARTH=... CLOUDS=OUT/clouds.bin tools/globe_pie_check/run.sh   and a real cloud map over it
+#                                                     (tools/clouds_fetch.py's, 512 a face)
 #
 # QEMU: a qemu-riscv32 that runs Xesppie - qemu-pie, built by overhead-cpp's
 #   tools/pie_qemu/build.sh (branch pie-qemu) into ~/.cache/qemu-pie/bin/qemu-riscv32-pie.
@@ -72,10 +74,11 @@ for readings in "" "sat,add-wrap,usub-wrap,vsrd-logical,st-old"; do
     "$QEMU" "$OUT/check.elf" shade 1 20000
     "$QEMU" "$OUT/check.elf" shade 0x2545f491 20000
     "$QEMU" "$OUT/check.elf" shadetex 1 20000
-    "$QEMU" "$OUT/check.elf" shadetex 0x2545f491 20000 ${EARTH:+"$EARTH"}
+    "$QEMU" "$OUT/check.elf" shadetex 0x2545f491 20000 ${EARTH:+"$EARTH"} ${CLOUDS:+"$CLOUDS"}
+    "$QEMU" "$OUT/check.elf" shadetex 0x6c0d5 20000 ${EARTH:+"$EARTH"} ${CLOUDS:+"$CLOUDS"}
     "$QEMU" "$OUT/check.elf" detail 1 20000
     "$QEMU" "$OUT/check.elf" detail 0x2545f491 20000 ${EARTH:+"$EARTH"}
     "$QEMU" "$OUT/check.elf" kat
-    "$QEMU" "$OUT/check.elf" frames ${EARTH:+"$EARTH"}
+    "$QEMU" "$OUT/check.elf" frames ${EARTH:+"$EARTH"} ${CLOUDS:+"$CLOUDS"}
 done
 echo "PASS"

@@ -8,10 +8,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <ctime>
 #include <memory>
 
 #include "app/AppState.h"
 #include "data/Catalogue.h"
+#include "data/CloudData.h"
 #include "data/EarthData.h"
 #include "globe.h"
 #include "globe_kernels.h"
@@ -59,7 +61,9 @@ uint32_t g_sumOverlayUs = 0, g_sumFlushUs = 0, g_sumSceneUs = 0, g_sumListUs = 0
 // Two frames of the globe's own, in PSRAM: while one goes to the panel (the PPA, rotated, on
 // its own: screen::pushBandStart), both cores draw the next into the other, so the push
 // (42 ms for the whole screen) no longer adds to the frame. Words and buttons go on through a
-// canvas over each.
+// canvas over each. Only when there is no page mode (screen::pagesBegin() failed), and for ##K's
+// check of the canvas layout: 3.6 MB of PSRAM, taken when needed and given back after
+// (allocFrames, freeFrames), so that the pages, the Earth's copy and the clouds have room.
 constexpr size_t FRAME_BYTES = (size_t)W * H * 2;
 uint16_t *g_bufs[2] = {nullptr, nullptr};
 M5Canvas *g_canvases[2] = {nullptr, nullptr};
@@ -91,6 +95,63 @@ int g_level = -1;  // the texture's level in the last frame (-1: the flat colour
 const char *earthFrom() {
     if (!g_style.earth) return earthdata::sourceName(earthdata::Source::None);
     return earthdata::sourceName(g_style.earth == earthdata::copy() ? earthdata::Source::Psram : earthdata::Source::Flash);
+}
+
+// The live clouds (data/CloudData.h; docs/CLOUDS.md 6 and 8): the map CloudData holds, taken once a
+// frame before its bands start (a map swapped in meanwhile comes with the next frame), fainter as it
+// ages past 6 hours and none past a day; Settings' switch, and ##L's: on, on with their shadows, off.
+enum class Clouds : uint8_t { On, Shadows, Off };
+Clouds g_clouds = Clouds::On;
+const uint8_t *g_cloudMap = nullptr;  // this frame's, or nullptr
+float g_cloudFade = 1;
+constexpr long kCloudFadeFrom = 6 * 3600, kCloudOffAfter = 24 * 3600, kCloudShowAge = 3 * 3600;
+
+// The map's age, seconds (0 with the clock not set yet).
+long cloudAge(const uint8_t *m) {
+    const time_t now = time(nullptr);
+    return now > 1700000000 ? (long)(now - (time_t)clouds::mapFrame(m)) : 0;
+}
+
+void takeClouds() {
+    const uint8_t *m = AppState::cloudsOn() && g_clouds != Clouds::Off ? clouddata::map() : nullptr;
+    float fade = 1;
+    if (m) {
+        const long age = cloudAge(m);
+        if (age > kCloudOffAfter) m = nullptr;  // weather that old is wrong more than right
+        else if (age > kCloudFadeFrom)
+            fade = 1.0f - 0.6f * (float)(age - kCloudFadeFrom) / (float)(kCloudOffAfter - kCloudFadeFrom);
+    }
+    g_cloudMap = m;
+    g_cloudFade = fade;
+    for (globe::Style *st : {&g_style, &g_dragStyle}) {
+        st->clouds = m;
+        st->cloudShadows = g_clouds == Clouds::Shadows;
+        st->cloudOpacity = fade;
+    }
+}
+
+// "Clouds 02:00 UTC, NOAA", or "Clouds 7 h old, NOAA" past 3 hours (amber past 6: fading).
+void cloudLabel(const uint8_t *m, char *out, size_t n, bool &amber) {
+    const uint16_t src = clouds::mapSource(m);
+    const char *from = src == clouds::kNoaa ? "NOAA" : src == clouds::kEumetsat ? "EUMETSAT" : "?";
+    const long age = cloudAge(m);
+    amber = age > kCloudFadeFrom;
+    if (age > kCloudShowAge) {
+        snprintf(out, n, "Clouds %ld h old, %s", age / 3600, from);
+    } else {
+        const time_t t = (time_t)clouds::mapFrame(m);
+        struct tm tm;
+        gmtime_r(&t, &tm);
+        snprintf(out, n, "Clouds %02d:%02d UTC, %s", tm.tm_hour, tm.tm_min, from);
+    }
+}
+
+// For the log: what the frames draw of the clouds.
+const char *cloudsWhat() {
+    if (!AppState::cloudsOn()) return "clouds off in Settings";
+    if (g_clouds == Clouds::Off) return "clouds off (##L)";
+    if (!g_cloudMap) return clouddata::map() ? "no clouds (the map is over a day old)" : "no cloud map yet";
+    return g_clouds == Clouds::Shadows ? "clouds and their shadows" : "clouds";
 }
 
 // The overlay as a list (globe::buildOverlay), made by core 1 while core 0 starts on the bands;
@@ -189,6 +250,14 @@ bool setUp() {
     if (!g_go) g_go = xSemaphoreCreateBinary();
     if (!g_done) g_done = xSemaphoreCreateBinary();
     if (!g_worker) xTaskCreatePinnedToCore(worker, "globe", 8192, nullptr, 2, &g_worker, 0);
+    g_shown = -1;
+    g_pushing = false;
+    return g_scene && g_scratch0 && g_scratch1 && g_list && g_go && g_done && g_worker;
+}
+
+// The globe's own two landscape frames (and their canvases), when there is no page mode or for
+// ##K; false if the PSRAM hasn't room for both.
+bool allocFrames() {
     for (int i = 0; i < 2; ++i) {
         if (!g_bufs[i]) g_bufs[i] = (uint16_t *)heap_caps_aligned_alloc(64, FRAME_BYTES, MALLOC_CAP_SPIRAM);
         if (g_bufs[i] && !g_canvases[i]) {
@@ -197,9 +266,20 @@ bool setUp() {
             g_canvases[i]->setBuffer(g_bufs[i], W, H, 16);
         }
     }
-    g_shown = -1;
+    return g_bufs[0] && g_bufs[1];
+}
+
+// Given back (a canvas set on a buffer of ours never frees it: the buffer is freed here).
+void freeFrames() {
+    if (g_pushing) screen::pushBandWait();
     g_pushing = false;
-    return g_scene && g_scratch0 && g_scratch1 && g_list && g_go && g_done && g_worker && g_bufs[0] && g_bufs[1];
+    g_shown = -1;
+    for (int i = 0; i < 2; ++i) {
+        delete g_canvases[i];
+        g_canvases[i] = nullptr;
+        heap_caps_free(g_bufs[i]);
+        g_bufs[i] = nullptr;
+    }
 }
 
 // The page's memory told of screen rect (x, y, w, h) drawn over by the words and buttons (a
@@ -281,9 +361,11 @@ void drawFrame(bool quick) {
     if (paged) {
         g_c = pc;
     } else {
+        if (!g_canvases[cur]) return;  // no page mode and no frames of our own (globeEnter() said)
         g_c = g_canvases[cur];
         g_frame = {g_bufs[cur], W, H, W, true};
     }
+    takeClouds();
     auto &c = *g_c;
     g_frameStyle = quick ? &g_dragStyle : &g_style;
     if (g_frame.memory) globe::prepareMemory(*g_frame.memory, g_frame, g_frameStyle);
@@ -335,6 +417,14 @@ void drawFrame(bool quick) {
         c.setTextColor(theme::AMBER);
         text(st, 20, 74);
     }
+    // The clouds' frame and source (their attribution), when they are drawn.
+    if (info.clouds && g_cloudMap) {
+        char ct[48];
+        bool amber = false;
+        cloudLabel(g_cloudMap, ct, sizeof ct, amber);
+        c.setTextColor(amber ? theme::AMBER : theme::GREY);
+        text(ct, 20, g_speed > 0 ? 98 : 74);
+    }
     // Back, as ui::drawBackButton() draws it on the screen's canvas.
     drawn(ui::BACK_X, ui::BACK_Y, ui::BACK_W, ui::BACK_H);
     c.fillRoundRect(ui::BACK_X, ui::BACK_Y, ui::BACK_W, ui::BACK_H, 8, theme::BTN);
@@ -370,12 +460,12 @@ void drawFrame(bool quick) {
         // Earth: both cores' bands, the Earth and its lines, stars and markers in each, and the
         // overlay's list made first on this core (list); lines after: the whole overlay drawn
         // after them, only when the list was too short.
-        Serial.printf("[globe] %s%s %s, Earth from %s (level %d): %u frames, average %u us: scene %u, Earth and "
+        Serial.printf("[globe] %s%s %s, Earth from %s (level %d), %s: %u frames, average %u us: scene %u, Earth and "
                       "lines %u (list %u; here %u, core 0 %u), lines after %u, words and push %u (waiting for the last "
                       "push %u); worst %u us\n",
                       paged ? "paged " : "", g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase",
                       quick ? "quick" : "full", earthFrom(),
-                      g_level,
+                      g_level, cloudsWhat(),
                       (unsigned)g_frames, (unsigned)(g_sumUs / 30), (unsigned)(g_sumSceneUs / 30), (unsigned)(g_sumEarthUs / 30),
                       (unsigned)(g_sumListUs / 30), (unsigned)ownUs, (unsigned)g_workerUs, (unsigned)(g_sumOverlayUs / 30),
                       (unsigned)((g_sumUs - g_sumSceneUs - g_sumEarthUs - g_sumOverlayUs) / 30), (unsigned)(g_sumFlushUs / 30),
@@ -431,6 +521,12 @@ bool globeEnter(uint32_t norad) {
     forgetPages();
     g_paged = screen::pagesBegin();
     g_pageWritesSeen = screen::pageWrites();
+    if (!g_paged && !allocFrames()) {  // no pages: frames of our own, or nothing to draw into
+        Serial.println("[globe] no page mode and no room for two frames in the PSRAM");
+        freeFrames();
+        g_sat.reset();
+        return false;
+    }
     if (g_paged) screen::setLiveRect(0, 0, W, H);  // screenshots from the page shown
     drawFrame(false);
     return true;
@@ -503,16 +599,25 @@ void globeLeave() {
         screen::pagesEnd();
         g_paged = false;
     }
+    freeFrames();
     g_sat.reset();
     // The other screens draw the whole canvas again (screen::clear) as they open.
 }
 
 void globePieCheck() {
-    if (!g_sat || !g_bufs[0] || !g_bufs[1]) return;
+    if (!g_sat) return;
     if (g_pushing) {
         screen::pushBandWait();
         g_pushing = false;
     }
+    // Two landscape frames for the two drawings: ours if we have them, else taken for the check.
+    const bool borrowed = !g_bufs[0];
+    if (!allocFrames()) {
+        Serial.println("[globe] PIE check: no room for two frames in the PSRAM");
+        if (borrowed) freeFrames();
+        return;
+    }
+    takeClouds();  // the clouds as the frames draw them (##L, Settings)
     globe::buildScene(*g_sat, g_home, g_simJd, *g_scene);
     // Both layouts the screen draws: the canvas's (landscape, M5Canvas's byte order) and a
     // page's (portrait, turned, native: the block rows' kernel). The whole frame, Earth and
@@ -545,18 +650,20 @@ void globePieCheck() {
         globe::kernels::usePie = true;
         uint32_t differ = 0;
         for (size_t i = 0; i < (size_t)W * H; ++i) differ += g_bufs[0][i] != g_bufs[1][i];
-        Serial.printf("[globe] PIE check (%s, %s, Earth from %s, level %d): %u of %u pixels differ; Earth and lines %u "
-                      "us with PIE, %u us in C\n",
+        Serial.printf("[globe] PIE check (%s, %s, Earth from %s, level %d, %s): %u of %u pixels differ; Earth and "
+                      "lines %u us with PIE, %u us in C\n",
                       g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase", L.name,
-                      earthFrom(), g_level, (unsigned)differ,
+                      earthFrom(), g_level, cloudsWhat(), (unsigned)differ,
                       (unsigned)(W * H), (unsigned)us[0], (unsigned)us[1]);
     }
+    if (borrowed) freeFrames();  // back to the PSRAM: page mode needs none
     g_shown = -1;
     g_redraw = true;
 }
 
 void globeCopyToCanvas() {
     if (g_paged) return;  // the screenshot is read from the page shown (setLiveRect)
+    if (!g_bufs[0]) return;
     if (g_shown < 0 || !g_bufs[g_shown]) return;
     if (g_pushing) {
         screen::pushBandWait();
@@ -607,4 +714,18 @@ void globeEarthSwitches() {
     g_redraw = true;
     Serial.printf("[earth] the texture's switches: relief %s, lights %s, glint %s\n", g_style.earthRelief ? "on" : "off",
                   g_style.earthLights ? "on" : "off", g_style.earthGlint ? "on" : "off");
+}
+
+void globeClouds() {
+    // On, on with their shadows, off, round again.
+    g_clouds = g_clouds == Clouds::On ? Clouds::Shadows : g_clouds == Clouds::Shadows ? Clouds::Off : Clouds::On;
+    takeClouds();
+    g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
+    g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = 0;
+    g_redraw = true;
+    char ct[48] = "";
+    bool amber = false;
+    if (g_cloudMap) cloudLabel(g_cloudMap, ct, sizeof ct, amber);
+    Serial.printf("[clouds] the globe draws %s%s%s (opacity x%.2f)\n", cloudsWhat(), g_cloudMap ? ": " : "", ct,
+                  (double)g_cloudFade);
 }

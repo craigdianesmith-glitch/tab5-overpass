@@ -30,6 +30,7 @@ Settings loadSettings() {
     s.maxMagnitude = prefs.getFloat("maxmag", DEFAULT_MAX_MAGNITUDE);
     s.bortle = prefs.getUChar("bortle", DEFAULT_BORTLE);
     if (s.bortle < 1 || s.bortle > 9) s.bortle = DEFAULT_BORTLE;
+    s.clouds = prefs.getBool("clouds", true);
     prefs.end();
 
     s.brightnessPct = std::min<uint8_t>(std::max<uint8_t>(s.brightnessPct, 10), 100);
@@ -71,5 +72,12 @@ void saveBortle(uint8_t bortle) {
     Preferences prefs;
     prefs.begin(NAMESPACE, false);
     prefs.putUChar("bortle", bortle);
+    prefs.end();
+}
+
+void saveClouds(bool on) {
+    Preferences prefs;
+    prefs.begin(NAMESPACE, false);
+    prefs.putBool("clouds", on);
     prefs.end();
 }

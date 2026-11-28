@@ -28,3 +28,6 @@ void globeEarthSource();
 // Development: the Earth texture's switches, round four (##Y): everything, no glint, no glint or
 // lights, the colour alone; logged, and the timing averages started afresh.
 void globeEarthSwitches();
+// Development: the live clouds, round three (##L): on, on with their shadows and relief, off; logged,
+// and the timing averages started afresh. (Settings' switch off: none whatever this says.)
+void globeClouds();

@@ -23,10 +23,15 @@
 //                           textures (plausible and wild) and EARTH_BIN, any place on a face, any
 //                           green and share, the blend's columns in either layout, the renderer's
 //                           values or extremes, 1-4 rows from any row, both byte orders
+//                           [CLOUDS_BIN after EARTH_BIN: the real cloud map over it; the synthetic
+//                           textures get test/test_globe/synth_clouds.h's maps] three spans in four
+//                           with clouds (globe_shade_texc_fpu), half of those with their shadows
+//                           (globe_shade_texs_fpu), any far edge and gain, odd looks
 //   check kat               test/test_globe/shade_kat.h's rays: C and assembly give its hashes,
-//                           flat and with the synthetic texture (the TexRay too)
-//   check frames [EARTH_BIN]  whole frames of both views, PIE on and off; with the synthetic texture
-//                           too, and with EARTH_BIN when given
+//                           flat, with the synthetic texture (the TexRay too) and with its clouds
+//   check frames [EARTH_BIN [CLOUDS_BIN]]  whole frames of both views, PIE on and off; with the
+//                           synthetic texture too, and with EARTH_BIN when given; then with clouds
+//                           (synthetic, and CLOUDS_BIN over EARTH_BIN), without and with shadows
 //   check bench WHAT REPS PIE   for instruction counts (run.sh COUNT=1): WHAT is expand4,
 //                           expand2, lerp (a row), or sat, chase, sat2 (S = 2): the Earth of a
 //                           1280x720 frame; sat+, chase+, sat2+ the whole frame; page-sat,
@@ -47,6 +52,7 @@
 #include "globe_scene.h"
 #include "satellite.h"
 #include "../../test/test_globe/shade_kat.h"
+#include "../../test/test_globe/synth_clouds.h"
 #include "../../test/test_globe/synth_earth.h"
 
 using namespace globe;
@@ -488,8 +494,26 @@ int checkKat() {
             ta = shade_kat::hashRays(x, s.n, shade_kat::hash(r, g, b, s.n, ta));
         }
     printf("kat textured: C %08x, assembly %08x, expected %08x\n", tc, ta, shade_kat::kExpectedTex);
+    // With the clouds over it: both levels, without and with the shadows.
+    const std::vector<uint8_t> clouds = synth_clouds::make(1);
+    uint32_t cc = 2166136261u, ca = cc;
+    for (int shadows = 0; shadows < 2; ++shadows)
+        for (int level = 0; level < 2; ++level)
+            for (const shade_kat::Span& s : sp) {
+                kernels::ShadeParams p = s.p;
+                if (!kernels::texLevel(tex.data(), level, p.tex)) return printf("texLevel failed\n"), 2;
+                shade_kat::texLook(p.tex);
+                if (!shade_kat::cloudsLook(p.tex, clouds.data(), level, shadows != 0)) return printf("cloudLevel failed\n"), 2;
+                int16_t r[400], g[400], b[400];
+                kernels::TexRay x[400];
+                kernels::shadeSpanC(p, s.u0, s.du, s.n, r, g, b, x);
+                cc = shade_kat::hashRays(x, s.n, shade_kat::hash(r, g, b, s.n, cc));
+                kernels::shadeSpan(p, s.u0, s.du, s.n, r, g, b, x);
+                ca = shade_kat::hashRays(x, s.n, shade_kat::hash(r, g, b, s.n, ca));
+            }
+    printf("kat clouds: C %08x, assembly %08x, expected %08x\n", cc, ca, shade_kat::kExpectedClouds);
     return hc == shade_kat::kExpected && ha == shade_kat::kExpected && tc == shade_kat::kExpectedTex &&
-                   ta == shade_kat::kExpectedTex
+                   ta == shade_kat::kExpectedTex && cc == shade_kat::kExpectedClouds && ca == shade_kat::kExpectedClouds
                ? 0
                : 1;
 }
@@ -521,12 +545,48 @@ void texLook(kernels::TexParams& tp, uint32_t flags, bool odd) {
     }
 }
 
-int checkShadeTex(int spans, const char* earthPath) {
+// The clouds as globe.cpp sets them up (earthLevel), or (odd) anything near: map on the texture's
+// level (the far level 1 with level 0, past a random edge or never), shadows or not.
+void cloudLook(kernels::TexParams& tp, const uint8_t* map, int level, bool shadows, bool odd) {
+    const uint8_t *c0 = nullptr, *c1 = nullptr;
+    int n0 = 0, n1 = 0;
+    int32_t fb0 = 0, fb1 = 0;
+    if (!kernels::cloudLevel(map, 0, c0, n0, fb0) || !kernels::cloudLevel(map, 1, c1, n1, fb1)) return;
+    tp.cloud = level ? c1 : c0;
+    tp.cloudFaceBytes = level ? fb1 : fb0;
+    tp.cloudRowBytes = (level ? n1 : n0) + 2;
+    tp.cloudFar = nullptr;
+    if (!level && (rnd() & 7)) tp.cloudFar = c1, tp.cloudFarFaceBytes = fb1, tp.cloudFarRowBytes = n1 + 2;
+    const int fk = (int)(rnd() & 3);  // the far rays: a few, many, none, any
+    tp.cloudFarK = fk == 0 ? 0.05f : fk == 1 ? frand(0, 0.01f) : fk == 2 ? INFINITY : frand(-1, 100);
+    tp.cloudTab = kernels::cloudTable();
+    tp.cloudGain = (rnd() & 1) ? 1.0f : frand(0.3f, 1.0f);
+    tp.flags |= kernels::kTexClouds | (shadows ? kernels::kTexShadows : 0u);
+    if (odd) {
+        tp.cloudGain = frand(-0.5f, 1.5f), tp.cloudLift = frand(-0.3f, 0.3f);
+        tp.cloudDiffuseMin = frand(-1, 2), tp.cloudDiffuseMax = frand(-1, 3), tp.cloudDiffuseSd = frand(0.05f, 2);
+        tp.cloudSunsetW = frand(-3, 12);
+        tp.cloudDay = {frand(-1, 2), frand(-1, 2), frand(-1, 2)};
+        tp.cloudSunset = {frand(-1, 2), frand(-1, 2), frand(-1, 2)};
+        tp.cloudNight = {frand(-1, 2), frand(-1, 2), frand(-1, 2)};
+        tp.cloudLightsThrough = frand(-1, 2);
+        tp.cloudHeight = frand(-0.01f, 0.05f), tp.cloudShadowMax = frand(-0.01f, 0.05f);
+        tp.cloudShadow = frand(-1, 2), tp.cloudEmboss = frand(-6, 6);
+    }
+}
+
+int checkShadeTex(int spans, const char* earthPath, const char* cloudsPath) {
     std::vector<std::vector<uint8_t>> tex = {synth_earth::make(1), synth_earth::make(2), synth_earth::make(3, true),
                                              synth_earth::make(4, true)};
     std::vector<uint8_t> real = readFile(earthPath);
     if (earthPath && real.empty()) return printf("can't read %s\n", earthPath), 2;
     if (!real.empty()) tex.push_back(std::move(real));
+    // The clouds: synth_clouds.h's (plausible and wild) on the synthetic textures, the real map
+    // (CLOUDS_BIN) on the real texture; none a quarter of the time.
+    const std::vector<uint8_t> synthC[2] = {synth_clouds::make(1), synth_clouds::make(2, true)};
+    const std::vector<uint8_t> realC = readFile(cloudsPath);
+    if (cloudsPath && realC.empty()) return printf("can't read %s\n", cloudsPath), 2;
+    long withClouds = 0, withShadows = 0;
     constexpr int kMax = 1280 / 2 + 2, G = 8;
     static int16_t ref[3][kMax + 2 * G], got[3][kMax + 2 * G];
     static kernels::TexRay refX[kMax + 2 * G], gotX[kMax + 2 * G];
@@ -539,9 +599,17 @@ int checkShadeTex(int spans, const char* earthPath) {
         kernels::ShadeParams p = randomParams(odd, u0, du, n);
         // The real file most of the time when there is one: it is what the device draws.
         const int t = tex.size() > 4 && (rnd() & 1) ? 4 : (int)(rnd() % 4);
-        if (!kernels::texLevel(tex[t].data(), (int)(rnd() & 1), p.tex)) return printf("texLevel failed\n"), 2;
+        const int level = (int)(rnd() & 1);
+        if (!kernels::texLevel(tex[t].data(), level, p.tex)) return printf("texLevel failed\n"), 2;
         texLook(p.tex, rnd() & 7, odd);
         if ((rnd() & 3) == 0) p.tex.flags = 7;
+        const uint8_t* cm = t == 4 ? (realC.empty() ? nullptr : realC.data()) : synthC[rnd() & 1].data();
+        if (cm && (rnd() & 3)) {
+            const bool shadows = (rnd() & 1) != 0;
+            cloudLook(p.tex, cm, level, shadows, odd);
+            withClouds += p.tex.cloud != nullptr;
+            withShadows += p.tex.cloud != nullptr && shadows;
+        }
         ++perTex[t];
         const int off = range(0, 3);
         for (int c = 0; c < 3; ++c)
@@ -580,9 +648,10 @@ int checkShadeTex(int spans, const char* earthPath) {
             ++badSpans, bad += d;
         }
     }
-    printf("shadetex: %d spans (textures %ld %ld %ld %ld %ld; %ld with TexRay), %ld rays (%ld not plain space): %ld spans, "
-           "%ld values differ\n",
-           spans, perTex[0], perTex[1], perTex[2], perTex[3], perTex[4], withRays, rays, earth, badSpans, bad);
+    printf("shadetex: %d spans (textures %ld %ld %ld %ld %ld; %ld with TexRay; %ld with clouds, %ld of them with shadows), "
+           "%ld rays (%ld not plain space): %ld spans, %ld values differ\n",
+           spans, perTex[0], perTex[1], perTex[2], perTex[3], perTex[4], withRays, withClouds, withShadows, rays, earth,
+           badSpans, bad);
     return badSpans == 0 ? 0 : 1;
 }
 
@@ -713,6 +782,8 @@ struct FrameCase {
     int turn = 0;  // Frame::turn: 1 the Tab5's pages (720 x 1280, the screen turned)
     const uint8_t* earth = nullptr;  // Style::earth
     float detailPx = -1;             // Style::earthDetailPx (-1 its default)
+    const uint8_t* clouds = nullptr; // Style::clouds
+    bool shadows = false;            // Style::cloudShadows
 };
 
 std::vector<uint16_t> renderOnce(const Scene& sc, const FrameCase& fc, bool pie, uint32_t* hashOut) {
@@ -725,6 +796,8 @@ std::vector<uint16_t> renderOnce(const Scene& sc, const FrameCase& fc, bool pie,
     st.shadeStep = fc.step;
     st.earth = fc.earth;
     if (fc.detailPx >= 0) st.earthDetailPx = fc.detailPx;
+    st.clouds = fc.clouds;
+    st.cloudShadows = fc.shadows;
     kernels::usePie = pie;
     if (fc.bands) {
         // As the Tab5 draws it: 48-row bands, each core its own scratch (from a heap that gives
@@ -753,13 +826,16 @@ std::vector<uint16_t> renderOnce(const Scene& sc, const FrameCase& fc, bool pie,
 
 std::unique_ptr<astro::Satellite> iss() { return astro::Satellite::fromCsv(kIss); }
 
-int checkFrames(const char* earthPath) {
+int checkFrames(const char* earthPath, const char* cloudsPath) {
     auto sat = iss();
     if (!sat) return printf("no satellite\n"), 2;
     const double jd0 = astro::jdFromUnix(1795795470.0);
     static const std::vector<uint8_t> synth = synth_earth::make(1);
     static const std::vector<uint8_t> real = readFile(earthPath);
     if (earthPath && real.empty()) return printf("can't read %s\n", earthPath), 2;
+    static const std::vector<uint8_t> synthC = synth_clouds::make(1);
+    static const std::vector<uint8_t> realC = readFile(cloudsPath);
+    if (cloudsPath && realC.empty()) return printf("can't read %s\n", cloudsPath), 2;
     std::vector<FrameCase> cases = {
         {"satellite 1280x720", ViewMode::Satellite, 1, 0, 0, 0, 0, 1280, 720, 1280, 0, true, true},
         {"satellite unswapped", ViewMode::Satellite, 1, 0, 0, 0, 0, 1280, 720, 1280, 0, false, false},
@@ -823,6 +899,31 @@ int checkFrames(const char* earthPath) {
             cases.push_back(fc);
         }
     }
+    // The clouds (after every frame without them, whose hashes are as they were before the clouds):
+    // synth_clouds.h's over the synthetic texture, the real map over the real one when both are
+    // given; every other plain case, both views and levels (zoom 3 and 12 on level 1, the far rays on
+    // level 1 with level 0), the detail's cases, without and with the shadows.
+    const size_t before = cases.size();
+    for (int shadows = 0; shadows < 2; ++shadows) {
+        for (size_t i = shadows; i < plain; i += 2) {
+            FrameCase fc = cases[i];
+            fc.earth = synth.data(), fc.clouds = synthC.data(), fc.shadows = shadows != 0;
+            cases.push_back(fc);
+            if (!real.empty() && !realC.empty()) {
+                fc.earth = real.data(), fc.clouds = realC.data();
+                cases.push_back(fc);
+            }
+        }
+        for (FrameCase fc : detail) {
+            fc.earth = synth.data(), fc.clouds = synthC.data(), fc.shadows = shadows != 0;
+            cases.push_back(fc);
+            if (!real.empty() && !realC.empty()) {
+                fc.earth = real.data(), fc.clouds = realC.data();
+                cases.push_back(fc);
+            }
+        }
+    }
+    printf("frames: %zu without clouds, %zu with\n", before, cases.size() - before);
     int bad = 0, frames = 0;
     long pixels = 0;
     for (const FrameCase& fc : cases) {
@@ -835,8 +936,9 @@ int checkFrames(const char* earthPath) {
         for (size_t i = 0; i < c.size(); ++i) diff += c[i] != p[i];
         ++frames;
         pixels += (long)fc.w * fc.h;
-        printf("frame %-28s %-5s %4dx%-4d C %08x PIE %08x: %ld differ\n", fc.name,
-               !fc.earth ? "flat" : fc.earth == synth.data() ? "synth" : "earth", fc.w, fc.h, hc, hp, diff);
+        printf("frame %-28s %-5s%-8s %4dx%-4d C %08x PIE %08x: %ld differ\n", fc.name,
+               !fc.earth ? "flat" : fc.earth == synth.data() ? "synth" : "earth",
+               !fc.clouds ? "" : fc.shadows ? "+shadow" : "+clouds", fc.w, fc.h, hc, hp, diff);
         if (diff) ++bad;
     }
     printf("frames: %d frames, %ld pixels: %d differ\n", frames, pixels, bad);
@@ -924,12 +1026,13 @@ int main(int argc, char** argv) {
     if (!strcmp(what, "lerp")) return checkLerp();
     if (!strcmp(what, "rows4")) return checkRows4(argc > 3 ? atoi(argv[3]) : 20000);
     if (!strcmp(what, "shade")) return checkShade(argc > 3 ? atoi(argv[3]) : 20000);
-    if (!strcmp(what, "shadetex")) return checkShadeTex(argc > 3 ? atoi(argv[3]) : 20000, argc > 4 ? argv[4] : nullptr);
+    if (!strcmp(what, "shadetex"))
+        return checkShadeTex(argc > 3 ? atoi(argv[3]) : 20000, argc > 4 ? argv[4] : nullptr, argc > 5 ? argv[5] : nullptr);
     if (!strcmp(what, "fill")) return checkFill();
     if (!strcmp(what, "kat")) return checkKat();
     if (!strcmp(what, "detail")) return checkDetail(argc > 3 ? atoi(argv[3]) : 20000, argc > 4 ? argv[4] : nullptr);
     if (!strcmp(what, "line")) return checkLine(argc > 3 ? atoi(argv[3]) : 200000);
-    if (!strcmp(what, "frames")) return checkFrames(argc > 2 ? argv[2] : nullptr);
+    if (!strcmp(what, "frames")) return checkFrames(argc > 2 ? argv[2] : nullptr, argc > 3 ? argv[3] : nullptr);
     if (!strcmp(what, "bench") && argc > 4) return bench(argv[2], atoi(argv[3]), atoi(argv[4]) != 0);
     printf("check rows|lerp|shade|shadetex|detail|fill|line|kat|frames [seed] | check bench WHAT REPS PIE\n");
     return 2;

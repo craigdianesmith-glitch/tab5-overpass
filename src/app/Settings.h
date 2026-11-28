@@ -28,6 +28,9 @@ struct Settings {
     // The sky's Bortle class, 1 (darkest) to 9 (inner city): the naked-eye limit passes are
     // judged against (docs/DECISIONS.md). Set by hand until the light-pollution map is in.
     uint8_t bortle;
+
+    // Live clouds over the globe (docs/CLOUDS.md): fetched and drawn, or neither. On by default.
+    bool clouds;
 };
 
 Settings loadSettings();
@@ -35,3 +38,4 @@ void saveLocation(double lat, double lon, double altM, const String &label);
 void saveWifi(const String &ssid, const String &pass);
 void saveBrightness(uint8_t pct);
 void saveBortle(uint8_t bortle);
+void saveClouds(bool on);

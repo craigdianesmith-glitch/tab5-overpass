@@ -714,12 +714,41 @@ globe_shade_fpu:
 .equ T_m32, 504
 .equ T_c255, 508
 
+// The clouds (ShadeTexK's cface ... cpad).
+.equ T_cface, 512
+.equ T_cdelta, 536
+.equ T_cface1, 560
+.equ T_cstride, 584
+.equ T_cstride1, 588
+.equ T_ctab, 592
+.equ T_cfar, 596
+.equ T_ckcO, 600
+.equ T_clift, 604
+.equ T_cdiff, 608
+.equ T_cdiffA, 612
+.equ T_cdiffB, 616
+.equ T_cwarm, 620
+.equ T_cgain, 624
+.equ T_cthru, 628
+.equ T_cday, 632
+.equ T_ctint, 644
+.equ T_cnight, 656
+.equ T_cH, 668
+.equ T_cM, 672
+.equ T_cshadow, 676
+.equ T_cemb, 680
+.equ T_clo, 684
+.equ T_chi, 688
+.equ T_csdHi, 692
+.equ T_cAB, 696
+
 // TexRay (globe_kernels.h): iu 0, iv 2, g 4, m 6, face 7; 8 bytes.
 .equ TR_SIZE, 8
 
 .equ TEX_RELIEF, 1
 .equ TEX_LIGHTS, 2
 .equ TEX_GLINT, 4
+.equ CLOUD_MIN32, 160   // kCloudMin32: below it, no cloud
 
 .equ TS_RA, 0
 .equ TS_S, 4          // s0-s11
@@ -728,6 +757,166 @@ globe_shade_fpu:
 .equ TS_RSTEP, 108    // s11's step a pair: 16, or 0 (no TexRay wanted: s11 at TS_RAYS)
 .equ TS_RAYS, 112     // a pair of TexRay written and never read
 .equ TS_SIZE, 128
+// The cloud kernels' frame goes on: each ray's sd, far flag, P (shadows), and the sample towards
+// the Sun's opacity and cloudiness (shadows), ray 0's first.
+.equ TS_SD, 128
+.equ TS_FAR, 136
+.equ TS_P, 144
+.equ TS_AS, 168
+.equ TS_VS, 176
+.equ TS_SIZEC, 192
+
+// A cloud level's value at (iu, iv) (32nds of a texel), one axis after the other as cloudBilinear
+// (globe_kernels.cpp): base the face's first texel, stride its rows' bytes. Out: iu, 32 times the
+// value rounded down. All six registers are used up.
+.macro CLOUDLERP iu, iv, base, stride, fu, fv
+    andi        \fu, \iu, 31
+    andi        \fv, \iv, 31
+    srli        \iu, \iu, 5
+    srli        \iv, \iv, 5
+    mul         \iv, \iv, \stride
+    add         \base, \base, \iu
+    add         \base, \base, \iv           // (i0, j0)
+    lbu         \iu, 0(\base)
+    lbu         \iv, 1(\base)
+    add         \base, \base, \stride       // (i0, j0 + 1)
+    sub         \iv, \iv, \iu
+    mul         \iv, \iv, \fu
+    slli        \iu, \iu, 5
+    lbu         \stride, 1(\base)
+    lbu         \base, 0(\base)
+    add         \iu, \iu, \iv               // top
+    sub         \stride, \stride, \base
+    mul         \stride, \stride, \fu
+    slli        \base, \base, 5
+    add         \base, \base, \stride       // bottom
+    sub         \base, \base, \iu
+    mul         \base, \base, \fv
+    slli        \iu, \iu, 5
+    add         \iu, \iu, \base
+    srai        \iu, \iu, 5
+.endm
+
+// The clouds' relief (with the shadows): cb (fa7) times clamp(1 - emb (vs - v), lo, hi), vs the
+// sample towards the Sun's cloudiness (TS_VS), v the ray's (t4). Scratch: t5 ft5 ft7 ft11 fa3.
+.macro CLOUDRELIEF off
+    lw          t5, TS_VS+2*\off(sp)
+    flw         ft5, T_cemb(a0)
+    sub         t5, t5, t4                  // the step towards the Sun
+    flw         ft11, T_clo(a0)
+    fcvt.s.w    ft7, t5
+    flw         fa3, T_chi(a0)
+    fnmsub.s    ft7, ft7, ft5, fs0          // 1 - emb (vs - v)
+    fmax.s      ft7, ft7, ft11
+    fmin.s      ft7, ft7, fa3
+    fmul.s      fa7, fa7, ft7               // cb, its relief
+.endm
+
+// The clouds' sample towards the Sun for ray off (docs/CLOUDS.md 6.2; shadeTexK's): where the
+// cloud that shades the ground point would be, P + (sun - P sd) off (off H / sd, or M with the Sun
+// low), its face and place as the texture fetch's, on level 1 for a far ray; its cloudiness (32
+// times) to TS_VS and its opacity to TS_AS (0: none there, or no sample when the cloud tops are
+// unlit, kc's t <= 0). From the frame's sd, P and far flag. Scratch: t0-t5 s5 s6; fa0-fa7 ft1 ft5
+// ft7 ft11.
+.macro SHADOWSAMPLE off
+    flw         fa0, TS_SD+2*\off(sp)       // sd
+    flw         fa1, T_ckcO(a0)
+    flw         fa2, K_invTw(a0)
+    sw          zero, TS_AS+2*\off(sp)      // no shadow, unless
+    fmadd.s     fa1, fa0, fa2, fa1
+    flt.s       t0, fs1, fa1
+    beqz        t0, .Lss9\@                 // the tops unlit: no sample
+    flw         fa2, T_cM(a0)
+    flw         fa3, T_cH(a0)
+    flw         fa5, TS_P+6*\off(sp)        // P
+    flw         fa6, TS_P+6*\off+4(sp)
+    fmul.s      fa4, fa2, fa0               // M sd
+    flw         fa7, TS_P+6*\off+8(sp)
+    flw         ft1, K_sun(a0)
+    flw         ft5, K_sun+4(a0)
+    fle.s       t0, fa3, fa4                // H <= M sd: the offset H / sd, else M
+    flw         ft7, K_sun+8(a0)
+    fnmsub.s    ft1, fa5, fa0, ft1          // sun - P sd
+    fnmsub.s    ft5, fa6, fa0, ft5
+    fnmsub.s    ft7, fa7, fa0, ft7
+    beqz        t0, .Lss1\@
+    fdiv.s      fa2, fa3, fa0
+.Lss1\@:
+    fmadd.s     fa5, ft1, fa2, fa5          // Q = P + (sun - P sd) off
+    fmadd.s     fa6, ft5, fa2, fa6
+    fmadd.s     fa7, ft7, fa2, fa7
+    fsgnjx.s    ft1, fa5, fa5               // |Q|
+    fsgnjx.s    ft5, fa6, fa6
+    fsgnjx.s    ft7, fa7, fa7
+    fmax.s      ft11, ft1, ft5
+    fmax.s      ft11, ft11, ft7
+    fdiv.s      ft11, fs0, ft11             // r
+    // Its face (TFACE's tests): a, b into fa0 fa1, 4 g into t1.
+    fle.s       t0, ft5, ft1
+    fle.s       t1, ft7, ft1
+    and         t0, t0, t1
+    bnez        t0, .Lssx\@
+    fle.s       t0, ft7, ft5
+    bnez        t0, .Lssy\@
+    fle.s       t0, fs1, fa7                // z: a = x, b = y
+    fmv.s       fa0, fa5
+    fmv.s       fa1, fa6
+    li          t1, 16
+    j           .Lssf\@
+.Lssx\@:
+    fle.s       t0, fs1, fa5                // x: a = y, b = z
+    fmv.s       fa0, fa6
+    fmv.s       fa1, fa7
+    li          t1, 0
+    j           .Lssf\@
+.Lssy\@:
+    fle.s       t0, fs1, fa6                // y: a = x, b = z
+    fmv.s       fa0, fa5
+    fmv.s       fa1, fa7
+    li          t1, 8
+.Lssf\@:
+    xori        t0, t0, 1
+    slli        t0, t0, 2
+    add         t1, t1, t0
+    flw         fa2, T_kw0(a0)
+    flw         fa3, T_kw1(a0)
+    flw         fa4, T_koff(a0)
+    fmul.s      fa0, fa0, ft11              // a / m
+    fmul.s      fa1, fa1, ft11
+    lw          t0, TS_FAR+2*\off(sp)
+    add         t1, t1, a0
+    fmul.s      ft1, fa0, fa0
+    fmul.s      ft5, fa1, fa1
+    lw          t4, T_cface(t1)
+    lw          t5, T_cstride(a0)
+    fmadd.s     ft1, fa3, ft1, fa2
+    fmadd.s     ft5, fa3, ft5, fa2
+    fmadd.s     ft1, fa0, ft1, fa4
+    fmadd.s     ft5, fa1, ft5, fa4
+    fcvt.w.s    t2, ft1, rtz                // su
+    fcvt.w.s    t3, ft5, rtz                // sv
+    beqz        t0, .Lss2\@                 // far: level 1
+    addi        t2, t2, 48
+    addi        t3, t3, 48
+    srli        t2, t2, 2
+    srli        t3, t3, 2
+    lw          t4, T_cface1(t1)
+    lw          t5, T_cstride1(a0)
+.Lss2\@:
+    CLOUDLERP   t2, t3, t4, t5, s5, s6
+    sw          t2, TS_VS+2*\off(sp)
+    li          t1, CLOUD_MIN32
+    blt         t2, t1, .Lss9\@             // no cloud there
+    srli        t1, t2, 2
+    lw          t3, T_ctab(a0)
+    andi        t1, t1, -8
+    add         t1, t1, t3
+    flw         ft1, 0(t1)
+    flw         ft5, T_cgain(a0)
+    fmul.s      ft1, ft1, ft5               // its opacity
+    fsw         ft1, TS_AS+2*\off(sp)
+.Lss9\@:
+.endm
 
 // The face under P and the position on it (EARTH_TEXTURE.md 4.1): fb the face's first texel, ta
 // tb the Sun's slope terms Sa - a sd and Sb - b sd, fx fy the face coordinates a / m, b / m. ax ay
@@ -782,9 +971,15 @@ globe_shade_fpu:
 // fb the face's first texel, foot the footprint's flag; k bright lit keep ta tb gp (the
 // terminator, brightness, the limb's light and keep, the Sun's slope terms, the glint before the
 // land). Scratch: t0-t5 s5 s6 and iu iv fb; fa0-fa7 ft1 ft5 ft7 ft11 fs5 fs6 fs11.
-.macro TEXTAIL iu, iv, fb, foot, k, bright, lit, keep, ta, tb, gp, off
+// clouds: the clouds over the ground (shadeTexK's); shadows: with their shadows and relief. Their
+// registers, from the texture's place on: t4 the cloudiness (32 times; 0 for none), fa6 the opacity
+// A, fa7 the brightness (then cb), ft1 1 - A; after the cloud's blend fa6 the lights' share left.
+.macro TEXTAIL iu, iv, fb, foot, k, bright, lit, keep, ta, tb, gp, off, clouds=0, shadows=0
     sh          \iu, 4*\off(s11)            // TexRay: the place
     sh          \iv, 4*\off+2(s11)
+.if \shadows
+    SHADOWSAMPLE \off
+.endif
     // The texels' place, the weights (5 bits: w00 + w01 + w10 + w11 = 32).
     andi        t0, \iu, 31                 // fu
     andi        t1, \iv, 31                 // fv
@@ -898,6 +1093,57 @@ globe_shade_fpu:
     fmadd.s     fa4, fa7, fs11, fa4
     fmadd.s     fa4, ft1, ft5, fa4          // L, 32nds
 .Lxw\@:
+.if \clouds
+    // The cloudiness under the ray: the texture's place and weights on the cloud level that has its
+    // N (a texel's cloud byte at its texture word's address / 4 + cdelta[f]); a far ray's from level
+    // 1 (out of line).
+    lbu         t4, 4*\off+7(s11)           // 4 f
+    lw          \iu, TS_FAR+2*\off(sp)
+    add         t4, t4, a0
+    bnez        \iu, .Lxcf\@               // a far ray
+    lw          t5, T_cdelta(t4)
+    srli        s5, \fb, 2
+    srli        s6, \iv, 2
+    add         s5, s5, t5
+    add         s6, s6, t5
+    lbu         t4, 0(s5)
+    lbu         t5, 1(s5)
+    lbu         s5, 0(s6)
+    lbu         s6, 1(s6)
+    mul         t4, t4, t3
+    mul         t5, t5, t0
+    mul         s5, s5, t1
+    mul         s6, s6, t2
+    add         t4, t4, t5
+    add         s5, s5, s6
+    add         t4, t4, s5                  // 32 times the cloudiness
+.Lxcv\@:
+    // Its opacity A (times the gain) and brightness from the table; none below CLOUD_MIN32.
+    li          t5, CLOUD_MIN32
+    blt         t4, t5, .Lxc0\@
+    srli        t5, t4, 2
+    lw          s5, T_ctab(a0)
+    andi        t5, t5, -8
+    add         t5, t5, s5
+    flw         fa6, 0(t5)
+    flw         ft5, T_cgain(a0)
+    flw         fa7, 4(t5)                  // its brightness
+    fmul.s      fa6, fa6, ft5               // A
+    fsub.s      ft1, fs0, fa6               // 1 - A
+    j           .Lxc1\@
+.Lxc0\@:
+    li          t4, 0                       // no cloud
+    fmv.s       ft1, fs0                    // 1 - A with none
+.Lxc1\@:
+.if \shadows
+    // The ground in the shadow of the cloud towards the Sun: br (1 - shadow As (1 - A)).
+    flw         ft5, TS_AS+2*\off(sp)
+    flw         ft7, T_cshadow(a0)
+    fmul.s      ft5, ft7, ft5
+    fnmsub.s    ft5, ft5, ft1, fs0
+    fmul.s      fa3, fa3, ft5
+.endif
+.endif
     // Day, night or between.
     fadd.s      fa3, fa3, fa3               // br 2
     fle.s       \iu, fs0, \k
@@ -906,6 +1152,23 @@ globe_shade_fpu:
     fmul.s      fa1, fa1, fa3
     fmul.s      fa2, fa2, fa3
     j           .Lxc\@
+.if \clouds
+.Lxcf\@:
+    // A far ray's cloudiness: level 1's place (iu + 48) >> 2 from the TexRay's, one axis after the
+    // other. \iv is the texture's next row again afterwards.
+    lw          t5, T_cface1(t4)
+    lhu         s5, 4*\off(s11)
+    lhu         s6, 4*\off+2(s11)
+    lw          \iu, T_cstride1(a0)
+    addi        s5, s5, 48
+    addi        s6, s6, 48
+    srli        s5, s5, 2
+    srli        s6, s6, 2
+    CLOUDLERP   s5, s6, t5, \iu, t4, \iv
+    mv          t4, s5
+    add         \iv, \fb, s1
+    j           .Lxcv\@
+.endif
 .Lxn\@:
     flw         ft5, T_dN32(a0)
     flw         ft7, T_dN32+4(a0)
@@ -953,6 +1216,114 @@ globe_shade_fpu:
     fmadd.s     fa1, ft11, ft5, fa1
     fmadd.s     fa2, fs5, ft5, fa2
 .Lxg\@:
+.if \clouds
+    // The cloud over the ground (and the glint): its light kc (the terminator lifted), cb (dimmer with
+    // the Sun low; with the shadows, its relief), the sunset's warmth; then col + (cc - col) A.
+    beqz        t4, .Lxk\@
+    flw         fs5, TS_SD+2*\off(sp)       // sd
+    flw         fs6, T_csdHi(a0)
+    fle.s       \iu, fs6, fs5
+    beqz        \iu, .Lxks\@
+    // The Sun high on the cloud (sd from csdHi up): the formula's values there in fewer steps,
+    // cb = cAB TB and the day colour.
+    flw         ft7, T_cAB(a0)
+    fmul.s      fa7, ft7, fa7               // cb
+.if \shadows
+    CLOUDRELIEF \off
+.endif
+    flw         ft5, T_cday(a0)
+    flw         ft7, T_cday+4(a0)
+    flw         ft11, T_cday+8(a0)
+    fmsub.s     ft5, fa7, ft5, fa0          // cb day - col
+    fmsub.s     ft7, fa7, ft7, fa1
+    fmsub.s     ft11, fa7, ft11, fa2
+    j           .Lxkd\@
+.Lxks\@:
+    flw         fs6, T_ckcO(a0)
+    flw         fs11, K_invTw(a0)
+    flw         ft5, T_clift(a0)
+    flw         ft7, T_cdiff(a0)
+    fmadd.s     fs6, fs5, fs11, fs6         // kc: sd invTw + ckcO
+    flt.s       \iu, fs1, fs6
+    beqz        \iu, .Lxkn\@               // not above 0: kc 0, the night colour (in the formula below)
+    fadd.s      fs5, fs5, ft5               // sd + lift
+    flw         ft11, T_cdiffA(a0)
+    flw         fa3, K_mtwo(a0)
+    fmax.s      fs6, fs6, fs1
+    fmax.s      fs5, fs5, fs1               // sdl
+    flw         fa4, K_three(a0)
+    fmin.s      fs6, fs6, fs0               // t
+    fmul.s      ft7, fs5, ft7               // sdl / 0.45
+    fmadd.s     fa4, fa3, fs6, fa4          // 3 - 2t
+    flw         fa3, T_cdiffB(a0)
+    fmin.s      ft7, ft7, fs0
+    fmul.s      fs6, fs6, fs6               // t^2
+    flw         fs11, T_cwarm(a0)
+    fmadd.s     ft7, ft11, ft7, fa3         // 0.52 + 0.48 min(sdl / 0.45, 1)
+    fmul.s      fs6, fs6, fa4               // kc
+    fnmsub.s    fs11, fs11, fs5, fs0        // 1 - 5 sdl
+    fmul.s      fa7, ft7, fa7               // cb
+    fmax.s      fs11, fs11, fs1             // warm
+.if \shadows
+    CLOUDRELIEF \off
+.endif
+    // Its day colour X = day + warm tint.
+    flw         ft5, T_cday(a0)
+    flw         ft7, T_cday+4(a0)
+    flw         ft11, T_cday+8(a0)
+    flt.s       \iu, fs1, fs11
+    beqz        \iu, .Lxka\@
+    flw         fs5, T_ctint(a0)
+    flw         fa3, T_ctint+4(a0)
+    flw         fa4, T_ctint+8(a0)
+    fmadd.s     ft5, fs11, fs5, ft5
+    fmadd.s     ft7, fs11, fa3, ft7
+    fmadd.s     ft11, fs11, fa4, ft11
+.Lxka\@:
+    fle.s       \iu, fs0, fs6
+    beqz        \iu, .Lxkb\@
+    fmsub.s     ft5, fa7, ft5, fa0          // lit (kc 1): cb X - col
+    fmsub.s     ft7, fa7, ft7, fa1
+    fmsub.s     ft11, fa7, ft11, fa2
+    j           .Lxkd\@
+.Lxkb\@:
+    flw         fs5, T_cnight(a0)
+    flw         fa3, T_cnight+4(a0)
+    flw         fa4, T_cnight+8(a0)
+    flt.s       \iu, fs1, fs6
+    bnez        \iu, .Lxkc\@
+.Lxkm\@:
+    fsub.s      ft5, fs5, fa0               // unlit (kc 0): night - col
+    fsub.s      ft7, fa3, fa1
+    fsub.s      ft11, fa4, fa2
+    j           .Lxkd\@
+.Lxkc\@:
+    fmsub.s     ft5, fa7, ft5, fs5          // between: (cb X - night) kc + night - col
+    fmsub.s     ft7, fa7, ft7, fa3
+    fmsub.s     ft11, fa7, ft11, fa4
+    fmadd.s     ft5, ft5, fs6, fs5
+    fmadd.s     ft7, ft7, fs6, fa3
+    fmadd.s     ft11, ft11, fs6, fa4
+    fsub.s      ft5, ft5, fa0
+    fsub.s      ft7, ft7, fa1
+    fsub.s      ft11, ft11, fa2
+.Lxkd\@:
+    fmadd.s     fa0, ft5, fa6, fa0          // col + (cc - col) A
+    fmadd.s     fa1, ft7, fa6, fa1
+    fmadd.s     fa2, ft11, fa6, fa2
+    flw         ft5, T_cthru(a0)
+    fmul.s      fa5, fa5, ft1               // the texture's share: what the cloud leaves of it
+    fnmsub.s    fa6, ft5, fa6, fs0          // the lights' share: 1 - 0.65 A
+    j           .Lxke\@
+.Lxkn\@:
+    flw         fs5, T_cnight(a0)
+    flw         fa3, T_cnight+4(a0)
+    flw         fa4, T_cnight+8(a0)
+    j           .Lxkm\@
+.Lxk\@:
+    fmv.s       fa6, fs0                    // no cloud: the lights whole
+.Lxke\@:
+.endif
     // The lights: not in full day; their codes blended as integers, then squared.
     andi        \iu, s0, TEX_LIGHTS
     beqz        \iu, .Lxq\@
@@ -980,6 +1351,9 @@ globe_shade_fpu:
     fmul.s      ft5, ft5, ft5
     flw         fs11, T_lc+8(a0)
     fmul.s      ft5, ft5, ft11              // lg
+.if \clouds
+    fmul.s      ft5, ft5, fa6               // through the cloud
+.endif
     flw         ft7, T_lcm(a0)
     flw         ft11, T_lcm+4(a0)
     fnmsub.s    fs5, fs5, fa0, ft7          // lcm - lc col
@@ -1033,12 +1407,19 @@ globe_shade_fpu:
     sb          t4, 4*\off+6(s11)
 .endm
 
+// The kernel, as a macro: name, and whether it draws the clouds (clouds) and their shadows and
+// relief (shadows). Its labels are each expansion's own (\@).
+.macro SHADETEX name, clouds, shadows
     .align  2
-    .global globe_shade_tex_fpu
-    .type   globe_shade_tex_fpu, @function
-globe_shade_tex_fpu:
-    blez    a1, .Ltret
+    .global \name
+    .type   \name, @function
+\name:
+    blez    a1, .Ltret\@
+.if \clouds
+    addi    sp, sp, -TS_SIZEC
+.else
     addi    sp, sp, -TS_SIZE
+.endif
     sw      ra, TS_RA(sp)
     sw      s0, TS_S+0(sp)
     sw      s1, TS_S+4(sp)
@@ -1081,7 +1462,7 @@ globe_shade_tex_fpu:
 1:
     sw      t0, TS_RSTEP(sp)
 
-.Ltpair:
+.Ltpair\@:
     flw         fs3, K_u0(a0)
     flw         fs4, K_du(a0)
     flw         fs5, K_eA(a0)
@@ -1155,9 +1536,9 @@ globe_shade_tex_fpu:
     fmul.s      fs4, fs4, fs6
 1:
     and         t1, t0, t2
-    beqz        t1, .Ltnotboth
+    beqz        t1, .Ltnotboth\@
 
-.Ltearth:
+.Ltearth\@:
     // --- Both on the Earth. The distance, the surface point P = E - d tn, the limb's edge.
     fsqrt.s     fa0, ft1
     fsqrt.s     fa1, ft7
@@ -1183,6 +1564,21 @@ globe_shade_tex_fpu:
     fnmsub.s    ft10, ft10, fa1, fa3
     fnmsub.s    ft5, ft5, fa0, fa4
     fnmsub.s    ft11, ft11, fa1, fa4
+.if \clouds
+    // The far rays, whose clouds come from level 1 (their spacing on the ground past cfar's):
+    // tn^2 > cfar (1 - edge), a flag for each ray's tail.
+    flw         fa7, T_cfar(a0)
+    fsub.s      fa2, fs0, ft1               // 1 - edge
+    fsub.s      fa3, fs0, ft7
+    fmul.s      fa5, fa0, fa0               // tn^2
+    fmul.s      fa6, fa1, fa1
+    fmul.s      fa2, fa2, fa7
+    fmul.s      fa3, fa3, fa7
+    flt.s       t1, fa2, fa5
+    flt.s       t2, fa3, fa6
+    sw          t1, TS_FAR(sp)
+    sw          t2, TS_FAR+4(sp)
+.endif
     // The face's scale 1 / max|P| (its divide runs under the dot products).
     fsgnjx.s    fa0, ft3, ft3
     fsgnjx.s    fa3, ft9, ft9
@@ -1218,6 +1614,19 @@ globe_shade_tex_fpu:
     fmadd.s     fs11, ft11, fa6, fs11
     flt.s       s3, fa7, fs10
     flt.s       s4, fa7, fs11
+.if \clouds
+    // The cloud kernels: each ray's sd (and P, for the shadows) kept for its tail.
+    fsw         ft0, TS_SD(sp)
+    fsw         ft6, TS_SD+4(sp)
+.if \shadows
+    fsw         ft3, TS_P(sp)
+    fsw         ft4, TS_P+4(sp)
+    fsw         ft5, TS_P+8(sp)
+    fsw         ft9, TS_P+12(sp)
+    fsw         ft10, TS_P+16(sp)
+    fsw         ft11, TS_P+20(sp)
+.endif
+.endif
     // The faces: s7 s8, TA TB in fs7 fs8 and fs9 fs10, the face coordinates fa6 fa7 and fa0 fa1.
     TFACE       ft3, ft4, ft5, fa0, fa1, fa2, ft2, ft0, s7, fs7, fs8, fa6, fa7, 0
     TFACE       ft9, ft10, ft11, fa3, fa4, fa5, ft8, ft6, s8, fs9, fs10, fa0, fa1, TR_SIZE
@@ -1253,12 +1662,12 @@ globe_shade_tex_fpu:
     flt.s       t1, fa2, fa0
     flt.s       t2, fa2, fa1
     or          t3, t1, t2
-    bnez        t3, .Ltglint
-    j           .Ltgdone
+    bnez        t3, .Ltglint\@
+    j           .Ltgdone\@
 3:
     fmv.s       fs3, fs1
     fmv.s       fs4, fs1
-.Ltgdone:
+.Ltgdone\@:
     // The terminator k1 = smooth(sd invTw + twO); the limb's k2 = smooth(sd s2 + o2).
     flw         fa0, K_invTw(a0)
     flw         fa1, K_twO(a0)
@@ -1324,18 +1733,18 @@ globe_shade_tex_fpu:
     fmul.s      ft0, fa4, ft1               // keep
     fmul.s      ft6, fa5, ft7
     // --- Each ray's texels and colour.
-    TEXTAIL     a5, a6, s7, s3, ft2, ft3, ft4, ft0, fs7, fs8, fs3, 0
-    TEXTAIL     a7, t6, s8, s4, ft8, ft9, ft10, ft6, fs9, fs10, fs4, 2
-    bnez        ra, .Ltfix
+    TEXTAIL     a5, a6, s7, s3, ft2, ft3, ft4, ft0, fs7, fs8, fs3, 0, \clouds, \shadows
+    TEXTAIL     a7, t6, s8, s4, ft8, ft9, ft10, ft6, fs9, fs10, fs4, 2, \clouds, \shadows
+    bnez        ra, .Ltfix\@
 
-.Ltnext:
+.Ltnext\@:
     lw          t0, TS_RSTEP(sp)
     addi        a2, a2, 4
     addi        a3, a3, 4
     addi        a4, a4, 4
     add         s11, s11, t0
     addi        a1, a1, -1
-    bnez        a1, .Ltpair
+    bnez        a1, .Ltpair\@
 
     lw      ra, TS_RA(sp)
     lw      s0, TS_S+0(sp)
@@ -1362,12 +1771,16 @@ globe_shade_tex_fpu:
     flw     fs9, TS_FS+36(sp)
     flw     fs10, TS_FS+40(sp)
     flw     fs11, TS_FS+44(sp)
+.if \clouds
+    addi    sp, sp, TS_SIZEC
+.else
     addi    sp, sp, TS_SIZE
-.Ltret:
+.endif
+.Ltret\@:
     ret
 
     // --- Out of line.
-.Ltglint:
+.Ltglint\@:
     // rs^16 max(sd, 0) for the rays above the glint's threshold (t1, t2).
     fmax.s      fa5, ft0, fs1
     fmax.s      fa6, ft6, fs1
@@ -1382,11 +1795,11 @@ globe_shade_tex_fpu:
     beqz        t1, 7f
     fmul.s      fs3, fa3, fa5
 7:
-    beqz        t2, .Ltgdone
+    beqz        t2, .Ltgdone\@
     fmul.s      fs4, fa4, fa6
-    j           .Ltgdone
+    j           .Ltgdone\@
 
-.Ltfix:
+.Ltfix\@:
     // A mixed pair: the glow ray's output (ray ra - 1) over the Earth's copy, and its TexRay none.
     addi        t0, ra, -1
     slli        t1, t0, 3
@@ -1405,11 +1818,11 @@ globe_shade_tex_fpu:
     add         t1, a4, t0
     sh          t2, 0(t1)
     li          ra, 0
-    j           .Ltnext
+    j           .Ltnext\@
 
-.Ltnotboth:
+.Ltnotboth\@:
     or          t1, t0, t2
-    bnez        t1, .Ltmixed
+    bnez        t1, .Ltmixed\@
     GLOW        ft0, ft1, ft2, ft3, ft4, ft5, a5, a6, a7
     GLOW        ft6, ft7, ft8, ft9, ft10, ft11, t3, t4, t5
     sh          a5, 0(a2)
@@ -1423,10 +1836,10 @@ globe_shade_tex_fpu:
     sw          t2, 4(s11)
     sw          zero, TR_SIZE(s11)
     sw          t2, TR_SIZE+4(s11)
-    j           .Ltnext
+    j           .Ltnext\@
 
-.Ltmixed:
-    bnez        t0, .Ltmixed1
+.Ltmixed\@:
+    bnez        t0, .Ltmixed1\@
     // Ray 0 off the Earth, ray 1 on it.
     GLOW        ft0, ft1, ft2, ft3, ft4, ft5, t3, t4, t5
     sh          t3, TS_GLOW(sp)
@@ -1441,8 +1854,8 @@ globe_shade_tex_fpu:
     fmv.s       fs3, fs4
     fmv.s       fs5, fs6
     li          ra, 1
-    j           .Ltearth
-.Ltmixed1:
+    j           .Ltearth\@
+.Ltmixed1\@:
     // Ray 0 on, ray 1 off.
     GLOW        ft6, ft7, ft8, ft9, ft10, ft11, t3, t4, t5
     sh          t3, TS_GLOW(sp)
@@ -1457,9 +1870,14 @@ globe_shade_tex_fpu:
     fmv.s       fs4, fs3
     fmv.s       fs6, fs5
     li          ra, 2
-    j           .Ltearth
+    j           .Ltearth\@
 
-    .size   globe_shade_tex_fpu, .-globe_shade_tex_fpu
+    .size   \name, .-\name
+.endm
+
+SHADETEX globe_shade_tex_fpu, 0, 0
+SHADETEX globe_shade_texc_fpu, 1, 0
+SHADETEX globe_shade_texs_fpu, 1, 1
 
 
 // ---------------------------------------------------------------------------------------------

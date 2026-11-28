@@ -143,6 +143,22 @@ struct Style {
     // as before 28 Nov 2026). Grids of S = 2 have none. 2: about +10 ms a daytime frame on the Tab5
     // by the model (4, every texel the rays miss: about +19 ms; DECISIONS.md, 28 Nov 2026).
     float earthDetailPx = 2.0f;
+
+    // Live clouds over the Earth texture (docs/CLOUDS.md 6): a cloud map in clouds.bin's layout
+    // (lib/clouds': its 64-byte header, then levels 0 and 1, as the device's CloudData keeps it),
+    // drawn over the texture only, when the map's levels fit the texture's (level 0 the texture's N,
+    // level 1 a quarter of it). nullptr: no clouds, the picture bit for bit as without. The map must
+    // not change while a frame is drawn (CloudData's never do: a new one comes as a new pointer).
+    const uint8_t* clouds = nullptr;
+    // One more sample of the clouds a ray, towards the Sun: the ground in their shadows, and their
+    // relief - cloud decks with texture at a low Sun (CLOUDS.md 6.2). Costs more: off by default.
+    bool cloudShadows = false;
+    // The clouds' opacity times this, 0..1 (the stale fade, CLOUDS.md 8: an old map shown fainter).
+    float cloudOpacity = 1.0f;
+    // With the texture on level 0, a ray's clouds come from the map's level 1 once the rays are this
+    // many level-0 cloud texels apart on the ground where it lands (along the view: towards the limb and
+    // the horizon), where level 0's would alias into stairs (CLOUDS.md 6.3).
+    float cloudFarTexels = 1.5f;
 };
 
 // --- The camera ------------------------------------------------------------------------
@@ -221,6 +237,7 @@ struct RenderInfo {
     float focalPx = 0, discRadiusPx = 0;
     int blockSize = 1;                 // the Earth's ray spacing this frame
     int earthLevel = -1;               // the texture's level drawn (-1: the flat colours)
+    bool clouds = false;               // Style::clouds drawn over it (a map that fits, the texture on)
     uint32_t usEarth = 0, usStars = 0, usLines = 0, usTotal = 0;
     uint32_t earthSamples = 0, segments = 0;
 };
