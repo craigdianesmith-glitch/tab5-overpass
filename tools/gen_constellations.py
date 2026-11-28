@@ -49,6 +49,13 @@ def cache_dir():
     return d
 
 
+def ascii_name(name):
+    """The name in plain ASCII ("Bootes" for "Bo\u00f6tes"): the device's Font0 has no accented
+    letters, and drew the UTF-8 bytes as two junk glyphs."""
+    import unicodedata
+    return unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
+
+
 def load(src_dir, name):
     path = os.path.join(src_dir or cache_dir(), name)
     if not os.path.exists(path):
@@ -110,7 +117,7 @@ def main():
                     segs.append((a, b))
         p = nf["properties"]
         lon, lat = nf["geometry"]["coordinates"]
-        cons.append((nf["id"], p["name"], lon % 360.0, lat, int(p.get("rank", 3)), first, len(segs) - first))
+        cons.append((nf["id"], ascii_name(p["name"]), lon % 360.0, lat, int(p.get("rank", 3)), first, len(segs) - first))
 
     if len(verts) > 65535:
         sys.exit("too many vertices for uint16 indices")

@@ -1098,7 +1098,12 @@ void redraw() {
             g->vanishKey[k] = "";
         }
     }
+    // Into the canvas (no pages yet, or none to be had): clipped to the dome's square as the page's
+    // sprite is, or a zoomed track runs over the title - and stays there, as the canvas is copied
+    // into the pages (seen on the Tab5, 28 Nov 2026).
+    if (!page) g_dc->setClipRect(DOME_X, DOME_Y, DOME_W, DOME_H);
     drawDome();
+    if (!page) g_dc->clearClipRect();
     const uint32_t t2 = micros();
     if (page) {
         // The panel into the same page: the sprite's clip opened from the dome's square to it.
