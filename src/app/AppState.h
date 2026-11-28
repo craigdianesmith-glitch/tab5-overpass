@@ -76,6 +76,12 @@ void setClouds(bool on);
 bool namesOn();
 void setNames(bool on);
 
+// The pass alerts' settings (the Alerts page), and their brightness filter.
+AlertPrefs alertPrefs();
+void setAlertPrefs(const AlertPrefs &a);
+float maxMagnitude();
+void setMaxMagnitude(float mag);
+
 // The network the net task joins and rejoins; ssid empty for none.
 void credentials(String &ssid, String &pass);
 void setCredentials(const String &ssid, const String &pass);

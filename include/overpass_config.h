@@ -21,6 +21,22 @@ constexpr float DEFAULT_MAX_MAGNITUDE = 3.0f;
 
 constexpr uint8_t DEFAULT_BRIGHTNESS_PCT = 80;
 
+// Pass alerts (DESIGN.md 8): 5 minutes before and at rise (alerts::kLead5 | alerts::kLeadRise),
+// half volume, quiet from 23:00 until 07:00 local time.
+constexpr uint8_t DEFAULT_ALERT_LEADS = 2 | 8;
+constexpr uint8_t DEFAULT_ALERT_VOLUME_PCT = 50;
+constexpr uint8_t DEFAULT_QUIET_FROM_H = 23;
+constexpr uint8_t DEFAULT_QUIET_UNTIL_H = 7;
+
+// The favourites: always in the pass table's highlights and always alerted, however faint:
+// the ISS, Tiangong (CSS Tianhe), Hubble.
+constexpr uint32_t FAVOURITE_NORADS[] = {25544, 48274, 20580};
+inline bool isFavouriteSatellite(uint32_t norad) {
+    for (uint32_t f : FAVOURITE_NORADS)
+        if (f == norad) return true;
+    return false;
+}
+
 // The sky until the user says (or the light-pollution map is in): Bortle 5, suburban.
 constexpr uint8_t DEFAULT_BORTLE = 5;
 // A satellite's standard magnitude when none is known: typical of CelesTrak's visual group
