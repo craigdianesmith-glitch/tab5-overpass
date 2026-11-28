@@ -348,6 +348,29 @@ void drew(int x0, int y0, int x1, int y1) {
     if (x1 > x0 && y1 > y0) g_boxes.push_back({x0, y0, x1, y1});
 }
 
+// A segment cut to the dome's square, a wide line's half width inside it (Liang-Barsky); false if
+// none of it is inside.
+bool clipToSquare(float &x0, float &y0, float &x1, float &y1) {
+    const float l = DOME_X + 1.5f, t = DOME_Y + 1.5f, r = DOME_X + DOME_W - 1.5f, b = DOME_Y + DOME_H - 1.5f;
+    const float dx = x1 - x0, dy = y1 - y0;
+    float u0 = 0, u1 = 1;
+    const float p[4] = {-dx, dx, -dy, dy}, q[4] = {x0 - l, r - x0, y0 - t, b - y0};
+    for (int k = 0; k < 4; ++k) {
+        if (p[k] == 0) {
+            if (q[k] < 0) return false;
+            continue;
+        }
+        const float u = q[k] / p[k];
+        if (p[k] < 0) u0 = std::max(u0, u);
+        else u1 = std::min(u1, u);
+        if (u0 > u1) return false;
+    }
+    const float ax = x0 + u0 * dx, ay = y0 + u0 * dy;
+    x1 = x0 + u1 * dx, y1 = y0 + u1 * dy;
+    x0 = ax, y0 = ay;
+    return true;
+}
+
 // gap: from the point to the label's near edge (more round a ring).
 void placeLabel(const char *text, int x, int y, uint16_t colour, int size = 2, int gap = 10) {
     auto &c = *g_dc;
@@ -658,8 +681,13 @@ void drawStatic() {
                           by1 = (int)std::max(py, qy) + 3;
                 if (!gap && inSquare(bx0, by0, bx1, by1) && !culled(bx0, by0, bx1, by1)) {
                     drew(bx0, by0, bx1 + 1, by1 + 1);
-                    if (style == 2) c.drawWideLine(px, py, qx, qy, 2.0f, theme::WHITE);
-                    else c.drawLine((int)px, (int)py, (int)qx, (int)qy, style == 1 ? theme::GREY : theme::DIM);
+                    // Cut to the square first: zoomed, an end can lie far outside it, and M5GFX's
+                    // wide line on a turned page sprite drew past the clip (the Tab5, 28 Nov 2026).
+                    float sx0 = px, sy0 = py, sx1 = qx, sy1 = qy;
+                    if (clipToSquare(sx0, sy0, sx1, sy1)) {
+                        if (style == 2) c.drawWideLine(sx0, sy0, sx1, sy1, 2.0f, theme::WHITE);
+                        else c.drawLine((int)sx0, (int)sy0, (int)sx1, (int)sy1, style == 1 ? theme::GREY : theme::DIM);
+                    }
                 }
                 px = qx;
                 py = qy;
