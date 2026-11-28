@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <esp_heap_caps.h>
 #include <esp_partition.h>
+#include <mbedtls/sha256.h>
 
 #include <cstring>
 
@@ -13,6 +14,7 @@ namespace {
 // the file's total bytes (u32) at 28.
 constexpr uint32_t kMagic = 0x4550564fu;
 constexpr uint16_t kVersion = 1;
+constexpr size_t kHeaderBytes = 8192;  // the levels start here
 
 const uint8_t *g_bytes = nullptr;
 size_t g_size = 0;
@@ -80,6 +82,20 @@ bool makeCopy() {
         return false;
     }
     memcpy(g_copy, g_bytes, g_size);
+    // The levels' SHA-256 (header byte 96, tools/gen_earth.py) checked on the copy: a write of the
+    // partition cut short leaves a header that passes begin()'s checks over old or erased texels.
+    uint8_t want[32], got[32];
+    memcpy(want, g_copy + 96, 32);
+    mbedtls_sha256(g_copy + kHeaderBytes, g_size - kHeaderBytes, got, 0);
+    if (memcmp(want, got, 32) != 0) {
+        Serial.println("[earth] the texture's checksum is wrong (a write cut short?): the flat colours instead");
+        heap_caps_free(g_copy);
+        g_copy = nullptr;
+        g_bytes = nullptr;  // not read in place either
+        g_size = 0;
+        g_problem = "the earth texture's checksum is wrong: write it again (tools/flash_earth.sh)";
+        return false;
+    }
     const uint32_t us = micros() - t0;
     Serial.printf("[earth] copied into the PSRAM in %u ms (%.1f MB/s) at %p\n", (unsigned)(us / 1000),
                   us ? g_size / (double)us : 0.0, g_copy);

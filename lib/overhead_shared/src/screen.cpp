@@ -1196,7 +1196,9 @@ void dumpToSerial() {
 
 
 // --- Page mode (Overpass) ------------------------------------------------------------------------
-bool pagesAvailable() { return g_pageCount >= 2 && g_ppaOk; }
+// Not once the PPA has been given up: the CPU fallback pushes through M5GFX, which writes page 0
+// only, so the canvas's flushes would no longer reach the other pages.
+bool pagesAvailable() { return g_pageCount >= 2 && g_ppaOk && !g_ppaStuck; }
 
 namespace {
 // Until page i, no longer shown, is free: two vsyncs after it was flipped away (50 ms at most).
@@ -1297,7 +1299,9 @@ ppa_srm_rotation_angle_t g_pageRotationAngle = PPA_SRM_ROTATION_ANGLE_0;
 }  // namespace
 
 M5Canvas *pageCanvas(uint16_t *page) {
-    g_pageCanvas.setColorDepth(lgfx::color_depth_t::rgb565_nonswapped);  // before the buffer: no allocation
+    // The depth set once, before there is a buffer: on a sprite that has one (the last page),
+    // setColorDepth() deletes it and creates a new 1.8 MB sprite, every frame.
+    if (!g_pageCanvas.getBuffer()) g_pageCanvas.setColorDepth(lgfx::color_depth_t::rgb565_nonswapped);
     g_pageCanvas.setBuffer(page, g_panelW, CANVAS_W);
     uint16_t *base;
     int xs, ys;
@@ -1306,6 +1310,19 @@ M5Canvas *pageCanvas(uint16_t *page) {
         g_pageRotation = -1;
         g_pageRotationAngle = g_angle;
         uint16_t *probe = base + 5 * xs + 9 * ys;
+        // Each rotation tried puts its pixel somewhere near a corner of the page: the four
+        // corners (16 x 16) are kept and put back, so no stray dot is left in a page.
+        constexpr int K = 16;
+        static uint16_t corners[4][K][K];
+        const int W = g_panelW, H = CANVAS_W;
+        uint16_t *pg = page;
+        auto corner = [&](int c, int y, int x) -> uint16_t & {
+            const int cx = (c & 1) ? W - K + x : x, cy = (c & 2) ? H - K + y : y;
+            return pg[(size_t)cy * W + cx];
+        };
+        for (int c = 0; c < 4; ++c)
+            for (int y = 0; y < K; ++y)
+                for (int x = 0; x < K; ++x) corners[c][y][x] = corner(c, y, x);
         const uint16_t keep = *probe;
         for (int r = 0; r < 4 && g_pageRotation < 0; ++r) {
             g_pageCanvas.setRotation(r);
@@ -1313,6 +1330,9 @@ M5Canvas *pageCanvas(uint16_t *page) {
             if (*probe == 0xF81F) g_pageRotation = r;
             *probe = keep;
         }
+        for (int c = 0; c < 4; ++c)
+            for (int y = 0; y < K; ++y)
+                for (int x = 0; x < K; ++x) corner(c, y, x) = corners[c][y][x];
         Serial.printf("[screen] page sprite rotation %d\n", g_pageRotation);
     }
     if (g_pageRotation < 0) return nullptr;

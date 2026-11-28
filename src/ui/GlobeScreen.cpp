@@ -584,7 +584,9 @@ GlobeAction globeLoop() {
     }
 
     // Live: once a second; sped up: as fast as it draws.
-    if (g_redraw || g_speed > 0 || now - g_lastDrawMs >= 1000) {
+    // Also at once when something else wrote into the pages (the Tab5 turned over: the canvas
+    // was flushed into every page, the one shown too).
+    if (g_redraw || g_speed > 0 || now - g_lastDrawMs >= 1000 || screen::pageWrites() != g_pageWritesSeen) {
         g_redraw = false;
         drawFrame(quick);
     }

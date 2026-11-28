@@ -303,14 +303,21 @@ void serialCommands() {
             if (g_screen == Screen::DOME) skyDomeLeave();
             const auto table = AppState::passes();
             const double now = astro::jdFromUnix((double)time(nullptr));
+            bool opened = false;
             if (table) {
                 for (const auto &r : table->rows) {
                     if (!r.nakedEye || r.losJd < now) continue;
                     if (c == 'E' && r.visibleEnds != (uint8_t)astro::Pass::End::Shadow) continue;
                     if (c == 'F' && !(r.shadowOutJd > 0 && fabs(r.visStartJd - r.shadowOutJd) * 86400.0 < 2.0)) continue;
                     openDome(r.norad, r.aosJd);
+                    opened = true;
                     break;
                 }
+            }
+            // None to show: home, rather than a screen left after its leave() (a frozen globe).
+            if (!opened) {
+                Serial.println("[dev] no such pass in the table");
+                goHome();
             }
         }
         if (c == 'I') {
@@ -472,6 +479,7 @@ void loop() {
     // Live clouds fetch while the globe is in use, and write their flash cache only while it isn't;
     // neither with Settings' switch off.
     clouddata::setGlobeOnScreen(g_screen == Screen::VIEW);
+    clouddata::setHoldWrites(g_screen == Screen::VIEW || g_screen == Screen::DOME);
     clouddata::setEnabled(AppState::cloudsOn());
 
     switch (g_screen) {

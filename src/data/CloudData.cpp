@@ -40,6 +40,13 @@ constexpr int kSectorsAPass = 8;  // the cache written a few sectors a pass of t
 std::atomic<const uint8_t *> g_map{nullptr};
 std::atomic<uint32_t> g_version{0};
 std::atomic<bool> g_onScreen{false};
+// Flash writes stall the screen's pages (and vsyncs: the DPI ISR isn't cache-safe): held off
+// while a page-flipping screen is up, the globe or the sky dome.
+std::atomic<bool> g_holdWrites{false};
+// After a failed cache write, the next try waits (a bad sector would otherwise be erased again
+// every pass).
+uint32_t g_cacheFailMs = 0;
+constexpr uint32_t kCacheRetryMs = 3UL * 3600UL * 1000UL;
 std::atomic<bool> g_enabled{true};
 uint8_t *g_buf[2] = {nullptr, nullptr};
 int g_front = -1;
@@ -283,14 +290,19 @@ void check(clouds::Ask ask) {
 // pass. Sector 0 (the header) is erased first and written last, so a write cut short leaves
 // no cache rather than a bad one.
 void cacheStep() {
-    if (!g_part || g_onScreen.load()) return;
+    if (!g_part || g_holdWrites.load()) return;
+    if (g_cacheFailMs && millis() - g_cacheFailMs < kCacheRetryMs) return;
     const uint8_t *m = g_map.load();
     if (!m) return;
     const uint32_t frame = clouds::mapFrame(m);
     if (g_writeSector < 0) {
         if (frame == g_cachedFrame) return;
         if (g_cachedFrame && frame < g_cachedFrame + kCacheEverySeconds) return;
-        if (esp_partition_erase_range(g_part, 0, kSector) != ESP_OK) return;
+        if (esp_partition_erase_range(g_part, 0, kSector) != ESP_OK) {
+            Serial.println("[clouds] the cache erase failed: trying again in 3 h");
+            g_cacheFailMs = millis() | 1;
+            return;
+        }
         g_cachedFrame = 0;
         g_writeSector = 1;
         g_writeVersion = g_version.load();
@@ -301,13 +313,14 @@ void cacheStep() {
         return;
     }
     for (int k = 0; k < kSectorsAPass && g_writeSector < kSectors; ++k) {
-        if (g_onScreen.load()) return;  // carries on once the globe is closed
+        if (g_holdWrites.load()) return;  // carries on once the globe or the dome is closed
         const size_t off = (size_t)g_writeSector * kSector;
         const size_t len = clouds::kMapBytes - off < kSector ? clouds::kMapBytes - off : kSector;
         if (esp_partition_erase_range(g_part, off, kSector) != ESP_OK ||
             esp_partition_write(g_part, off, m + off, len) != ESP_OK) {
-            Serial.println("[clouds] the cache write failed");
+            Serial.println("[clouds] the cache write failed: trying again in 3 h");
             g_writeSector = -1;
+            g_cacheFailMs = millis() | 1;
             return;
         }
         ++g_writeSector;
@@ -315,9 +328,11 @@ void cacheStep() {
     if (g_writeSector < kSectors) return;
     g_writeSector = -1;
     if (esp_partition_write(g_part, 0, m, kSector) != ESP_OK) {
-        Serial.println("[clouds] the cache write failed");
+        Serial.println("[clouds] the cache write failed: trying again in 3 h");
+        g_cacheFailMs = millis() | 1;
         return;
     }
+    g_cacheFailMs = 0;
     g_cachedFrame = frame;
     char ft[24];
     Serial.printf("[clouds] cached frame %s in the flash (%u ms)\n", frameText(frame, ft, sizeof ft),
@@ -389,6 +404,7 @@ const char *sourceName() {
 uint32_t version() { return g_version.load(); }
 
 void setGlobeOnScreen(bool on) { g_onScreen.store(on); }
+void setHoldWrites(bool hold) { g_holdWrites.store(hold); }
 
 void setEnabled(bool on) { g_enabled.store(on); }
 

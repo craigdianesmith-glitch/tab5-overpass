@@ -976,7 +976,8 @@ SkyDomeAction skyDomeLoop() {
     // Redrawn as the time moves: about ten times a second while playing (the panel's clock
     // shows seconds).
     const bool due = g->playing && now - g->lastDrawMs >= 100 && fabs(g->simJd - g->drawnJd) * 86400 >= 0.5;
-    if (changed || due) redraw();
+    // A flush into the pages (the Tab5 turned over) wiped the dome from the page shown: at once.
+    if (changed || due || screen::pageWrites() != g_pageWritesSeen) redraw();
     return SkyDomeAction::NONE;
 }
 

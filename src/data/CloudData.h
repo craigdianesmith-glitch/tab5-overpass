@@ -36,9 +36,11 @@ const char *sourceName();
 // Bumped at each swap, for whoever caches work done with the old map.
 uint32_t version();
 
-// The UI loop, every pass: whether the globe is on screen (the fetch schedule and the cache
-// write both depend on it).
+// The UI loop, every pass: whether the globe is on screen (the fetch schedule depends on it).
 void setGlobeOnScreen(bool on);
+// Whether a page-flipping screen (the globe, the sky dome) is up: the flash cache isn't written
+// meanwhile, as an erase stalls the screen.
+void setHoldWrites(bool hold);
 // The UI loop, every pass: Settings' live clouds switch. Off: no fetches and no cache writes at all;
 // the map held stays (it is shown again as soon as the switch is on).
 void setEnabled(bool on);
