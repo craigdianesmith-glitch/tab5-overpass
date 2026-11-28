@@ -245,7 +245,13 @@ struct ShadeTexK {
     float cday[3], ctint[3], cnight[3];  // 158: the colours times full scale; the tint as day (sunset - 1)
     float cH, cM, cshadow, cemb, clo, chi;  // 167: the shadows (kTexShadows) and the relief's factor's range
     float csdHi, cAB;               // 173: from this sd up the Sun is high on the clouds; cdiffA + cdiffB
-    float cpad;                     // 175
+    // The night (EARTH_TEXTURE.md 6.3): the lights' curve ql (lin + lin1 ql).
+    float lin, lin1;                // 175
+    // The clouds' light (CloudLight): its place sd clsc + cloff, at or below 0 the night, at or past
+    // clN (its N) the Sun high, between them entry (int) place.
+    const float* clight;            // 177
+    float clsc, cloff, clN;         // 178
+    float cpad;                     // 181
 };
 static_assert(sizeof(void*) != 4 ||
                   (offsetof(ShadeTexK, face) == 87 * 4 && offsetof(ShadeTexK, rowBytes) == 93 * 4 &&
@@ -260,13 +266,16 @@ static_assert(sizeof(void*) != 4 ||
                    offsetof(ShadeTexK, cthru) == 157 * 4 && offsetof(ShadeTexK, cday) == 158 * 4 &&
                    offsetof(ShadeTexK, ctint) == 161 * 4 && offsetof(ShadeTexK, cnight) == 164 * 4 &&
                    offsetof(ShadeTexK, cH) == 167 * 4 && offsetof(ShadeTexK, csdHi) == 173 * 4 &&
-                   sizeof(ShadeTexK) == 176 * 4),
+                   offsetof(ShadeTexK, lin) == 175 * 4 && offsetof(ShadeTexK, clight) == 177 * 4 &&
+                   offsetof(ShadeTexK, clsc) == 178 * 4 && sizeof(ShadeTexK) == 182 * 4),
               "ShadeTexK as globe_kernels_fpu.S reads it");
 static_assert(sizeof(TexRay) == 8 && offsetof(TexRay, iv) == 2 && offsetof(TexRay, g) == 4 && offsetof(TexRay, m) == 6 &&
                   offsetof(TexRay, face) == 7,
               "TexRay as globe_kernels_fpu.S writes it");
 
 namespace {
+void cloudConsts(const ShadeParams& p, ShadeTexK& T);
+
 void makeTexK(const ShadeParams& p, float u0, float du, ShadeTexK& T) {
     makeK(p, u0, du, T.k);
     const TexParams& x = p.tex;
@@ -282,20 +291,33 @@ void makeTexK(const ShadeParams& p, float u0, float du, ShadeTexK& T) {
     const float nm[3] = {x.nightMul.r, x.nightMul.g, x.nightMul.b};
     const float lc[3] = {x.lightColour.r, x.lightColour.g, x.lightColour.b};
     const float gc[3] = {x.glintColour.r, x.glintColour.g, x.glintColour.b};
+    const float no[3] = {x.nightOcean.r, x.nightOcean.g, x.nightOcean.b};
+    const float nl[3] = {x.nightLand.r, x.nightLand.g, x.nightLand.b};
+    // The night (EARTH_TEXTURE.md 6.3): the texture's own night colours in place of the flat ones;
+    // the atmosphere's light at the rim and past it fainter at night (the day's sum kept at 1); the
+    // footprint's lift a share of the flat colours' (by day its x1.07 marks it).
+    const float footLift = std::fmin(std::fmax(x.footLift, 0.0f), 1.0f);
     for (int c = 0; c < 3; ++c) {
+        T.k.nO[c] = no[c] * full[c];
+        T.k.dN[c] = nl[c] * full[c] - T.k.nO[c];
         T.dN32[c] = T.k.dN[c] * (1.0f / 32);
         T.nm[c] = nm[c] * 2.0f;  // the colour's 32nds of a step to 64ths
         T.lc[c] = lc[c], T.lcm[c] = lc[c] * full[c];
         T.gc[c] = gc[c] * full[c];
+        T.k.foot[c] = T.k.foot[c] * footLift;
     }
+    T.k.c022 = x.rimNight, T.k.c078 = 1.0f - x.rimNight;
+    T.k.c018 = x.glowNight, T.k.c082 = 1.0f - x.glowNight;
+    T.lin = x.lightsLin, T.lin1 = 1.0f - x.lightsLin;
     T.qs = 1.0f / (255.0f * 32.0f), T.gain = x.lightGain, T.glintMin = x.glintMin;
     // The ray's d.sun, for the glint, from the row's: d = A + R u - F u^2.
     T.gAs = fma_(p.A.z, p.sun.z, fma_(p.A.y, p.sun.y, p.A.x * p.sun.x));
     T.gRs = fma_(p.right2.z, p.sun.z, fma_(p.right2.y, p.sun.y, p.right2.x * p.sun.x));
     T.gFs = fma_(p.fwd.z, p.sun.z, fma_(p.fwd.y, p.sun.y, p.fwd.x * p.sun.x));
     T.haze = x.haze, T.limbDark = x.limbDark, T.m32 = 32.0f, T.c255 = 255.0f;
-    // The clouds: no map, no clouds (and no shadows without them).
-    if (!x.cloud || !x.cloudTab) T.flags &= ~(int32_t)(kTexClouds | kTexShadows);
+    T.clight = nullptr, T.clsc = T.cloff = T.clN = 0, T.cpad = 0;
+    // The clouds: no map or no light table, no clouds (and no shadows without them).
+    if (!x.cloud || !x.cloudTab || !x.cloudLight) T.flags &= ~(int32_t)(kTexClouds | kTexShadows);
     if (!(T.flags & kTexClouds)) {
         T.flags &= ~(int32_t)kTexShadows;
         return;
@@ -312,6 +334,15 @@ void makeTexK(const ShadeParams& p, float u0, float du, ShadeTexK& T) {
     T.cstride1 = x.cloudFar ? x.cloudFarRowBytes : x.cloudRowBytes;
     T.ctab = x.cloudTab;
     T.cfar = x.cloudFar ? x.cloudFarK : INFINITY;
+    cloudConsts(p, T);
+    T.clight = x.cloudLight->e, T.clsc = x.cloudLight->scale, T.cloff = x.cloudLight->off;
+    T.clN = (float)kCloudLightN;
+}
+
+// The clouds' look in ShadeTexK (CLOUDS.md 11.1) from p's: T's terminator (T.k.twO) already made.
+void cloudConsts(const ShadeParams& p, ShadeTexK& T) {
+    const TexParams& x = p.tex;
+    const float full[3] = {31.0f * 64, 63.0f * 64, 31.0f * 64};
     T.ckcO = fma_(x.cloudLift, p.invTw, T.k.twO);
     T.clift = x.cloudLift;
     T.cdiff = 1.0f / x.cloudDiffuseSd;
@@ -339,7 +370,6 @@ void makeTexK(const ShadeParams& p, float u0, float du, ShadeTexK& T) {
     for (const auto& l : lims) hi = l[0] > 0.0f ? std::fmax(hi, l[1]) : 3.0f;
     T.csdHi = std::fmin(hi + 0.01f, 3.0f);
     T.cAB = fma_(T.cdiffA, 1.0f, T.cdiffB);
-    T.cpad = 0;
 }
 
 // A cloud level's value at (iu, iv) (32nds of a texel, as the texture fetch's), bilinear one axis
@@ -436,9 +466,11 @@ void shadeTexK(const ShadeTexK& T, float fi0, int n, int16_t* outR, int16_t* out
             const bool clouds = (T.flags & kTexClouds) != 0, shadows = (T.flags & kTexShadows) != 0;
             int32_t v32 = 0, vs32 = 0;
             float A = 0, cbr = 0, omA = K.one, As = 0, thru = K.one;
+            // The cloud's place in its light table (CloudLight): above 0 its top is lit (CLOUDS.md 11.7).
+            const float ct = fma_(sd, T.clsc, T.cloff);
             if (clouds) {
                 const bool far = T.cfar * (K.one - edge) < tn * tn;
-                if (shadows && fma_(sd, K.invTw, T.ckcO) > 0.0f) {
+                if (shadows && ct > 0.0f) {
                     // P + (sun - P sd) min(H / sd, M): the offset H tan z, or M sin z with the Sun low.
                     const float off = T.cH <= T.cM * sd ? T.cH / sd : T.cM;
                     const float qx = fma_(fma_(-P.x, sd, K.sun[0]), off, P.x);
@@ -503,40 +535,31 @@ void shadeTexK(const ShadeTexK& T, float fi0, int n, int16_t* outR, int16_t* out
                 for (int c = 0; c < 3; ++c) col[c] = fma_(T.gc[c], g, col[c]);
             }
             float mf = br2 * k;  // TexRay's share of the texture in the colour, so far
-            if (v32 >= kCloudMin32 && sd >= T.csdHi) {
-                // The cloud with the Sun high on it: the formula below's values there (kc 1, the
-                // brightness at its top, no warmth), in fewer steps.
+            // The cloud's light by its place in the light table: past its top the Sun is high on the
+            // cloud, at or below its foot the cloud's top is in the night, between them its entry
+            // (int) place.
+            if (v32 >= kCloudMin32 && ct >= T.clN) {
+                // The cloud with the Sun high on it: the formula's values there (kc 1, the brightness at
+                // its top, no warmth), in fewer steps.
                 float cb = T.cAB * cbr;
                 if (shadows) cb = cb * std::fmin(std::fmax(fma_(-(float)(vs32 - v32), T.cemb, K.one), T.clo), T.chi);
                 for (int c = 0; c < 3; ++c) col[c] = fma_(fma_(cb, T.cday[c], -col[c]), A, col[c]);
                 mf = mf * omA;
                 thru = fma_(-T.cthru, A, K.one);
-            } else if (v32 >= kCloudMin32 && !(fma_(sd, K.invTw, T.ckcO) > 0.0f)) {
-                // The cloud by night (kc's t not above 0: kc 0): the formula below's value, faint grey.
+            } else if (v32 >= kCloudMin32 && !(ct > 0.0f)) {
+                // The cloud by night (kc 0 at and below the table's foot): faint and cool.
                 for (int c = 0; c < 3; ++c) col[c] = fma_(T.cnight[c] - col[c], A, col[c]);
                 mf = mf * omA;
                 thru = fma_(-T.cthru, A, K.one);
             } else if (v32 >= kCloudMin32) {
-                // The cloud over the ground (and the glint): lit by the Sun past the ground's terminator
-                // (kc), dimmer with the Sun low, warm as it sets on it, faint by night.
-                const float sdl = std::fmax(sd + T.clift, 0.0f);
-                const float kc = smooth(sd, K.invTw, T.ckcO, K);
-                float cb = fma_(T.cdiffA, std::fmin(sdl * T.cdiff, K.one), T.cdiffB) * cbr;
+                // The cloud over the ground (and the glint) in the twilight band: lit by the Sun past the
+                // ground's terminator (kc), dimmer with the Sun low, warm as it sets on it, faint by night -
+                // all of it by sd alone, from the look's table (CloudLight): cc = cb P + N.
+                const float* e = T.clight + 8 * (int)ct;
+                float cb = cbr;
                 if (shadows)  // the relief: a side away from the Sun (its cloudiness rising that way) darker
                     cb = cb * std::fmin(std::fmax(fma_(-(float)(vs32 - v32), T.cemb, K.one), T.clo), T.chi);
-                const float warm = std::fmax(fma_(-T.cwarm, sdl, K.one), 0.0f);
-                for (int c = 0; c < 3; ++c) {
-                    float X = T.cday[c];
-                    if (warm > 0.0f) X = fma_(warm, T.ctint[c], X);
-                    float dc;
-                    if (kc >= K.one)
-                        dc = fma_(cb, X, -col[c]);
-                    else if (!(kc > 0.0f))
-                        dc = T.cnight[c] - col[c];
-                    else
-                        dc = fma_(fma_(cb, X, -T.cnight[c]), kc, T.cnight[c]) - col[c];
-                    col[c] = fma_(dc, A, col[c]);
-                }
+                for (int c = 0; c < 3; ++c) col[c] = fma_(fma_(cb, e[c], e[4 + c]) - col[c], A, col[c]);
                 mf = mf * omA;
                 thru = fma_(-T.cthru, A, K.one);
             }
@@ -544,7 +567,7 @@ void shadeTexK(const ShadeTexK& T, float fi0, int n, int16_t* outR, int16_t* out
                 const int q = t0[3] * w00 + t0[7] * w01 + t1[3] * w10 + t1[7] * w11;
                 if (q != 0) {
                     const float ql = (float)q * T.qs;
-                    float lg = (ql * ql) * fma_(-T.gain, k, T.gain);
+                    float lg = (ql * fma_(ql, T.lin1, T.lin)) * fma_(-T.gain, k, T.gain);
                     if (clouds) lg = lg * thru;  // the towns' light through the clouds
                     // Screen: col + l (full - col), so that bright towns roll off and never clip.
                     for (int c = 0; c < 3; ++c) col[c] = fma_(lg, fma_(-T.lc[c], col[c], T.lcm[c]), col[c]);
@@ -672,6 +695,69 @@ const CloudTable g_cloudTable;  // made before main(), before any core draws
 }  // namespace
 
 const float* cloudTable() { return g_cloudTable.t; }
+
+void cloudLight(const ShadeParams& p, CloudLight& out) {
+    ShadeTexK T;
+    T.k.twO = p.tw * p.invTw;  // as makeK()
+    T.k.one = 1.0f, T.k.three = 3.0f, T.k.mtwo = -2.0f;
+    cloudConsts(p, T);
+    const float key[18] = {p.invTw,  T.ckcO,     T.clift,    T.cdiff,     T.cdiffA,    T.cdiffB,
+                           T.cwarm,  T.cday[0],  T.cday[1],  T.cday[2],   T.ctint[0],  T.ctint[1],
+                           T.ctint[2], T.cnight[0], T.cnight[1], T.cnight[2], T.csdHi, 1.0f};
+    uint32_t bits[18];
+    std::memcpy(bits, key, sizeof bits);
+    if (!std::memcmp(bits, out.key, sizeof bits)) return;
+    // The band: from where kc's t is 0 (sd = -ckcO / invTw: the night below) to csdHi (the Sun high
+    // above), within [-1, 1] (and all of it for a look whose terminator runs the other way). The
+    // shading takes the night's colour at or below place 0, the high Sun's at or past N.
+    float lo = -1.0f, hi = std::fmin(T.csdHi, 1.0f);
+    if (p.invTw > 0.0f) lo = std::fmax(-T.ckcO / p.invTw, -1.0f);
+    if (!(hi - lo > 1e-3f)) lo = -1.0f, hi = 1.0f;
+    out.scale = (float)kCloudLightN / (hi - lo);
+    out.off = -lo * out.scale;
+    for (int i = 0; i < kCloudLightN; ++i) {
+        // The formula (shadeTexK's before the table) at the step's middle.
+        const float sd = lo + ((float)i + 0.5f) / out.scale;
+        const float sdl = std::fmax(sd + T.clift, 0.0f);
+        const float kc = smooth(sd, p.invTw, T.ckcO, T.k);
+        const float D = fma_(T.cdiffA, std::fmin(sdl * T.cdiff, 1.0f), T.cdiffB);
+        const float warm = std::fmax(fma_(-T.cwarm, sdl, 1.0f), 0.0f);
+        float* e = out.e + 8 * i;
+        for (int c = 0; c < 3; ++c) {
+            float X = T.cday[c];
+            if (warm > 0.0f) X = fma_(warm, T.ctint[c], X);
+            e[c] = (kc * D) * X;
+            e[4 + c] = fma_(-kc, T.cnight[c], T.cnight[c]);
+        }
+        e[3] = e[7] = 0.0f;
+    }
+    std::memcpy(out.key, bits, sizeof bits);
+}
+
+static_assert(sizeof(ShadeTexK) <= sizeof(ShadePrep::k) && sizeof(ShadeK) <= sizeof(ShadePrep::k) &&
+                  alignof(ShadeTexK) <= 8 && alignof(ShadeK) <= 8,
+              "ShadePrep holds the kernels' constants");
+
+void prepareShade(const ShadeParams& p, ShadePrep& out) {
+    out.tex = p.tex.level != nullptr;
+    if (out.tex)
+        makeTexK(p, 0.0f, 0.0f, *reinterpret_cast<ShadeTexK*>(out.k));
+    else
+        makeK(p, 0.0f, 0.0f, *reinterpret_cast<ShadeK*>(out.k));
+}
+
+namespace {
+// The row's and the span's fields of ShadeK (and ShadeTexK's gAs), as makeK() and makeTexK() make them.
+ShadeK& rowK(ShadePrep& prep, const ShadeParams& p, float u0, float du) {
+    ShadeK& K = prep.tex ? reinterpret_cast<ShadeTexK*>(prep.k)->k : *reinterpret_cast<ShadeK*>(prep.k);
+    K.u0 = u0, K.du = du, K.eA = p.eA;
+    K.lv = 1.0f + p.v2;
+    K.A[0] = p.A.x, K.A[1] = p.A.y, K.A[2] = p.A.z;
+    if (prep.tex)
+        reinterpret_cast<ShadeTexK*>(prep.k)->gAs = fma_(p.A.z, p.sun.z, fma_(p.A.y, p.sun.y, p.A.x * p.sun.x));
+    return K;
+}
+}  // namespace
 
 void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b, TexRay* rays) {
     if (p.tex.level) {
@@ -857,31 +943,27 @@ namespace kernels {
 // The assembly shades rays two at a time; an odd span's last ray is shaded as the second of
 // the pair before it (or, alone, the first of a pair) into a scratch pair. Every ray's
 // colour depends on its own index only, so this is the C's span exactly.
-void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b, TexRay* rays) {
-    if (n <= 0) return;
-    if (p.tex.level) {
-        ShadeTexK T;
-        makeTexK(p, u0, du, T);
-        if (!usePie) {
-            shadeTexK(T, 0.0f, n, r, g, b, rays);
-            return;
-        }
-        auto* const kernel = (T.flags & kTexShadows) ? globe_shade_texs_fpu
-                             : (T.flags & kTexClouds) ? globe_shade_texc_fpu
-                                                      : globe_shade_tex_fpu;
-        if (n >= 2) kernel(&T, n >> 1, r, g, b, 0.0f, rays);
-        if (n & 1) {
-            int16_t tr[2], tg[2], tb[2];
-            TexRay tx[2];
-            const int j = n >= 2 ? 1 : 0;
-            kernel(&T, 1, tr, tg, tb, (float)(n - 1 - j), rays ? tx : nullptr);
-            r[n - 1] = tr[j], g[n - 1] = tg[j], b[n - 1] = tb[j];
-            if (rays) rays[n - 1] = tx[j];
-        }
+namespace {
+void runTex(const ShadeTexK& T, int n, int16_t* r, int16_t* g, int16_t* b, TexRay* rays) {
+    if (!usePie) {
+        shadeTexK(T, 0.0f, n, r, g, b, rays);
         return;
     }
-    ShadeK K;
-    makeK(p, u0, du, K);
+    auto* const kernel = (T.flags & kTexShadows) ? globe_shade_texs_fpu
+                         : (T.flags & kTexClouds) ? globe_shade_texc_fpu
+                                                  : globe_shade_tex_fpu;
+    if (n >= 2) kernel(&T, n >> 1, r, g, b, 0.0f, rays);
+    if (n & 1) {
+        int16_t tr[2], tg[2], tb[2];
+        TexRay tx[2];
+        const int j = n >= 2 ? 1 : 0;
+        kernel(&T, 1, tr, tg, tb, (float)(n - 1 - j), rays ? tx : nullptr);
+        r[n - 1] = tr[j], g[n - 1] = tg[j], b[n - 1] = tb[j];
+        if (rays) rays[n - 1] = tx[j];
+    }
+}
+
+void runFlat(const ShadeK& K, int n, int16_t* r, int16_t* g, int16_t* b) {
     if (!usePie) {
         shadeK(K, 0.0f, n, r, g, b);
         return;
@@ -893,6 +975,30 @@ void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int1
         globe_shade_fpu(&K, 1, tr, tg, tb, (float)(n - 1 - j));
         r[n - 1] = tr[j], g[n - 1] = tg[j], b[n - 1] = tb[j];
     }
+}
+}  // namespace
+
+void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b, TexRay* rays) {
+    if (n <= 0) return;
+    if (p.tex.level) {
+        ShadeTexK T;
+        makeTexK(p, u0, du, T);
+        runTex(T, n, r, g, b, rays);
+        return;
+    }
+    ShadeK K;
+    makeK(p, u0, du, K);
+    runFlat(K, n, r, g, b);
+}
+
+void shadeRow(ShadePrep& prep, const ShadeParams& row, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b,
+              TexRay* rays) {
+    if (n <= 0) return;
+    const ShadeK& K = rowK(prep, row, u0, du);
+    if (prep.tex)
+        runTex(*reinterpret_cast<const ShadeTexK*>(prep.k), n, r, g, b, rays);
+    else
+        runFlat(K, n, r, g, b);
 }
 
 // LineSpan as globe_line_fpu reads it.
@@ -1044,6 +1150,15 @@ void expandRow565(const int32_t* r, const int32_t* g, const int32_t* b, int S, i
 #else
 void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b, TexRay* rays) {
     shadeSpanC(p, u0, du, n, r, g, b, rays);
+}
+void shadeRow(ShadePrep& prep, const ShadeParams& row, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b,
+              TexRay* rays) {
+    if (n <= 0) return;
+    const ShadeK& K = rowK(prep, row, u0, du);
+    if (prep.tex)
+        shadeTexK(*reinterpret_cast<const ShadeTexK*>(prep.k), 0.0f, n, r, g, b, rays);
+    else
+        shadeK(K, 0.0f, n, r, g, b);
 }
 void detailBlocks(const DetailArgs& a) { detailBlocksC(a); }
 void fill565(uint16_t* p, int n, uint16_t v) { fill565C(p, n, v); }

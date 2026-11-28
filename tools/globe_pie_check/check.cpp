@@ -503,7 +503,7 @@ int checkKat() {
                 kernels::ShadeParams p = s.p;
                 if (!kernels::texLevel(tex.data(), level, p.tex)) return printf("texLevel failed\n"), 2;
                 shade_kat::texLook(p.tex);
-                if (!shade_kat::cloudsLook(p.tex, clouds.data(), level, shadows != 0)) return printf("cloudLevel failed\n"), 2;
+                if (!shade_kat::cloudsLook(p, clouds.data(), level, shadows != 0)) return printf("cloudLevel failed\n"), 2;
                 int16_t r[400], g[400], b[400];
                 kernels::TexRay x[400];
                 kernels::shadeSpanC(p, s.u0, s.du, s.n, r, g, b, x);
@@ -534,7 +534,7 @@ std::vector<uint8_t> readFile(const char* path) {
 void texLook(kernels::TexParams& tp, uint32_t flags, bool odd) {
     tp.flags = flags;
     tp.reliefGain = 1, tp.darkest = 0.25f;
-    tp.nightMul = {0.06f, 0.07f, 0.09f}, tp.lightColour = {1.0f, 0.82f, 0.55f}, tp.lightGain = 0.9f;
+    tp.nightMul = {0.045f, 0.050f, 0.060f}, tp.lightColour = {1.0f, 0.82f, 0.55f}, tp.lightGain = 0.9f;
     tp.glintColour = {0.42f, 0.40f, 0.35f}, tp.glintMin = 0.6f;
     if (odd) {
         tp.reliefGain = frand(-3, 6), tp.darkest = frand(-1, 1);
@@ -542,12 +542,17 @@ void texLook(kernels::TexParams& tp, uint32_t flags, bool odd) {
         tp.lightColour = {frand(-2, 3), frand(-2, 3), frand(-2, 3)}, tp.lightGain = frand(-2, 4);
         tp.glintColour = {frand(-2, 3), frand(-2, 3), frand(-2, 3)}, tp.glintMin = frand(-1.5f, 1);
         tp.haze = frand(-1, 2), tp.limbDark = frand(-1, 2);
+        tp.nightOcean = {frand(-1, 2), frand(-1, 2), frand(-1, 2)};
+        tp.nightLand = {frand(-1, 2), frand(-1, 2), frand(-1, 2)};
+        tp.rimNight = frand(-1, 2), tp.glowNight = frand(-1, 2), tp.footLift = frand(-1, 2);
+        tp.lightsLin = frand(-1, 2);
     }
 }
 
 // The clouds as globe.cpp sets them up (earthLevel), or (odd) anything near: map on the texture's
 // level (the far level 1 with level 0, past a random edge or never), shadows or not.
-void cloudLook(kernels::TexParams& tp, const uint8_t* map, int level, bool shadows, bool odd) {
+void cloudLook(kernels::ShadeParams& p, const uint8_t* map, int level, bool shadows, bool odd) {
+    kernels::TexParams& tp = p.tex;
     const uint8_t *c0 = nullptr, *c1 = nullptr;
     int n0 = 0, n1 = 0;
     int32_t fb0 = 0, fb1 = 0;
@@ -573,6 +578,10 @@ void cloudLook(kernels::TexParams& tp, const uint8_t* map, int level, bool shado
         tp.cloudHeight = frand(-0.01f, 0.05f), tp.cloudShadowMax = frand(-0.01f, 0.05f);
         tp.cloudShadow = frand(-1, 2), tp.cloudEmboss = frand(-6, 6);
     }
+    // The clouds' light by the Sun's height, for this look (made afresh whenever it changes).
+    static kernels::CloudLight light;
+    kernels::cloudLight(p, light);
+    tp.cloudLight = &light;
 }
 
 int checkShadeTex(int spans, const char* earthPath, const char* cloudsPath) {
@@ -606,7 +615,7 @@ int checkShadeTex(int spans, const char* earthPath, const char* cloudsPath) {
         const uint8_t* cm = t == 4 ? (realC.empty() ? nullptr : realC.data()) : synthC[rnd() & 1].data();
         if (cm && (rnd() & 3)) {
             const bool shadows = (rnd() & 1) != 0;
-            cloudLook(p.tex, cm, level, shadows, odd);
+            cloudLook(p, cm, level, shadows, odd);
             withClouds += p.tex.cloud != nullptr;
             withShadows += p.tex.cloud != nullptr && shadows;
         }

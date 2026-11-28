@@ -137,6 +137,10 @@ struct Style {
     // (the 1:110m lines are crude over the imagery), across the terminator as the day colours come
     // in; at night they stay. 1: no fade.
     float coastDayAlpha = 0.2f, gridDayAlpha = 0.5f;
+    // With the texture, the footprint's outline at night goes to this share of its alpha (across the
+    // terminator, as the lines' day fade): the dark night side under a full-strength cyan ring read as
+    // a glare at the rim. 1: no fade.
+    float footprintNightAlpha = 0.5f;
     // The texture's lightness per pixel (docs/EARTH_TEXTURE.md 6.2) in the 4 x 4 blocks whose texels
     // are smaller than this many pixels on the screen (towards the limb and the horizon, where
     // rays 4 pixels apart miss them); the lighting stays per ray. 0: none (the colour per ray only,
@@ -272,9 +276,14 @@ struct EarthScratch {
     int64_t detail[9 * kDetailChunk];  // kernels::DetailBlock x kDetailChunk
 };
 // scratch: 23.7 KB of working rows, one per band drawn at once (null: a shared one, so one
-// call at a time).
+// call at a time). Bands drawn on several cores at once: prepareEarth() first, on one.
+void prepareEarth(const Scene& s, const View& v, const Frame& f, const Style* style = nullptr);
 uint32_t renderEarth(const Scene& s, const View& v, const Frame& f, int rowBegin, int rowEnd,
                      const Style* style = nullptr, EarthScratch* scratch = nullptr);
+// prepareEarth(): what the bands share - the clouds' light by the Sun's height for the style's look
+// (kernels::CloudLight, 16 KB, made again only when the look changes: in practice once) - made before
+// they start. renderEarth() makes it itself when it finds it out of date, which is only safe when one
+// band is drawn at a time; with bands on several cores, call this first (cheap when nothing changed).
 void renderOverlay(const Scene& s, const View& v, const Frame& f, RenderInfo* info = nullptr,
                    const Style* style = nullptr);
 

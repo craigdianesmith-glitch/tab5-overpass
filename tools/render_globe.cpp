@@ -155,6 +155,10 @@ const PreviewScene kScenes[] = {
     {"glasgow_night", false, 55.86, -4.25, 2026, 11, 28, 2, 0, 1},
     {"atlantic", false, 42.0, -32.0, 2026, 11, 28, 14, 0, 1},
     {"chase_scotland", true, 54.0, -9.0, 2026, 11, 28, 11, 0, 1, 2.22f},
+    // From outside at night (over France at 22:00 UTC, heading north-east over the Low Countries'
+    // lights) and at dusk (over Glasgow at 16:04 UTC, tools/globe_prof's frame).
+    {"chase_night", true, 45.5, 2.0, 2026, 11, 28, 22, 0, 1},
+    {"chase_dusk", true, 55.86, -4.25, 2026, 11, 28, 16, 4, 1},
 };
 
 void previewSun(const PreviewScene& p, double out[3]) {

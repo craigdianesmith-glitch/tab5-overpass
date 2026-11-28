@@ -243,14 +243,14 @@ v32     = bilinear cloudiness at P, 5-bit weights as the Earth's (0..8160)
 v       = v32 >> 5                                                   // 0..255
 A, TB   = OPACITY[v], BRIGHT[v]                                      // two 256-entry float tables
 -- optional: one sample towards the Sun (shadow and relief), section 6.2 --
-kc      = smooth(sd + 0.04)                                          // lit ~2 degrees past k
+kc      = smooth(sd + 0.04)                                          // lit ~2 degrees past k (0.055 since 28 Nov: 11.7)
 sdl     = max(sd + 0.04, 0)
 cb      = (0.52 + 0.48 min(sdl / 0.45, 1)) TB  [x relief]           // dimmer as the Sun gets low
 warm    = clamp(1 - 5 sdl, 0, 1)                                     // the last ~10 degrees
 dayc    = (0.97, 0.98, 1.00) cb (1 - warm + warm (1.00, 0.76, 0.58))  // a sunset tint
-cc      = (0.15, 0.165, 0.20) + (dayc - (0.15, 0.165, 0.20)) kc      // faint grey at night
+cc      = (0.15, 0.165, 0.20) + (dayc - (0.15, 0.165, 0.20)) kc      // faint grey at night ((0.048, 0.054, 0.074) since 28 Nov)
 col     = col + (cc - col) A                                         // over the ground
-lights  = lights (1 - 0.65 A)                                        // dimmed, a glow left
+lights  = lights (1 - 0.65 A)                                        // dimmed, a glow left (1 - 0.5 A since 28 Nov)
 then the lights' screen blend, the limb, the footprint: unchanged
 ```
 
@@ -486,9 +486,13 @@ with these choices, each the same in the C and the assembly:
   `csdHi` up: where kc, the brightness's ramp and the warmth have all stopped changing, with 0.01 in
   sd to spare, so far past rounding that the values are the formula's exactly) the colour is `cb =
   cAB TB` times the day colour; with the tops unlit (kc's t not above 0: kc 0) it is the night colour.
-  The known-answer hash did not change when each went in.
+  The known-answer hash did not change when each went in. Since 28 Nov both are told by the cloud's
+  place in the light table (11.7): at or past its top, and at or below its foot.
+- **Between them, the light table** (11.7): `cc = cb P + N` from the entry at sd's place.
 - **Shadows and relief** (`Style::cloudShadows`, kTexShadows; off by default: 11.4): one more sample
-  for the rays whose cloud tops are lit (kc's t > 0), at `Ps = P + (sun - P sd) off`, `off = H / sd`
+  for the rays whose cloud tops are lit (kc's t > 0; since 28 Nov the light table's place > 0, the
+  colour's own test: on the old test a boundary ray's colour read the sample of the ray before it in
+  the assembly - tools/globe_pie_check found 3 values in 3.6M rays), at `Ps = P + (sun - P sd) off`, `off = H / sd`
   while `H <= M sd`, else `M` (the offset `H tan z` capped at `M sin z` with the Sun low: the
   prototype's `min(H / sd, M / sin z)` but for the sin z there, which saves a square root), its own
   face, divide and warp, level 1 for a far ray, bilinear one axis after the other; then `br *= 1 -
@@ -547,10 +551,10 @@ are in the twilight band and take the whole formula (about 52 instructions; 19 w
 12 by night). The shadows' sample (its divide, face and warp, about 70 instructions a lit ray) is
 +4.5 to +9 ms: off by default, on with `##L` to see it.
 
-Next, not tried: the cloud's light by sd from a per-frame table (kc, the brightness and the warmth
-depend on sd alone: about 25 instructions less a twilight ray, -1.5 ms at dusk from outside; it needs
-a single place to build the table before the bands start, as Style or the frame's set-up); the
-per-pixel detail's arithmetic in PIE (EARTH_TEXTURE.md 6.2; not tried in this step: no 32 x 32
+Done since (11.7): the cloud's light by sd from a table, -1.8 ms at dusk from outside. Next, not tried:
+the opacity's gain folded into a per-look copy of the (opacity, brightness) table, with 1 - A beside
+them (three instructions a cloudy ray, the same bits; now that prepareEarth() gives it a single place to
+be made); the per-pixel detail's arithmetic in PIE (EARTH_TEXTURE.md 6.2; not tried in this step: no 32 x 32
 vector multiply, so `(g - y) m` has to be split in 16-bit halves, and the four texels' gather stays
 scalar, about 18 of its 58 instructions a pixel).
 
@@ -588,3 +592,33 @@ it), the shadows on the day side only, bands as whole frames.
 7. The PSRAM: the `PSRAM free` in the `[clouds] ... built` line with the globe open (page mode). The
    big buffers are 17.8 MB of the 32 (20.8 during a build: DECISIONS.md); what is left is the rest of
    the app's and the heap's, so the figure itself is the measurement.
+
+### 11.7 The clouds' light by the Sun's height (28 Nov 2026; kernels::CloudLight)
+Between the night (kc 0) and the Sun high on the cloud (sd >= csdHi), a cloud's colour depends on sd
+but for its brightness TB (and, with the shadows, its relief): `cc = cb P(sd) + N(sd)`, `cb = TB
+[relief]`, `P = kc D X` (kc the cloud's terminator, D its diffuse light `0.52 + 0.48 min(sdl / 0.45, 1)`,
+X the sunset's tint on the day colour), `N = (1 - kc) night`. At dusk from outside most cloudy rays are
+in that band (16,400 of 18,800 a frame) and took the whole formula, about 52 instructions; now:
+
+- **A table of P and N** (8 floats an entry: P r g b, 0, N r g b, 0) at the middle of each of 512 steps
+  across the band, from `lo` (kc's t 0: sd = -ckcO / invTw, -0.16 with the look) to `hi` (csdHi, 0.405),
+  made by cloudLight() with the formula's own single-precision operations (the same bits on the PC and
+  the P4). The ray's place `t = sd scale + off`: at or past 512 the high Sun's shortcut, at or below 0
+  the night's, between them entry (int) t, `cc = fma(cb, P, N)`, then `col + (cc - col) A` as before.
+  The decision by t replaces the csdHi and kc tests (and the shadows' sample is taken on t > 0 too).
+- **512, not 128:** nearest entries of 128 (2.2 of 255 from the formula at worst) and 256 (1.1) showed as
+  faint bands across a twilight deck from outside (chase_dusk), 512 (0.55) as smooth as the formula;
+  test_globe's cloud_light_matches_the_formula holds it under 0.6 of 255 for every brightness. Linear
+  interpolation of 128 would have cost about 14 instructions of the 26 saved.
+- **One table for all the bands, 16 KB** (globe.cpp's g_cloudLight, internal RAM): made for the look
+  (its constants' bits as the key) when it isn't, so in practice once. renderEarth() makes it when it
+  finds it out of date, safe only one band at a time; GlobeScreen calls prepareEarth() before each
+  frame's bands start (single-threaded), which makes it then.
+- **The cost:** a twilight cloudy ray 31 -> 27 instructions with the decision (the formula's ~52 before
+  the table); a night one 21 -> 16. By the model, from outside at dusk the clouds' extra 7.2 -> 5.4 ms
+  (70.7 -> 68.8 ms with the clouds, the frame's other changes of the day included).
+- **Bit for bit:** tools/globe_pie_check (shadetex: 60,000 spans, odd looks with any terminator and
+  cloud knob, so any band, the real texture and map; kat: the clouds' hash 0xef6a268c; frames), 0
+  differ under both readings of the PIE manual; mutations of the new assembly (the place, the
+  decision's two compares, the entry's index and each of its six loads, cc, the night colour, the
+  shadows' new test): DECISIONS.md, 28 Nov.

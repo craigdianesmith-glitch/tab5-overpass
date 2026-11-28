@@ -865,7 +865,7 @@ static void clouds_shading_gives_the_p4s_bits() {
                 kernels::ShadeParams p = s.p;
                 TEST_ASSERT_TRUE(kernels::texLevel(synthEarth().data(), level, p.tex));
                 shade_kat::texLook(p.tex);
-                TEST_ASSERT_TRUE(shade_kat::cloudsLook(p.tex, synthClouds().data(), level, shadows != 0));
+                TEST_ASSERT_TRUE(shade_kat::cloudsLook(p, synthClouds().data(), level, shadows != 0));
                 int16_t r[400], g[400], b[400];
                 kernels::TexRay x[400];
                 kernels::shadeSpan(p, s.u0, s.du, s.n, r, g, b, x);
@@ -885,6 +885,147 @@ static void cloud_table_as_documented() {
     TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.97f, t[2 * 255]);
     TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.76f, t[2 * 100 + 1]);
     TEST_ASSERT_FLOAT_WITHIN(1e-3f, 1.0f, t[2 * 255 + 1]);
+}
+
+// The shading's set-up made once for a frame's rows (prepareShade, shadeRow: what renderEarth() does)
+// gives every span's bits as shadeSpan() making it all for the span: shade_kat.h's four rows of one
+// frame, flat, textured (both levels) and with clouds (with and without their shadows).
+static void shade_row_is_shade_span() {
+    static shade_kat::Span sp[shade_kat::kSpans];
+    shade_kat::spans(sp);
+    for (int look = 0; look < 6; ++look) {
+        kernels::ShadeParams frame = sp[0].p;
+        if (look > 0) {
+            TEST_ASSERT_TRUE(kernels::texLevel(synthEarth().data(), look & 1, frame.tex));
+            shade_kat::texLook(frame.tex);
+            if (look >= 2) TEST_ASSERT_TRUE(shade_kat::cloudsLook(frame, synthClouds().data(), look & 1, look >= 4));
+        }
+        kernels::ShadePrep prep;
+        kernels::prepareShade(frame, prep);
+        for (const shade_kat::Span& s : sp) {
+            kernels::ShadeParams row = frame;  // the frame's, with this row's own fields
+            row.A = s.p.A, row.eA = s.p.eA, row.v2 = s.p.v2;
+            int16_t r[400], g[400], b[400], r2[400], g2[400], b2[400];
+            kernels::TexRay x[400], x2[400];
+            std::memset(x, 0, sizeof x), std::memset(x2, 0, sizeof x2);
+            kernels::shadeSpan(row, s.u0, s.du, s.n, r, g, b, x);
+            kernels::shadeRow(prep, row, s.u0, s.du, s.n, r2, g2, b2, x2);
+            TEST_ASSERT_EQUAL_INT16_ARRAY(r, r2, s.n);
+            TEST_ASSERT_EQUAL_INT16_ARRAY(g, g2, s.n);
+            TEST_ASSERT_EQUAL_INT16_ARRAY(b, b2, s.n);
+            if (look > 0) TEST_ASSERT_EQUAL_MEMORY(x, x2, sizeof(kernels::TexRay) * s.n);
+        }
+    }
+}
+
+// The clouds' light by the Sun's height (kernels::CloudLight, CLOUDS.md 11.7) against the formula it
+// stands for, cc = kc cb X + (1 - kc) night: within 0.6 of 255 across the twilight band for every
+// brightness, P and N zero where they should be at its ends, and a look made once: the same look
+// again leaves the table alone.
+static void cloud_light_matches_the_formula() {
+    kernels::ShadeParams p;
+    p.tw = std::sin(6.0f * kDeg), p.invTw = 0.5f / p.tw;
+    const kernels::TexParams& x = p.tex;
+    static kernels::CloudLight L;
+    kernels::cloudLight(p, L);
+    const float full[3] = {31.0f * 64, 63.0f * 64, 31.0f * 64};
+    const float day[3] = {x.cloudDay.r, x.cloudDay.g, x.cloudDay.b}, sun[3] = {x.cloudSunset.r, x.cloudSunset.g, x.cloudSunset.b};
+    const float night[3] = {x.cloudNight.r, x.cloudNight.g, x.cloudNight.b};
+    const double lo = -(x.cloudLift + p.tw), hi = 1.0 / (1.0 / x.cloudDiffuseSd) - x.cloudLift + 0.01;
+    double worst = 0;
+    for (double sd = lo + 1e-4; sd < hi - 1e-4; sd += 1e-4) {
+        const float t = std::fma((float)sd, L.scale, L.off);
+        TEST_ASSERT_TRUE(t > 0 && t < kernels::kCloudLightN);
+        const float* e = L.e + 8 * (int)t;
+        const double tk = std::min(std::max((sd + x.cloudLift) * p.invTw + 0.5, 0.0), 1.0), kc = tk * tk * (3 - 2 * tk);
+        const double sdl = std::max(sd + x.cloudLift, 0.0);
+        const double D = x.cloudDiffuseMin + (x.cloudDiffuseMax - x.cloudDiffuseMin) * std::min(sdl / x.cloudDiffuseSd, 1.0);
+        const double warm = std::max(1.0 - x.cloudSunsetW * sdl, 0.0);
+        for (float cb = 0.76f; cb <= 1.0f; cb += 0.06f)
+            for (int c = 0; c < 3; ++c) {
+                const double X = day[c] * (1.0 + warm * (sun[c] - 1.0));
+                const double want = kc * D * cb * X + (1.0 - kc) * night[c];
+                const double got = (cb * e[c] + e[4 + c]) / full[c];
+                worst = std::max(worst, std::fabs(got - want) * 255.0);
+            }
+    }
+    TEST_ASSERT_TRUE(worst < 0.6);
+    // Its ends: at the night's edge little light, by the high Sun's no night left.
+    TEST_ASSERT_TRUE(L.e[0] < 0.01f * full[0] && std::fabs(L.e[4] - night[0] * full[0]) < 0.01f * full[0]);
+    const float* top = L.e + 8 * (kernels::kCloudLightN - 1);
+    TEST_ASSERT_TRUE(top[4] < 1e-3f * full[0] && std::fabs(top[0] - day[0] * x.cloudDiffuseMax * full[0]) < 0.01f * full[0]);
+    // Made for a look once: the same look again changes nothing, another look remakes it.
+    const float e5 = L.e[8 * 300 + 1];
+    L.e[8 * 300 + 1] = -1;
+    kernels::cloudLight(p, L);
+    TEST_ASSERT_EQUAL_FLOAT(-1.0f, L.e[8 * 300 + 1]);
+    p.tex.cloudLift = 0.05f;
+    kernels::cloudLight(p, L);
+    TEST_ASSERT_TRUE(L.e[8 * 300 + 1] >= 0 && L.e[8 * 300 + 1] != e5);
+}
+
+// The texture's night (EARTH_TEXTURE.md 6.3): far darker than the day, the sea a navy below the land,
+// and a town's light rolling off: the brightest light on the darkest ground stays within full scale
+// on both levels (level 1's gain held so that its capped code 155 can't pass it).
+static void textured_night_is_dark_and_its_lights_roll_off() {
+    Scene s = sceneOver(0, 90, 30000);  // the Sun over 0N 0E: the day to the left, the night to the right
+    s.hasHome = false;
+    std::vector<uint16_t> px(W * H);
+    Frame f{px.data(), W, H, W, false};
+    Style st;
+    st.graticule = false, st.stars = false, st.land = false;
+    const Camera c = makeCamera(s, View{}, W, H);
+    const int r = (int)discRadiusPx(c);
+    // Every texel (both levels) the open sea at its shallowest, (30, 104, 150), no lights: its night is
+    // a navy (5, 12, 27) with the footprint's lift, where the flat colours' night took it to (19, 37, 59).
+    std::vector<uint8_t> sea = synthEarth();
+    for (int level = 0; level < 2; ++level) {
+        kernels::TexParams tp;
+        TEST_ASSERT_TRUE(kernels::texLevel(sea.data(), level, tp));
+        uint8_t* face0 = const_cast<uint8_t*>(tp.level);  // in `sea`
+        const uint16_t c565 = (30 >> 3) << 11 | (104 >> 2) << 5 | (150 >> 3);
+        for (int fc = 0; fc < 6; ++fc)
+            for (int t = 0; t < (tp.n + 2) * (tp.n + 2); ++t) {
+                uint8_t* q = face0 + (size_t)fc * tp.faceBytes + 4 * t;
+                q[0] = c565 & 255, q[1] = c565 >> 8, q[2] = 255, q[3] = 0;
+            }
+    }
+    st.earth = sea.data();
+    renderEarth(s, View{}, f, 0, H, &st);  // the Earth alone, no lines over it
+    int rs = 0, gs = 0, bs = 0, n = 0;
+    for (int y = H / 2 - 60; y < H / 2 + 60; ++y)
+        for (int x = W / 2 + r / 3; x < W / 2 + r / 2; ++x, ++n) {
+            const uint16_t v = px[y * W + x];
+            rs += (v >> 11) & 31, gs += (v >> 5) & 63, bs += v & 31;
+        }
+    const float R = rs * 255.0f / 31 / n, G = gs * 255.0f / 63 / n, B = bs * 255.0f / 31 / n;
+    TEST_ASSERT_TRUE(R < 8 && G < 15 && B > 24 && B < 31 && B > 1.8f * G);
+    st.earth = synthEarth().data();
+    // The lights at their brightest over the night side - every level-0 texel's code 255, every level
+    // 1 texel's 155 (its cap) - roll off: the screen blend's lg stays within 1, so no channel passes the
+    // lights' colour at full scale (green: at lg 1, 0.82 of 63 and 0.18 of the night's own, 52.2, the
+    // dither's 15/16 of a step on top: 53 at most; an lg of 1.1, level 1's gain before it was held,
+    // would give 57).
+    for (int level = 0; level < 2; ++level) {
+        std::vector<uint8_t> lit = synthEarth();
+        kernels::TexParams tp;
+        TEST_ASSERT_TRUE(kernels::texLevel(lit.data(), level, tp));
+        uint8_t* face0 = const_cast<uint8_t*>(tp.level);  // in `lit`
+        for (int fc = 0; fc < 6; ++fc)
+            for (int t = 0; t < (tp.n + 2) * (tp.n + 2); ++t) face0[(size_t)fc * tp.faceBytes + 4 * t + 3] = level ? 155 : 255;
+        Style lv = st;
+        lv.earth = lit.data();
+        lv.footprintFill = false;
+        lv.earthLevelTexels = level ? 0.0f : 1e9f;
+        RenderInfo info;
+        render(s, View{}, f, &info, &lv);
+        TEST_ASSERT_EQUAL_INT(level, info.earthLevel);
+        renderEarth(s, View{}, f, 0, H, &lv);  // the Earth alone, no lines over it
+        int greenMax = 0;
+        for (int y = H / 2 - 60; y < H / 2 + 60; ++y)
+            for (int x = W / 2 + r / 4; x < W / 2 + r / 2; ++x) greenMax = std::max(greenMax, (px[y * W + x] >> 5) & 63);
+        TEST_ASSERT_TRUE(greenMax >= 44 && greenMax <= 53);
+    }
 }
 
 // No clouds is the picture as without them, bit for bit: a clear map (every byte 0), a map whose
@@ -1057,5 +1198,8 @@ int main(int, char**) {
     RUN_TEST(no_clouds_is_the_picture_without_them);
     RUN_TEST(clouds_cover_the_ground);
     RUN_TEST(clouds_render_in_bands);
+    RUN_TEST(shade_row_is_shade_span);
+    RUN_TEST(cloud_light_matches_the_formula);
+    RUN_TEST(textured_night_is_dark_and_its_lights_roll_off);
     return UNITY_END();
 }

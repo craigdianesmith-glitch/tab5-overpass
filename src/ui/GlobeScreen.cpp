@@ -369,6 +369,7 @@ void drawFrame(bool quick) {
     auto &c = *g_c;
     g_frameStyle = quick ? &g_dragStyle : &g_style;
     if (g_frame.memory) globe::prepareMemory(*g_frame.memory, g_frame, g_frameStyle);
+    globe::prepareEarth(*g_scene, g_view, g_frame, g_frameStyle);  // what both cores' bands share
     // Both cores take the bands in turn, Earth and overlay; core 1 makes the overlay's list first
     // (core 0's first bands have theirs drawn once it is there).
     g_nextBand.store(0);
@@ -636,6 +637,7 @@ void globePieCheck() {
             globe::kernels::usePie = k == 0;
             g_frame = {g_bufs[k], L.w, L.h, L.w, L.swap, L.turn};
             g_frameStyle = &g_style;
+            globe::prepareEarth(*g_scene, g_view, g_frame, g_frameStyle);
             const uint32_t t0 = micros();
             g_nextBand.store(0);
             g_listReady.store(false);

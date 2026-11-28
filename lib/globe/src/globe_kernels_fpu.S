@@ -714,7 +714,7 @@ globe_shade_fpu:
 .equ T_m32, 504
 .equ T_c255, 508
 
-// The clouds (ShadeTexK's cface ... cpad).
+// The clouds (ShadeTexK's cface ... cAB).
 .equ T_cface, 512
 .equ T_cdelta, 536
 .equ T_cface1, 560
@@ -741,6 +741,15 @@ globe_shade_fpu:
 .equ T_chi, 688
 .equ T_csdHi, 692
 .equ T_cAB, 696
+// The night (EARTH_TEXTURE.md 6.3): the lights' curve.
+.equ T_lin, 700
+.equ T_lin1, 704
+// The clouds' light by the Sun's height (CloudLight; CLOUDS.md 11.7): the table, its place's scale,
+// offset and top.
+.equ T_clight, 708
+.equ T_clsc, 712
+.equ T_cloff, 716
+.equ T_clN, 720
 
 // TexRay (globe_kernels.h): iu 0, iv 2, g 4, m 6, face 7; 8 bytes.
 .equ TR_SIZE, 8
@@ -816,16 +825,17 @@ globe_shade_fpu:
 // cloud that shades the ground point would be, P + (sun - P sd) off (off H / sd, or M with the Sun
 // low), its face and place as the texture fetch's, on level 1 for a far ray; its cloudiness (32
 // times) to TS_VS and its opacity to TS_AS (0: none there, or no sample when the cloud tops are
-// unlit, kc's t <= 0). From the frame's sd, P and far flag. Scratch: t0-t5 s5 s6; fa0-fa7 ft1 ft5
+// unlit: the cloud's place in the light table not above 0, the colour's own test, so that the lit
+// colours never read a TS_VS left by another ray). From the frame's sd, P and far flag. Scratch: t0-t5 s5 s6; fa0-fa7 ft1 ft5
 // ft7 ft11.
 .macro SHADOWSAMPLE off
     flw         fa0, TS_SD+2*\off(sp)       // sd
-    flw         fa1, T_ckcO(a0)
-    flw         fa2, K_invTw(a0)
+    flw         fa1, T_cloff(a0)
+    flw         fa2, T_clsc(a0)
     sw          zero, TS_AS+2*\off(sp)      // no shadow, unless
-    fmadd.s     fa1, fa0, fa2, fa1
+    fmadd.s     fa1, fa0, fa2, fa1          // the cloud's place in its light table
     flt.s       t0, fs1, fa1
-    beqz        t0, .Lss9\@                 // the tops unlit: no sample
+    beqz        t0, .Lss9\@                 // the tops unlit (not above 0): no sample
     flw         fa2, T_cM(a0)
     flw         fa3, T_cH(a0)
     flw         fa5, TS_P+6*\off(sp)        // P
@@ -1221,11 +1231,14 @@ globe_shade_fpu:
     // the Sun low; with the shadows, its relief), the sunset's warmth; then col + (cc - col) A.
     beqz        t4, .Lxk\@
     flw         fs5, TS_SD+2*\off(sp)       // sd
-    flw         fs6, T_csdHi(a0)
-    fle.s       \iu, fs6, fs5
+    flw         fs6, T_clsc(a0)
+    flw         fs11, T_cloff(a0)
+    flw         ft5, T_clN(a0)
+    fmadd.s     fs5, fs5, fs6, fs11         // its place in the light table: sd scale + off
+    fle.s       \iu, ft5, fs5
     beqz        \iu, .Lxks\@
-    // The Sun high on the cloud (sd from csdHi up): the formula's values there in fewer steps,
-    // cb = cAB TB and the day colour.
+    // The Sun high on the cloud (the place at or past the table's top): the formula's values there in
+    // fewer steps, cb = cAB TB and the day colour.
     flw         ft7, T_cAB(a0)
     fmul.s      fa7, ft7, fa7               // cb
 .if \shadows
@@ -1239,74 +1252,37 @@ globe_shade_fpu:
     fmsub.s     ft11, fa7, ft11, fa2
     j           .Lxkd\@
 .Lxks\@:
-    flw         fs6, T_ckcO(a0)
-    flw         fs11, K_invTw(a0)
-    flw         ft5, T_clift(a0)
-    flw         ft7, T_cdiff(a0)
-    fmadd.s     fs6, fs5, fs11, fs6         // kc: sd invTw + ckcO
-    flt.s       \iu, fs1, fs6
-    beqz        \iu, .Lxkn\@               // not above 0: kc 0, the night colour (in the formula below)
-    fadd.s      fs5, fs5, ft5               // sd + lift
-    flw         ft11, T_cdiffA(a0)
-    flw         fa3, K_mtwo(a0)
-    fmax.s      fs6, fs6, fs1
-    fmax.s      fs5, fs5, fs1               // sdl
-    flw         fa4, K_three(a0)
-    fmin.s      fs6, fs6, fs0               // t
-    fmul.s      ft7, fs5, ft7               // sdl / 0.45
-    fmadd.s     fa4, fa3, fs6, fa4          // 3 - 2t
-    flw         fa3, T_cdiffB(a0)
-    fmin.s      ft7, ft7, fs0
-    fmul.s      fs6, fs6, fs6               // t^2
-    flw         fs11, T_cwarm(a0)
-    fmadd.s     ft7, ft11, ft7, fa3         // 0.52 + 0.48 min(sdl / 0.45, 1)
-    fmul.s      fs6, fs6, fa4               // kc
-    fnmsub.s    fs11, fs11, fs5, fs0        // 1 - 5 sdl
-    fmul.s      fa7, ft7, fa7               // cb
-    fmax.s      fs11, fs11, fs1             // warm
+    // The twilight band (0 < place < N): the cloud's light from the table's entry (int) place, cc =
+    // cb P + N; at or below 0 the cloud's top is in the night.
+    flt.s       \iu, fs1, fs5
+    beqz        \iu, .Lxkn\@
+    lw          s5, T_clight(a0)
+    fcvt.w.s    s6, fs5, rtz
+    slli        s6, s6, 5
+    add         s5, s5, s6                  // the entry: P (3), 0, N (3), 0
 .if \shadows
-    CLOUDRELIEF \off
+    CLOUDRELIEF \off                        // cb = TB times the relief
 .endif
-    // Its day colour X = day + warm tint.
-    flw         ft5, T_cday(a0)
-    flw         ft7, T_cday+4(a0)
-    flw         ft11, T_cday+8(a0)
-    flt.s       \iu, fs1, fs11
-    beqz        \iu, .Lxka\@
-    flw         fs5, T_ctint(a0)
-    flw         fa3, T_ctint+4(a0)
-    flw         fa4, T_ctint+8(a0)
-    fmadd.s     ft5, fs11, fs5, ft5
-    fmadd.s     ft7, fs11, fa3, ft7
-    fmadd.s     ft11, fs11, fa4, ft11
-.Lxka\@:
-    fle.s       \iu, fs0, fs6
-    beqz        \iu, .Lxkb\@
-    fmsub.s     ft5, fa7, ft5, fa0          // lit (kc 1): cb X - col
-    fmsub.s     ft7, fa7, ft7, fa1
-    fmsub.s     ft11, fa7, ft11, fa2
+    flw         ft5, 0(s5)
+    flw         ft7, 4(s5)
+    flw         ft11, 8(s5)
+    flw         fs5, 16(s5)
+    flw         fs6, 20(s5)
+    flw         fs11, 24(s5)
+    fmadd.s     ft5, fa7, ft5, fs5          // cc = cb P + N
+    fmadd.s     ft7, fa7, ft7, fs6
+    fmadd.s     ft11, fa7, ft11, fs11
+    fsub.s      ft5, ft5, fa0               // cc - col
+    fsub.s      ft7, ft7, fa1
+    fsub.s      ft11, ft11, fa2
     j           .Lxkd\@
-.Lxkb\@:
+.Lxkn\@:
     flw         fs5, T_cnight(a0)
     flw         fa3, T_cnight+4(a0)
     flw         fa4, T_cnight+8(a0)
-    flt.s       \iu, fs1, fs6
-    bnez        \iu, .Lxkc\@
-.Lxkm\@:
     fsub.s      ft5, fs5, fa0               // unlit (kc 0): night - col
     fsub.s      ft7, fa3, fa1
     fsub.s      ft11, fa4, fa2
-    j           .Lxkd\@
-.Lxkc\@:
-    fmsub.s     ft5, fa7, ft5, fs5          // between: (cb X - night) kc + night - col
-    fmsub.s     ft7, fa7, ft7, fa3
-    fmsub.s     ft11, fa7, ft11, fa4
-    fmadd.s     ft5, ft5, fs6, fs5
-    fmadd.s     ft7, ft7, fs6, fa3
-    fmadd.s     ft11, ft11, fs6, fa4
-    fsub.s      ft5, ft5, fa0
-    fsub.s      ft7, ft7, fa1
-    fsub.s      ft11, ft11, fa2
 .Lxkd\@:
     fmadd.s     fa0, ft5, fa6, fa0          // col + (cc - col) A
     fmadd.s     fa1, ft7, fa6, fa1
@@ -1315,16 +1291,11 @@ globe_shade_fpu:
     fmul.s      fa5, fa5, ft1               // the texture's share: what the cloud leaves of it
     fnmsub.s    fa6, ft5, fa6, fs0          // the lights' share: 1 - 0.65 A
     j           .Lxke\@
-.Lxkn\@:
-    flw         fs5, T_cnight(a0)
-    flw         fa3, T_cnight+4(a0)
-    flw         fa4, T_cnight+8(a0)
-    j           .Lxkm\@
 .Lxk\@:
     fmv.s       fa6, fs0                    // no cloud: the lights whole
 .Lxke\@:
 .endif
-    // The lights: not in full day; their codes blended as integers, then squared.
+    // The lights: not in full day; their codes blended as integers, then ql (ql lin1 + lin).
     andi        \iu, s0, TEX_LIGHTS
     beqz        \iu, .Lxq\@
     fle.s       \iu, fs0, \k
@@ -1346,10 +1317,13 @@ globe_shade_fpu:
     flw         ft11, T_gain(a0)
     flw         fs5, T_lc(a0)
     fmul.s      ft5, ft5, ft7               // ql
+    flw         fa3, T_lin1(a0)
+    flw         fa4, T_lin(a0)
     fnmsub.s    ft11, ft11, \k, ft11        // gain (1 - k)
     flw         fs6, T_lc+4(a0)
-    fmul.s      ft5, ft5, ft5
+    fmadd.s     fa3, ft5, fa3, fa4          // ql lin1 + lin
     flw         fs11, T_lc+8(a0)
+    fmul.s      ft5, ft5, fa3               // ql (ql lin1 + lin)
     fmul.s      ft5, ft5, ft11              // lg
 .if \clouds
     fmul.s      ft5, ft5, fa6               // through the cloud

@@ -207,7 +207,7 @@ Sa, Sb  = the Sun's a and b components (picked by the same face branch as a and 
 relief  = alpha (Sa - a sd) + beta (Sb - b sd)          // sun . t: 2 fnmsub, 1 fmul, 1 fma
 br      = max(bright - G relief, 0.25)                  // G = 1 (a Style knob)
 day     = C br
-night   = oceanNight + (landNight - oceanNight) L + C (0.06, 0.07, 0.09)   // today's night, textured
+night   = oceanNight + (landNight - oceanNight) L + C (0.06, 0.07, 0.09)   // the first night (6.3 has today's)
 col     = night + (day - night) k
 light   = (1.00, 0.82, 0.55) * 0.9 (Q / 255)^2 (1 - k)
 col     = col + light - col light                       // "screen": cities roll off, never clip
@@ -240,8 +240,9 @@ these choices, each the same in the C and the assembly:
   alone, between them the blend; the lights only where k < 1, and nothing more when the four codes
   are 0.
 - **Lights:** the codes blended as integers with the same weights (`q`, up to 255 * 32), then
-  `lg = (q / (255 * 32))^2 * gain (1 - k)` and `col + lg (lc full - lc col)` per channel (the screen
-  blend). The gain is 0.9 on level 0 and 0.9 * `Style::farLightsGain` (3) on level 1: level 1's
+  `ql = q / (255 * 32)`, `lg = (ql (lin + (1 - lin) ql)) * gain (1 - k)` (lin 0.15 since 28 Nov 2026,
+  6.3; 0 is the square, as before) and `col + lg (lc full - lc col)` per channel (the screen
+  blend). The gain is 0.9 on level 0 and 0.9 * `Style::farLightsGain` (3) on level 1, held to 2.47 (6.3): level 1's
   "square of the mean square root" makes a lone town 256 times fainter than on level 0, so without
   it the night side dims as a pinch pulls back past the switch (preview_earth.py has 1).
 - **Glint:** the reflected ray's cosine to the Sun as `rs = sqi sd + dsi`, with
@@ -308,6 +309,41 @@ under 2 pixels: the rim's blockiness; 2-4 pixel texels further in stay the rays'
 The assembly is scalar (the texels' gather has no PIE form): per pixel the place (8), the four
 texels (9), the lerps (12), the detail (6), the channels and their range (10), the pack and store
 (8) and the steps (6), about 58 instructions; a block's row about 50 more; CPI 1.03.
+
+### 6.3 The night (28 Nov 2026; TexParams' night fields, globe.cpp's earthLevel)
+Until 28 Nov the textured night kept the flat colours' night (Style::oceanNight (12, 23, 36), landNight
+(23, 34, 41)), a trace of the day colour (0.06-0.09 of it), the footprint's full lift and a faint
+blue-grey cloud deck (0.15, 0.165, 0.20): on the Tab5 the night side was a flat grey-blue wash (the sea
+(26, 42, 56), land (31, 44, 51), clouds (40, 45, 55)) and the towns' lights hardly stood out. Now, with
+the texture only (the flat colours are bit for bit as before):
+
+| | was | now |
+|---|---|---|
+| sea at night (TexParams::nightOcean, 0..1) | oceanNight | (0.012, 0.022, 0.060): a moonless navy |
+| land at night (nightLand) | landNight | (0.040, 0.042, 0.048): charcoal, a shade above the sea |
+| the day colour's trace (nightMul) | (0.06, 0.07, 0.09) | (0.045, 0.050, 0.060): deserts, snow and coasts still read |
+| the rim's light at night (rimNight; lit = ((1 - r) k2 + r) w) | 0.22 | 0.06 |
+| the glow past the limb at night (glowNight, the same form) | 0.18 | 0.06 |
+| the footprint's lift (footLift, of the flat (4, 5, 6)) | 1 | 0.25 (its x1.07 still marks it by day) |
+| the footprint's outline at night (Style::footprintNightAlpha) | 1 | 0.5, across the terminator as the lines' day fade |
+| the lights' curve, lg = ql (lin + (1 - lin) ql) gain (1 - k) | ql^2 (lin 0) | lin 0.15: the fainter towns lifted |
+| level 1's light gain | 0.9 x 3 | held to 2.47 so its capped code 155 stays at lg 1 (below) |
+| clouds at night (cloudNight) | (0.15, 0.165, 0.20) | (0.048, 0.054, 0.074): faint and cool |
+| the lights through an opaque cloud | 35% | 50%: a town's glow under the deck |
+| the clouds lit past the ground's terminator (cloudLift, in sd) | 0.04 | 0.055: the twilight band keeps its warm decks |
+
+The sea at night on the screen is now (5, 12, 27) where it was (19, 37, 59) (test_globe's
+textured_night_is_dark_and_its_lights_roll_off, an all-sea texture), the land about (13, 15, 15) plus its
+trace; space stays (11, 15, 19), so the night disc reads against it by its navy sea and the subdued rim.
+"Roll off, never clip": the screen blend col + lg lc (full - col) stays within full scale while lg <= 1;
+the curve lifts code 155 (level 1's cap, tools/gen_earth.py's FAR_LIGHTS_CAP) from 0.369 to 0.406, so
+level 1's gain is held to 1 / 0.406 (2.47, not 2.7). Tuned by eye on tools/render_globe's scenes
+(glasgow_night, cairo_night, tokyo_night, europe_dusk, chase_night, chase_dusk; the previews of 28 Nov are
+in the scratchpad's night/ folder): 0.008-0.012 navy was nearly black on the disc, (0.03-0.04) land with
+0.035 of the day colour read olive-brown; lin 0.35 lit the whole of France as a veil from outside, 0.15
+only the fainter towns; the cloud lift 0.04 left the twilight decks dark brown against the darker night,
+0.055 keeps them a warm tan (a redder sunset tint read dusty pink). The cost: the lights' curve, three
+instructions a lit ray (+0.1 to +0.3 ms at night); the rest is constants.
 
 ## 7. Cost on the P4 (modelled: tools/globe_prof; to be measured on the Tab5)
 

@@ -6,7 +6,7 @@
 // assembly under qemu: all three must give kExpected, the hash of the four spans' colours; and
 // with synth_earth.h's texture (seed 1) at level 0 then level 1, the look texLook() gives,
 // kExpectedTex: the colours and each ray's TexRay (0x72a936dd, the colours alone, until the
-// thinner haze of 28 Nov 2026).
+// thinner haze of 28 Nov 2026; 0x03dbd799 until the darker night of 28 Nov 2026).
 #pragma once
 
 #include <cstdint>
@@ -23,22 +23,24 @@ struct Span {
 
 constexpr int kSpans = 4;
 constexpr uint32_t kExpected = 0x91282c44;
-constexpr uint32_t kExpectedTex = 0x03dbd799;
+constexpr uint32_t kExpectedTex = 0x04eaf4b5;
 // With synth_clouds.h's map (seed 1) over that texture as well, globe.cpp's cloud look: levels 0
-// and 1, without and with the shadows (cloudsLook()), the colours and TexRay.
-constexpr uint32_t kExpectedClouds = 0x5ac6e58c;
+// and 1, without and with the shadows (cloudsLook()), the colours and TexRay (0x5ac6e58c until the
+// darker night and the clouds' light table of 28 Nov 2026).
+constexpr uint32_t kExpectedClouds = 0xef6a268c;
 
 // globe.cpp's look for the textured shading, every switch on.
 inline void texLook(globe::kernels::TexParams& tp) {
     tp.flags = globe::kernels::kTexRelief | globe::kernels::kTexLights | globe::kernels::kTexGlint;
     tp.reliefGain = 1, tp.darkest = 0.25f;
-    tp.nightMul = {0.06f, 0.07f, 0.09f}, tp.lightColour = {1.0f, 0.82f, 0.55f}, tp.lightGain = 0.9f;
+    tp.nightMul = {0.045f, 0.050f, 0.060f}, tp.lightColour = {1.0f, 0.82f, 0.55f}, tp.lightGain = 0.9f;
     tp.glintColour = {0.42f, 0.40f, 0.35f}, tp.glintMin = 0.6f;
 }
 
 // globe.cpp's clouds (earthLevel) from a map that fits the texture's level: the far rays (past
 // edge 0.8) from level 1 with level 0.
-inline bool cloudsLook(globe::kernels::TexParams& tp, const uint8_t* map, int level, bool shadows) {
+inline bool cloudsLook(globe::kernels::ShadeParams& p, const uint8_t* map, int level, bool shadows) {
+    globe::kernels::TexParams& tp = p.tex;
     const uint8_t *c0, *c1;
     int n0, n1;
     int32_t fb0, fb1;
@@ -48,6 +50,9 @@ inline bool cloudsLook(globe::kernels::TexParams& tp, const uint8_t* map, int le
     tp.cloudFarK = 0.05f;  // the rim's rays (synth_earth.h's texels are too big for globe.cpp's rule)
     tp.cloudTab = globe::kernels::cloudTable();
     tp.flags |= globe::kernels::kTexClouds | (shadows ? globe::kernels::kTexShadows : 0u);
+    static globe::kernels::CloudLight light;  // the clouds' light by the Sun's height, for this look
+    globe::kernels::cloudLight(p, light);
+    tp.cloudLight = &light;
     return true;
 }
 

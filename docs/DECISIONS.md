@@ -848,3 +848,73 @@ them (earth.bin payload 5cb18ad2..., level 0 unchanged); texLevel refuses a warp
 C0 + C1 isn't 1 (or isn't finite); two doc errors (the relief's sign, the 4096 land mask).
 Left: the globe's non-page fallback can hold the PPA mutex across a flip (2 s time-out, then
 the CPU pushes for the rest of the boot) - only without page mode.
+
+## 28 Nov 2026: the night believable, the clouds' twilight from a table, the shading's set-up once a band
+The Tab5 was away: everything here is modelled (tools/globe_prof) and checked under qemu.
+- **Kept: a dark night with the texture** (EARTH_TEXTURE.md 6.3 has the values; the flat colours are
+  bit for bit as before: test_globe's golden frames, render_globe's flat frame byte-identical). The
+  night side was a grey-blue wash on the Tab5 (sea (26, 42, 56), clouds (40, 45, 55)): the flat
+  colours' night, the day colour's trace, the footprint's full lift and a light cloud deck under the
+  towns. Now a moonless navy sea ((5, 12, 27) on the screen), charcoal land a shade above it with a
+  faint trace of the day's colours (deserts, snow and coasts read), the rim and the glow past it at
+  0.06 of their day light (0.22, 0.18), the footprint's outline at half its alpha by night (with the
+  texture; Style::footprintNightAlpha), clouds at night faint and cool (0.048, 0.054, 0.074), the
+  towns' light 50% through them (35%), and the clouds lit a little further past the ground's
+  terminator (0.055 in sd, 0.04) so the twilight decks keep their warm tan against the darker night.
+  Previews before/after: the scratchpad's night/ folder (glasgow_night, cairo_night, tokyo_night,
+  europe_dusk, chase_night, chase_dusk, glasgow_noon; tools/render_globe gained chase_night and
+  chase_dusk). Tuned by eye with a host-only hook (globe.cpp, -DGLOBE_TUNE: GT_* in the environment).
+- **Kept: the lights' curve ql (0.15 + 0.85 ql)** in place of ql^2 (+3 instructions a lit ray): the
+  fainter towns lifted. 0.35 lit the whole of France as a veil from outside. "Roll off, never clip":
+  the curve lifts level 1's capped code 155 from 0.369 to 0.406, so level 1's gain is held to 2.47
+  (not 2.7) to keep its lg at 1 (test_globe: every texel at its brightest, green within the lights'
+  colour at full scale on both levels).
+- **Tried and dropped: the footprint's lift by k** (full by day, a quarter by night): branchless it
+  was +6 instructions on every footprint ray (+0.4 ms at noon from outside); with a branch on full day,
+  +0.36M cycles at dusk. Kept: the textured look's lift a quarter of the flat one's always (constants,
+  no cost); its x1.07 still marks the footprint by day (chase_scotland, chase_alps compared).
+- **Kept: the clouds' light by the Sun's height from a table** (CLOUDS.md 11.7; kernels::CloudLight):
+  P = kc D X and N = (1 - kc) night at the middle of 512 steps across the twilight band, cc = cb P + N;
+  the ray's place t = sd scale + off also decides the high-Sun and night shortcuts (no csdHi or kc
+  test). A twilight cloudy ray ~52 -> 27 instructions, a night one 21 -> 16. 128 and 256 steps showed
+  faint bands across a twilight deck from outside (2.2 and 1.1 of 255 off the formula), 512 (0.55) is
+  as smooth as the formula; linear interpolation of 128 would have cost 14 of the 26 instructions
+  saved. One table for all bands (16 KB, internal RAM), made when the look changes (its constants'
+  bits the key: in practice once): globe::prepareEarth() before a frame's bands (GlobeScreen calls it,
+  single-threaded), renderEarth() itself when one band is drawn at a time. Per-scratch tables were
+  the other way (no new API) but 2 x 16 KB of internal RAM.
+- **Found by tools/globe_pie_check: the shadows' sample on its old test.** It was taken where kc's t
+  > 0 while the colour now tests the table's place: on a boundary ray the assembly's relief read the
+  sample of the ray before (3 values in 3.6M rays, real texture and map, shadows on). Both now test
+  t > 0 (C and assembly), so the lit colours always have their own sample.
+- **Kept: the shading's set-up once a band** (kernels::ShadePrep, prepareShade, shadeRow): makeK and
+  makeTexK (some 800 instructions) were made for every span; now once a band, each span setting only
+  its row's and its own fields (A, eA, v2, u0, du, the glint's A.sun). The same bits (test_globe:
+  shade_row_is_shade_span, flat, textured and clouds; the frames' hashes unchanged). -0.26M cycles a
+  frame from outside (-0.4 ms on the Tab5), -0.13M in the satellite's view.
+- **The cost** (tools/globe_prof, page frames, the Earth and lines on the Tab5 by the model; clouds the
+  28 Nov 02:00 NOAA map at 512): before -> after, no clouds / clouds:
+
+  | | from outside | satellite's view |
+  |---|---|---|
+  | dusk | 63.5 -> 63.4 / 70.7 -> 68.8 | 45.6 -> 45.5 / 48.2 -> 47.3 |
+  | noon | 64.0 -> 63.8 / 67.1 -> 66.8 | 47.3 -> 47.2 / 47.8 -> 47.8 |
+  | night (12 min on, over the Gulf) | 60.2 -> 60.1 / 65.1 -> 64.6 | 40.5 -> 40.5 / 43.4 -> 43.2 |
+
+  The clouds' extra from outside at dusk 7.2 -> 5.4 ms (-1.8, the 1.5 hoped for); the night look's
+  lights' curve +0.1 to +0.3 ms, paid for by the set-up's -0.4.
+- **Bit for bit:** tools/globe_pie_check with the real texture and map, both readings of the PIE
+  manual: shadetex 60,000 spans (odd looks now also vary every night knob; the clouds' table made for
+  each look, any terminator), kat (textured 0x04eaf4b5, clouds 0xef6a268c: C on the PC, the P4's C and
+  the assembly; the flat 0x91282c44 unchanged), frames 164: 0 differ. Mutations of the new assembly: 34
+  tried (the table's place and its scale and offset, the decision's two compares each way round, the
+  entry's index, rounding and address and each of its six loads, cc, the night colour, the lights'
+  curve, the shadows' new test, the new offsets): 32 caught, 2 differ only when the place is exactly 0
+  or exactly 512 (fle for flt at either end), which 60,000 random spans never met. test_globe: shade_row_is_shade_span, cloud_light_matches_the_formula (within 0.6 of 255
+  for every brightness; made once a look), textured_night_is_dark_and_its_lights_roll_off.
+- **Looked at, not done (next):** globe_line_fpu (the lines' pixels) runs at CPI 1.70 - 1.66M cycles
+  from outside, 1.0M in the satellite's view - its per-pixel float chain (fadd, fmin, fsub, flt; fmadd,
+  fcvt) waits ~18 cycles a pixel: computing the next pixel's alpha under this one's blend would save
+  perhaps 0.5M cycles (~0.7 ms); earthDetail's block tests in C (1.2-1.5M cycles, ~25 instructions a
+  block over every block on the Earth); the clouds' opacity gain folded into a per-look copy of their
+  table (3 instructions a cloudy ray, the same bits).

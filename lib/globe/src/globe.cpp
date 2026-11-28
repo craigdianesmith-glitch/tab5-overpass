@@ -7,6 +7,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#ifdef GLOBE_TUNE
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #include "globe_kernels.h"
 
@@ -402,6 +406,27 @@ ScreenCircle sphereOutline(const Camera& cam, float rho) {
 }
 
 // --- The Earth texture (docs/EARTH_TEXTURE.md) -----------------------------------------------
+#ifdef GLOBE_TUNE
+// Tuning the look on the PC (never on the device): GT_<field>=a[,b,c] in the environment.
+void tuneSteps(const char* name, kernels::Steps& v) {
+    if (const char* e = std::getenv(name)) std::sscanf(e, "%f,%f,%f", &v.r, &v.g, &v.b);
+}
+void tuneFloat(const char* name, float& v) {
+    if (const char* e = std::getenv(name)) v = (float)std::atof(e);
+}
+void globeTune(kernels::TexParams& tp) {
+    tuneSteps("GT_nightOcean", tp.nightOcean), tuneSteps("GT_nightLand", tp.nightLand);
+    tuneSteps("GT_nightMul", tp.nightMul), tuneSteps("GT_lightColour", tp.lightColour);
+    tuneFloat("GT_rimNight", tp.rimNight), tuneFloat("GT_glowNight", tp.glowNight);
+    tuneFloat("GT_footLift", tp.footLift), tuneFloat("GT_lightsLin", tp.lightsLin);
+    tuneFloat("GT_lightGain", tp.lightGain);
+}
+void globeTuneClouds(kernels::TexParams& tp) {
+    tuneSteps("GT_cloudNight", tp.cloudNight), tuneSteps("GT_cloudSunset", tp.cloudSunset);
+    tuneFloat("GT_cloudLightsThrough", tp.cloudLightsThrough), tuneFloat("GT_cloudLift", tp.cloudLift);
+}
+#endif
+
 // The level of earth.bin a frame is drawn from (the coarser once the rays are more than
 // Style::earthLevelTexels level-0 texels apart on the ground nearest the eye: spacing, in Earth
 // radii), and the shading's look; rayAngle the rays' angle apart at the view's centre (S / F), for
@@ -415,10 +440,8 @@ bool earthLevel(const uint8_t* file, float spacing, float rayAngle, const Style&
     tp.flags = (st.earthRelief ? kernels::kTexRelief : 0u) | (st.earthLights ? kernels::kTexLights : 0u) |
                (st.earthGlint ? kernels::kTexGlint : 0u);
     tp.reliefGain = st.reliefGain;
-    // The look (tools/preview_earth.py's): the day colour's trace at night, sodium-warm lights,
-    // the glint a little warm.
+    // The look (tools/preview_earth.py's): sodium-warm lights, the glint a little warm.
     tp.darkest = 0.25f;
-    tp.nightMul = {0.06f, 0.07f, 0.09f};
     tp.lightColour = {1.00f, 0.82f, 0.55f};
     tp.lightGain = 0.9f * (level ? st.farLightsGain : 1.0f);
     tp.glintColour = {0.42f, 0.40f, 0.35f};
@@ -426,6 +449,27 @@ bool earthLevel(const uint8_t* file, float spacing, float rayAngle, const Style&
     // The haze only near the rim (edge^12; the flat colours' edge^3 / 2 washed over the whole disc).
     tp.haze = 0.5f;
     tp.limbDark = 0.25f;
+    // The night (EARTH_TEXTURE.md 6.3): dark - a moonless navy sea, the land a charcoal a shade above
+    // it with a trace of the day's colours (deserts, snow and coasts still read) - so that the towns'
+    // lights stand out; the rim, the glow past it and the footprint's lift subdued; the fainter towns
+    // lifted a little.
+    tp.nightOcean = {0.012f, 0.022f, 0.060f};
+    tp.nightLand = {0.040f, 0.042f, 0.048f};
+    tp.nightMul = {0.045f, 0.050f, 0.060f};
+    tp.rimNight = 0.06f, tp.glowNight = 0.06f;
+    tp.footLift = 0.25f;
+    tp.lightsLin = 0.15f;
+#ifdef GLOBE_TUNE
+    globeTune(tp);
+#endif
+    // Level 1's brightest light texels are capped at code 155 (tools/gen_earth.py's FAR_LIGHTS_CAP) so
+    // that its gain can't take a town past full scale - the lights' screen blend rolls
+    // off only while lg <= 1. The curve above lifts code 155 from 0.369 to 0.406: the gain is held to
+    // what keeps it at 1 (2.47 where it was 2.7).
+    if (level) {
+        const float q = 155.0f / 255.0f;
+        tp.lightGain = std::min(tp.lightGain, 1.0f / (q * (tp.lightsLin + (1.0f - tp.lightsLin) * q)));
+    }
     // The clouds (docs/CLOUDS.md 6): the cloud map's level with the texture level's N, so that the
     // texture fetch's place and weights index it; with the texture on level 0, level 1 for the rays
     // near the limb, which needs level 1's N a quarter of level 0's. A map that doesn't fit: none.
@@ -447,14 +491,17 @@ bool earthLevel(const uint8_t* file, float spacing, float rayAngle, const Style&
         tp.cloudGain = std::min(1.0f, std::max(0.0f, st.cloudOpacity));
         tp.flags |= kernels::kTexClouds | (st.cloudShadows ? kernels::kTexShadows : 0u);
         // The look (tools/preview_clouds.py's).
-        tp.cloudLift = 0.04f;
+        tp.cloudLift = 0.055f;
         tp.cloudDiffuseMin = 0.52f, tp.cloudDiffuseMax = 1.0f, tp.cloudDiffuseSd = 0.45f, tp.cloudSunsetW = 5.0f;
         tp.cloudDay = {0.97f, 0.98f, 1.00f};
         tp.cloudSunset = {1.00f, 0.76f, 0.58f};
-        tp.cloudNight = {0.15f, 0.165f, 0.20f};
-        tp.cloudLightsThrough = 0.35f;
+        tp.cloudNight = {0.048f, 0.054f, 0.074f};
+        tp.cloudLightsThrough = 0.5f;
         tp.cloudHeight = 7.0f / kEarthRadiusKm, tp.cloudShadowMax = 60.0f / kEarthRadiusKm;
         tp.cloudShadow = 0.55f, tp.cloudEmboss = 1.6f;
+#ifdef GLOBE_TUNE
+        globeTuneClouds(tp);
+#endif
     }
     return true;
 }
@@ -468,6 +515,7 @@ static_assert(EarthScratch::kWork4 == kernels::kWork4, "EarthScratch::work4 hold
 // outline for the spans.
 struct EarthPass {
     kernels::ShadeParams p;
+    kernels::ShadePrep prep;  // p's shading set-up (prepare() once the texture's look is in p.tex)
     ScreenCircle glow;
     float inv2F, cx, cy;
     Vec3f up;
@@ -562,7 +610,7 @@ void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, 
         const uint8_t* th = kBayer[(y0 / S) & 3];
         for (int c0 = bxa; c0 < bxb; c0 += kChunk) {
             const int n = std::min(kChunk, bxb - c0);
-            kernels::shadeSpan(ep.p, ep.u(c0 * S + halfS), S * ep.inv2F, n, cr, cg, cb);
+            kernels::shadeRow(ep.prep, ep.p, ep.u(c0 * S + halfS), S * ep.inv2F, n, cr, cg, cb);
             for (int i = 0; i < n; ++i) {
                 const int t = th[(c0 + i) & 3] << 2;  // sixteenths into the 64ths of the samples
                 const uint16_t v = cv.enc((uint16_t)((((cr[i] + t) >> 6) << 11) | (((cg[i] + t) >> 6) << 5) |
@@ -594,6 +642,14 @@ static_assert(sizeof(EarthScratch::Row::tex) >= EarthScratch::kTexCols * sizeof(
 static_assert(sizeof(EarthScratch::detail) >= EarthScratch::kDetailChunk * sizeof(kernels::DetailBlock) &&
                   alignof(kernels::DetailBlock) <= alignof(int64_t),
               "EarthScratch::detail holds a chunk of DetailBlock");
+// The clouds' light by the Sun's height (kernels::CloudLight), one for all the bands: made for the
+// look when it isn't (prepareEarth(), or the first band to find it out of date: only safe one band at
+// a time), read by every band after.
+kernels::CloudLight g_cloudLight;
+void cloudLightFor(kernels::ShadeParams& p) {
+    kernels::cloudLight(p, g_cloudLight);
+    p.tex.cloudLight = &g_cloudLight;
+}
 inline const kernels::TexRay* texRays(const EarthScratch::Row& gr) {
     return reinterpret_cast<const kernels::TexRay*>(gr.tex);
 }
@@ -677,7 +733,7 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, in
         }
         const int n = gr.hi - gr.lo;
         if (n > 0)
-            kernels::shadeSpan(ep.p, ep.u((float)(gr.lo * S)), S * ep.inv2F, n, gr.r + gr.lo, gr.g + gr.lo, gr.b + gr.lo,
+            kernels::shadeRow(ep.prep, ep.p, ep.u((float)(gr.lo * S)), S * ep.inv2F, n, gr.r + gr.lo, gr.g + gr.lo, gr.b + gr.lo,
                                detail ? reinterpret_cast<kernels::TexRay*>(gr.tex) + gr.lo : nullptr);
         samples += (uint32_t)n;
     };
@@ -768,6 +824,8 @@ void drawSpaceAndEarth(const Scene& s, const Camera& cam, const Style& st, const
     const int S = blockSize(cam, st);
     int level;
     if (!earthLevel(st.earth, raySpacing(cam, S), (float)S / cam.focal, st, ep.p.tex, level)) ep.p.tex.level = nullptr;
+    if (ep.p.tex.level && ep.p.tex.cloud) cloudLightFor(ep.p);
+    kernels::prepareShade(ep.p, ep.prep);  // the band's shading set-up, once (the rows' own fields per span)
     if (st.blend && (S == 2 || S == 4) && cv.w / S + 2 <= EarthScratch::kCols) {
         static EarthScratch shared;
         earthGrid(ep, cv, bg, clean, S, rowBegin, rowEnd, scratch ? *scratch : shared, samples, st.earthDetailPx);
@@ -834,9 +892,10 @@ struct SphereLiner {
     float alpha, width;
     uint32_t* segments;
     // Faded by day (the Earth texture's lines): over the terminator's band, as the shading's day
-    // colours come in, the alpha goes to dayShare of itself. sun null: no fade.
+    // colours come in, the alpha goes to dayShare of itself; or by night (nightShare: the footprint's
+    // outline over the dark night side). sun null: no fade.
     const Vec3f* sun = nullptr;
-    float dayShare = 1, invTw = 0;
+    float dayShare = 1, nightShare = 1, invTw = 0;
 
     float height(Vec3f p) const { return dot(p, cam.eye) - 1.0f; }  // > 0: faces the eye
 
@@ -845,7 +904,9 @@ struct SphereLiner {
     float alphaOf(Vec3f p, Vec3f q) const {
         if (!sun) return alpha;
         const float t = clamp01(0.5f * dot(p + q, *sun) * invTw + 0.5f);
-        return alpha * (1.0f - t * t * (3.0f - 2.0f * t) * (1.0f - dayShare));
+        const float k = t * t * (3.0f - 2.0f * t);
+        if (nightShare < 1) return alpha * (nightShare + (1.0f - nightShare) * k);
+        return alpha * (1.0f - k * (1.0f - dayShare));
     }
 
     // Projected and drawn, halved on the sphere while it is long on the screen (the lens
@@ -1234,6 +1295,17 @@ uint32_t renderEarth(const Scene& s, const View& view, const Frame& f, int rowBe
     return samples;
 }
 
+void prepareEarth(const Scene& s, const View& view, const Frame& f, const Style* style) {
+    const Style& st = styleOr(style);
+    if (!f.pixels || f.width <= 0 || f.height <= 0 || !st.earth || !st.clouds) return;
+    const Camera cam = frameCamera(s, view, f);
+    EarthPass ep(s, cam, st);
+    const int S = blockSize(cam, st);
+    int level;
+    if (earthLevel(st.earth, raySpacing(cam, S), (float)S / cam.focal, st, ep.p.tex, level) && ep.p.tex.cloud)
+        cloudLightFor(ep.p);
+}
+
 void render(const Scene& s, const View& view, const Frame& f, RenderInfo* info, const Style* style) {
     RenderInfo local;
     RenderInfo& out = info ? *info : local;
@@ -1313,6 +1385,8 @@ void overlayInto(const Scene& s, const View& view, const Frame& f, Emitter& em, 
         e1 = normalize(e1);
         const Vec3f e2 = cross(c, e1);
         SphereLiner L{cam, em, to565(st.footprint), st.footprintAlpha, 1.6f, &segs};
+        if (textured && st.footprintNightAlpha < 1)
+            L.sun = &s.sun, L.nightShare = std::max(0.0f, st.footprintNightAlpha), L.invTw = invTw;
         Vec3f prev = c * cl + e1 * sl;
         for (int i = 1; i <= kFootprintPts; ++i) {
             const Vec3f p = c * cl + (e1 * cs[i] + e2 * sn[i]) * sl;

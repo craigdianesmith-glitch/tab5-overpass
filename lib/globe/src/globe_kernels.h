@@ -32,6 +32,7 @@ enum : uint32_t { kTexRelief = 1, kTexLights = 2, kTexGlint = 4, kTexClouds = 8,
 // A cloud map's bilinear value (32 times the stored byte) under which a ray has no cloud: the
 // opacity table's entries below 5 are 0 (under half a percent: a veil no one sees).
 constexpr int kCloudMinV = 5, kCloudMin32 = 32 * kCloudMinV;
+struct CloudLight;
 struct TexParams {
     const uint8_t* level = nullptr;  // the level's face 0, its first stored texel (the border's corner)
     int32_t faceBytes = 0;           // between faces
@@ -52,6 +53,19 @@ struct TexParams {
     // ground: the haze only near the rim, the disc's middle clear. (The flat colours keep their
     // edge^3 / 2 and 0.3 edge^2.)
     float haze = 0.5f, limbDark = 0.25f;
+    // The night side (EARTH_TEXTURE.md 6.3), the texture's own (the flat colours keep Style's
+    // oceanNight and landNight): the ground's night colour by the land fraction, 0..1 of full scale,
+    // plus the day colour times nightMul above; the atmosphere's light at the limb and the glow past
+    // it at night, a share of their full day light (lit = ((1 - rimNight) k2 + rimNight) w, the glow's
+    // likewise); the footprint's lift, a share of the flat colours' (by night the lift is most of what
+    // shows of the footprint; by day its x1.07 marks it); the lights' curve, ql (lightsLin + (1 -
+    // lightsLin) ql) of the code's fraction ql (0: its square, the light as Black Marble has it; more
+    // lifts the fainter towns).
+    Steps nightOcean = {0.012f, 0.022f, 0.060f};
+    Steps nightLand = {0.040f, 0.042f, 0.048f};
+    float rimNight = 0.06f, glowNight = 0.06f;
+    float footLift = 0.25f;
+    float lightsLin = 0.15f;
 
     // --- Live clouds (docs/CLOUDS.md 6), with kTexClouds in flags --------------------------------
     // The cloud map's level with the texture's N (the same faces, warp and border: the texture
@@ -70,20 +84,41 @@ struct TexParams {
     float cloudFarK = 0.05f;
     const float* cloudTab = nullptr;  // 256 x (opacity, brightness) by the stored value: cloudTable()
     float cloudGain = 1.0f;           // the opacity times this (the stale fade, CLOUDS.md 8)
-    float cloudLift = 0.04f;          // the clouds lit this far (in sd) past the ground's terminator
+    float cloudLift = 0.055f;         // the clouds lit this far (in sd) past the ground's terminator
     float cloudDiffuseMin = 0.52f;    // their brightness with the Sun on their horizon ...
     float cloudDiffuseMax = 1.0f;     // ... rising to this ...
     float cloudDiffuseSd = 0.45f;     // ... from this sd up
     float cloudSunsetW = 5.0f;        // the sunset tint over the last 1 / this of sd
     Steps cloudDay = {0.97f, 0.98f, 1.00f};     // a sunlit top, 0..1
     Steps cloudSunset = {1.00f, 0.76f, 0.58f};  // its tint as the Sun sets on it
-    Steps cloudNight = {0.15f, 0.165f, 0.20f};  // by night: faint, the weather still there
-    float cloudLightsThrough = 0.35f;           // the share of a town's light under an opaque cloud
+    Steps cloudNight = {0.048f, 0.054f, 0.074f};  // by night: faint and cool, the weather still there
+    float cloudLightsThrough = 0.5f;              // the share of a town's light under an opaque cloud
     // kTexShadows: the ground point's shadow from the cloud cloudHeight above it towards the Sun (the
     // offset at most cloudShadowMax, Earth radii), the light it loses under an opaque one, and the
     // clouds' relief (a side away from the Sun darker by cloudEmboss times the step in cloudiness).
     float cloudHeight = 7.0f / 6371.0f, cloudShadowMax = 60.0f / 6371.0f;
     float cloudShadow = 0.55f, cloudEmboss = 1.6f;
+    // The clouds' light by the Sun's height in the twilight band (CLOUDS.md 11.7), made by cloudLight()
+    // for this look and the frame's terminator. null: no clouds, whatever flags say.
+    const CloudLight* cloudLight = nullptr;
+};
+
+// The clouds' light by the Sun's height (CLOUDS.md 11.7). Between the night (kc 0) and the Sun high on
+// them (sd >= csdHi), a cloud's colour depends on sd but for its brightness TB (and, with the shadows,
+// its relief): cc = cb P(sd) + N(sd), cb = TB [relief], P = kc D X (kc its terminator, D its diffuse
+// light, X the sunset's tint on its day colour), N = (1 - kc) night. The shading takes P and N from
+// the entry at sd's place t = sd scale + off, (int) t, when 0 < t < N: the formula's values at the
+// middle of each of kCloudLightN steps across the band; at or below 0 the cloud's top is in the
+// night (kc 0), at or past N the Sun is high on it (kc 1, no warmth): the formula's values there
+// without the table. Made once a look (cloudLight()
+// keeps it while the look is the same: in practice once), read by every ray. 512 steps: at 128 and 256
+// the steps showed as faint bands across a twilight cloud deck from outside (up to 2.2 and 1.1 of 255
+// from the formula); at 512 0.55, as smooth as the formula. 16 KB, one for all.
+constexpr int kCloudLightN = 512;
+struct CloudLight {
+    uint32_t key[18];  // the look it was made for (its constants' bits): anything else is made afresh
+    float scale, off;
+    float e[8 * kCloudLightN];  // per entry P (r, g, b), 0, N (r, g, b), 0; colours times full scale
 };
 
 // Level `level` (0 or 1) of a cloud map in clouds.bin's layout (docs/CLOUDS.md 5: the "OVPC" header,
@@ -130,6 +165,10 @@ struct ShadeParams {
     float eA, v2;      // E.A, v^2
 };
 
+// Makes `out` the clouds' light table (CloudLight) for p's look (p.tex's clouds, p.invTw and p.tw),
+// unless it is that already. Plain single-precision operations: the same bits on the PC and the P4.
+void cloudLight(const ShadeParams& p, CloudLight& out);
+
 // n rays at u = u0 + du i, i = 0 .. n-1: each colour (Earth, glow or space) as RGB565 steps
 // * 64, clamped to 31 * 64 and 63 * 64. The sums are written out operation by operation in
 // globe_kernels.cpp (fused multiply-adds where it says fma, and nowhere else: the file is built
@@ -140,6 +179,21 @@ struct ShadeParams {
 // rays: with the texture, each ray's TexRay too (null: not wanted; ignored without the texture).
 void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b,
                TexRay* rays = nullptr);
+
+// shadeSpan()'s set-up, made once for the rows of a frame (or of a band of it): everything in it but
+// the row's (A, eA, v2) and the span's (u0, du) is the same from row to row, and making it all again
+// for every span (makeK, makeTexK: some 800 instructions) cost about 0.5 ms a frame on the Tab5.
+// prepareShade() makes it from the frame's ShadeParams; shadeRow() is then shadeSpan() for a row of
+// that frame - the same bits - taking only the row's fields from `row`.
+struct ShadePrep {
+    // The kernels' constants (globe_kernels.cpp's ShadeTexK or ShadeK; 752 bytes on the P4, more where
+    // pointers are 64 bits).
+    alignas(8) unsigned char k[sizeof(void*) == 4 ? 188 * 4 : 1024];
+    bool tex;
+};
+void prepareShade(const ShadeParams& p, ShadePrep& out);
+void shadeRow(ShadePrep& prep, const ShadeParams& row, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b,
+              TexRay* rays = nullptr);
 
 // --- The texture's per-pixel detail (EARTH_TEXTURE.md 6.2) ---------------------------------------
 // Rays every 4 pixels see a texel smaller than that only now and then: towards the limb and the
