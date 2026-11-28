@@ -15,7 +15,7 @@
 #include "ui/Theme.h"
 #include "ui/TimeText.h"
 #include "ui/Widgets.h"
-#include "wifi_link.h"
+#include "wifi_watch.h"
 
 using namespace ui;
 

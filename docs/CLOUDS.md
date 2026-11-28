@@ -379,7 +379,7 @@ What runs where:
 the frame kept. HTTPS as Catalogue.cpp (WiFiClientSecure, `setInsecure()`, the app's mbedTLS in
 PSRAM), User-Agent `OVERPASS_USER_AGENT` (the app's name and version, nothing else), connect 10 s,
 handshake 20 s, reads 20 s, the body at most 4 MB into the PSRAM, the radio's turn held for each
-request (wifi_link.h `RadioTurn`, and nothing while the WiFi screen has the radio). The
+request (wifi_watch.h `RadioTurn`, and nothing while the WiFi screen has the radio). The
 schedule (`clouds::Schedule`, tested on the host): the slot at minute 50 + an offset of 0-9 (from
 a CRC of the chip's MAC) of each hour, if the globe has been on screen since the last check; on
 opening the globe when the last check is an hour old (a minute when there is no map yet); a

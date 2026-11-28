@@ -1,4 +1,4 @@
-// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) src/wifi_screen.cpp; changes: saves through the hook set by wifiScreenSetSaver() rather than settings.h saveWifi(); wifi_watch.h replaced by the small wifi_link.h (same wifiwatch::radioFree()/joinedNetwork() calls).
+// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) src/wifi_screen.cpp; changes: saves through the hook set by wifiScreenSetSaver() rather than settings.h saveWifi(); wifi_watch.h is Overpass's slimmed port of it (the same wifiwatch::radioFree()/joinedNetwork() calls).
 #include "wifi_screen.h"
 
 #include <M5Unified.h>
@@ -7,7 +7,7 @@
 
 #include "keyboard.h"
 #include "screen.h"
-#include "wifi_link.h"
+#include "wifi_watch.h"
 
 namespace {
 

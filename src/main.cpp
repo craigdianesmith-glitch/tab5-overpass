@@ -36,7 +36,7 @@
 #include "ui/Widgets.h"
 #include "ui/SettingsScreen.h"
 #include "ui/Splash.h"
-#include "wifi_link.h"
+#include "wifi_watch.h"
 #include "wifi_screen.h"
 
 // A development build may join a network of the developer's own from an
@@ -92,9 +92,90 @@ void goSettings() {
     settingsEnter();
 }
 
+// When the screen was last touched, for the WiFi watchdog's restart: see
+// checkWatchdogRestart().
+uint32_t g_lastTouchMs = 0;
+
+// The watchdog's restart shown for what it is (overhead's showRestarting()): a
+// word saying why, held long enough to read, then the screen dark before the
+// C6's power is cut - not the panel losing its picture part way through a
+// frame. The page-flipping screens closed first, so the canvas is the
+// screen's again.
+void showRestarting() {
+    if (g_screen == Screen::VIEW) globeLeave();
+    if (g_screen == Screen::DOME) skyDomeLeave();
+    auto &canvas = screen::canvas();
+    const char *text = "Restarting to bring the WiFi back";
+    canvas.setFont(&fonts::Font0);
+    canvas.setTextSize(3);
+    int w = canvas.textWidth(text) + 56, h = 64;
+    int x = (canvas.width() - w) / 2, y = (canvas.height() - h) / 2;
+    canvas.fillRoundRect(x, y, w, h, 10, M5.Display.color565(10, 10, 16));
+    canvas.setTextColor(M5.Display.color565(210, 206, 220));
+    canvas.setTextDatum(MC_DATUM);
+    canvas.drawString(text, canvas.width() / 2, canvas.height() / 2);
+    canvas.setTextDatum(TL_DATUM);
+    canvas.setTextSize(1);
+    screen::markDirty(x, y, w, h);
+    screen::flush();
+    delay(1500);
+    M5.Display.setBrightness(0);
+}
+
+// The WiFi watchdog's restart (wifi_watch.h), once it has asked for one, at
+// the time it costs least: overhead's checkWatchdogRestart(), with Overpass's
+// waits. Asked again every pass until then (a volatile read), and said once
+// for each reason it waits.
+//
+// Wanted now - the WiFi down and nothing else having mended it - it waits
+// only while the WiFi screen is open, where the user is mending it, and for a
+// minute after any touch, for whatever was being typed or tapped through.
+// Wanted at a quiet moment instead - the WiFi working, a request to the C6
+// unanswered earlier - it waits for the device to be left alone: ten minutes
+// untouched, and not while a pass is being watched (the globe or the sky
+// dome on the screen).
+void checkWatchdogRestart() {
+    static const char *saidHeld = nullptr;
+    const wifiwatch::Restart kind = wifiwatch::restartWanted();
+    if (kind == wifiwatch::Restart::NONE) {
+        saidHeld = nullptr;
+        return;
+    }
+    const bool now = kind == wifiwatch::Restart::NOW;
+    const uint32_t untouchedMs = millis() - g_lastTouchMs;
+    const char *held = nullptr;
+    if (g_screen == Screen::WIFI) {
+        held = "the WiFi screen is open";
+    } else if (untouchedMs < (now ? 60000u : 10u * 60000u)) {
+        held = "the screen was touched lately";
+    } else if (!now && (g_screen == Screen::VIEW || g_screen == Screen::DOME)) {
+        held = "a pass is being watched";
+    }
+    if (held != nullptr) {
+        if (held != saidHeld) {
+            saidHeld = held;
+            Serial.printf("[wifi] watchdog: the restart waits - %s\n", held);
+        }
+        return;
+    }
+    showRestarting();
+    wifiwatch::restartNow();
+}
+
 void openWifi(Screen returnTo, const String &notice = "") {
+    if (returnTo == Screen::SETTINGS && wifiwatch::restartBeforeWifiScreen()) {
+        // A request to the C6 went unanswered earlier, and the watchdog wants
+        // a restart for it: its late answer, or any since, could be taken by
+        // the screen's own requests - its scan's records are copied through a
+        // pointer, which in the wrong answer is nothing. So the restart comes
+        // first, and the boot after it opens the screen: see setup().
+        Serial.println("[wifi] watchdog: restarting before the WiFi screen opens, its answers from the C6 "
+                       "perhaps out of step; the screen opens after");
+        showRestarting();
+        wifiwatch::restartNow(true);
+    }
     // Claimed before the screen's first request: the net task, holding its
-    // turn at the radio, looks at this and stands down (wifi_link.h).
+    // turn at the radio, looks at this and stands down (wifi_watch.h).
     AppState::setUiOwnsWifi(true);
     g_wifiReturnTo = returnTo;
     g_screen = Screen::WIFI;
@@ -263,10 +344,42 @@ void asmSearchCheck() {
 //        PSRAM copy, the flash in place, none; ##Y the texture's switches, in turn: everything,
 //        no glint, no glint or lights, the colour alone; ##L the live clouds, in turn: on, on with
 //        their shadows, off (development builds only)
+//   ##A  the pass search with the assembly and with the C, compared and timed (development builds)
+//   ##!  and one more character: the WiFi watchdog's bench (wifi_watch.h; development builds only),
+//        overhead's "##!" commands, carried out on the net task within its pass (about a second;
+//        longer while a fetch runs), except z/Z, at once from here:
+//        s  the link's state: what the Tab5 believes, what the C6 says (its signal and channel),
+//           whether the router answers, both ends' ESP-Hosted versions, the fetches' count and
+//           the watchdog's own
+//        x  the stuck state made: the C6 told to leave the network with the Tab5 not told, so it
+//           goes on believing it is connected (the link check finds it in 10-20s); X the same
+//           with the link check paused, for the fetches' watch to find it instead
+//        d  name lookups broken (every DNS server 192.0.2.1), D put back; f one test fetch for the
+//           watch to count (a name lookup and a TCP connection to the clouds' server, no
+//           request); r the router taken as silent, or asked again - with lookups broken, the
+//           ladder runs rather than the router answering and the WiFi being left alone
+//        z  the #243 stall made, crudely: ESP-Hosted's reads from the C6 stopped (no answers, no
+//           events, no data), for the ladder to reach the restart; Z lets them go again
+//        m  the stall tried for real: internal DMA memory held to small pieces for 20s, for a
+//           burst from the C6 (a flood ping from the PC) to need a bigger read buffer -
+//           hosted_rx_rescue.c should give it PSRAM, a "[mem] ... given PSRAM instead" line;
+//           M gives the memory back early
+//        1, 2, 3  that step of the ladder now: the network rejoined, the C6's WiFi stopped and
+//           started, the Tab5 restarted (the C6's power cut first) when checkWatchdogRestart()
+//           allows; 4 the restart at the next quiet moment instead
+//        0  all of the bench's changes undone, any trouble forgotten
 void serialCommands() {
     static int hashes = 0;
+    static bool bench = false;  // "##!" seen: the next character is the WiFi watchdog's
     while (Serial.available()) {
         int c = Serial.read();
+        if (bench) {
+            bench = false;
+            if (c != '#') {
+                wifiwatch::benchCommand((char)c);
+                continue;
+            }
+        }
         if (c == '#') {
             hashes++;
             continue;
@@ -277,6 +390,11 @@ void serialCommands() {
             continue;
         }
 #ifndef RELEASE_BUILD
+        // ##! and a character: the WiFi watchdog's bench, above.
+        if (c == '!') {
+            bench = true;
+            continue;
+        }
         // ##V the ISS from the satellite's view, ##O from outside at 60x: testing the globe
         // with no finger on the screen.
         if (c == 'V' || c == 'O') {
@@ -382,6 +500,8 @@ void setup() {
     Serial.setTxTimeoutMs(SERIAL_TX_TIMEOUT_MS);
     delay(300);
     Serial.printf("[boot] Overpass v%s\n", FIRMWARE_VERSION);
+    // What started the Tab5, and whether it was the WiFi watchdog's restart (wifi_watch.h).
+    wifiwatch::noteBoot();
 
     // The Tab5's WiFi is an ESP32-C6 over SDIO, and the P4 eval board's pin
     // defaults don't reach it. M5Unified should set these, but be certain.
@@ -419,7 +539,13 @@ void setup() {
     // for what is left of the timeout, the splash saying so. No log line names
     // the network.
     WiFi.mode(WIFI_STA);
-    wifiwatch::begin();
+    wifiwatch::begin(wifiwatch::Hooks{
+        AppState::uiOwnsWifi,
+        [](String &ssid, String &pass) {
+            AppState::credentials(ssid, pass);
+            return ssid.length() > 0;
+        },
+    });
     uint32_t wifiStart = millis();
     if (haveCredentials) {
         WiFi.begin(s.wifiSsid.c_str(), s.wifiPass.c_str());
@@ -437,15 +563,23 @@ void setup() {
         Serial.println("[wifi] no credentials set - opening the WiFi screen");
     }
 
+    // The WiFi watchdog restarted the Tab5 just as the WiFi screen was being
+    // opened (see openWifi()): the screen is put up now instead.
+    const bool reopenWifi = haveCredentials && wifiwatch::bootOpensWifiScreen();
+    if (reopenWifi) {
+        Serial.println("[wifi] opening the WiFi screen, as it was being opened when the watchdog restarted");
+    }
     // Set before the net task exists, or its first pass could race the scan
     // the WiFi screen is about to start.
-    AppState::setUiOwnsWifi(!haveCredentials);
+    AppState::setUiOwnsWifi(!haveCredentials || reopenWifi);
     clouddata::begin();  // live clouds: the cached map, if one was written (before the net task uses it)
     net::start();
     earthdata::begin();  // the globe's Earth texture, if its partition has been written
     predictor::start();
 
-    if (haveCredentials) {
+    if (reopenWifi) {
+        openWifi(Screen::SETTINGS);
+    } else if (haveCredentials) {
         goHome();
     } else {
         openWifi(Screen::HOME, "Choose a WiFi network to get started");
@@ -466,6 +600,7 @@ void loop() {
     // A tap is a click, which comes as the finger lifts. Settings hears every
     // pass, touch or not: its slider has to hear the finger lift.
     bool touching = M5.Touch.getCount() > 0;
+    if (touching) g_lastTouchMs = millis();
     int tx = -1, ty = -1;
     bool pressed = false, clicked = false;
     if (touching) {
@@ -603,6 +738,9 @@ void loop() {
         }
         break;
     }
+
+    // The WiFi watchdog's restart, if it has asked for one and now is a time it may happen.
+    checkWatchdogRestart();
 
     delay(5);
 }

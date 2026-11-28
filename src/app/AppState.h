@@ -81,7 +81,7 @@ void credentials(String &ssid, String &pass);
 void setCredentials(const String &ssid, const String &pass);
 
 // Set while the WiFi screen has the radio: the net task then asks nothing of
-// the C6 (see wifi_link.h).
+// the C6 (see wifi_watch.h).
 bool uiOwnsWifi();
 void setUiOwnsWifi(bool owns);
 
