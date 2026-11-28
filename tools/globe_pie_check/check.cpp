@@ -12,7 +12,9 @@
 //                           alignment, outputs and their guards compared
 //   check fill [seed]       fill565 against fill565C: every length to 1292, every alignment
 //   check line [seed [n]]   lineSpan against lineSpanC: random frames and lines, edges and all, the
-//                           whole frame's rows or a band of them
+//                           whole frame's rows or a band of them, odd values now and then (alpha32
+//                           and hw at their bounds, NaN, infinite; y0 xoff slope NaN, infinite,
+//                           huge); and the assembly's callee-saved registers
 //   check shadetex [seed [spans [EARTH_BIN]]]  shadeSpan with the Earth texture
 //                           (globe_shade_tex_fpu) against its C: random cameras and rows as
 //                           shade's, textures made by test/test_globe/synth_earth.h (plausible ones
@@ -409,15 +411,96 @@ int checkFill() {
     return bad == 0 ? 0 : 1;
 }
 
+}  // namespace
+
+// The line's assembly called with every callee-saved register (s0-s11, fs0-fs11), gp and tp
+// set to a pattern first: the mask of those it changed (bit i s_i, 12 + i fs_i, 24 gp, 25 tp,
+// 26 sp), each put back. (The compare of the pixels can't see a register the kernel forgot
+// to restore: its caller's values just go wrong later.)
+extern "C" void globe_line_fpu(const kernels::LineSpan* l);
+extern "C" uint32_t line_abi_call(const kernels::LineSpan* l);
+extern "C" {
+uint32_t g_abi_sp;
+}
+asm(R"(
+    .text
+    .align  2
+    .type   line_abi_call, @function
+line_abi_call:
+    .option push
+    .option norelax
+    addi    sp, sp, -112
+    sw      ra, 108(sp)
+    .irp    i, 0,1,2,3,4,5,6,7,8,9,10,11
+    sw      s\i, 104-4*\i(sp)
+    fsw     fs\i, 56-4*\i(sp)
+    .endr
+    sw      gp, 8(sp)
+    sw      tp, 4(sp)
+    lui     t0, %hi(g_abi_sp)
+    sw      sp, %lo(g_abi_sp)(t0)
+    .irp    i, 0,1,2,3,4,5,6,7,8,9,10,11
+    li      s\i, 0x5a5a0000+\i
+    li      t0, 0x3e1e0000+\i
+    fmv.w.x fs\i, t0
+    .endr
+    call    globe_line_fpu
+    li      a0, 0
+    .irp    i, 0,1,2,3,4,5,6,7,8,9,10,11
+    li      t0, 0x5a5a0000+\i
+    beq     t0, s\i, 1f
+    li      t1, 1<<\i
+    or      a0, a0, t1
+1:
+    li      t0, 0x3e1e0000+\i
+    fmv.x.w t1, fs\i
+    beq     t0, t1, 2f
+    li      t1, 1<<(12+\i)
+    or      a0, a0, t1
+2:
+    .endr
+    lui     t0, %hi(g_abi_sp)
+    lw      t1, %lo(g_abi_sp)(t0)
+    beq     t1, sp, 3f
+    li      t2, 1<<26
+    or      a0, a0, t2
+    mv      sp, t1
+3:
+    lw      t1, 8(sp)
+    beq     t1, gp, 4f
+    li      t2, 1<<24
+    or      a0, a0, t2
+    mv      gp, t1
+4:
+    lw      t1, 4(sp)
+    beq     t1, tp, 5f
+    li      t2, 1<<25
+    or      a0, a0, t2
+    mv      tp, t1
+5:
+    .irp    i, 0,1,2,3,4,5,6,7,8,9,10,11
+    lw      s\i, 104-4*\i(sp)
+    flw     fs\i, 56-4*\i(sp)
+    .endr
+    lw      ra, 108(sp)
+    addi    sp, sp, 112
+    ret
+    .option pop
+    .size   line_abi_call, .-line_abi_call
+)");
+
+namespace {
+
 // Lines' pixels: random frames (stride past the width, either byte order), random lines as
 // drawLine sets them up and beyond (columns and rows off every edge, slopes to +-1, widths to
-// 8, any alpha), the whole buffer and its guards compared.
+// 8, any alpha), and now and then the values the assembly treats apart or that sit on its
+// edges; the whole buffer and its guards compared, and the assembly's callee-saved registers.
 int checkLine(int lines) {
     constexpr int G = 64;
     constexpr size_t kTotal = (size_t)1290 * 720 + 2 * G;
     std::vector<uint16_t> ref(kTotal), got(kTotal);
     for (size_t i = 0; i < kTotal; ++i) ref[i] = got[i] = (uint16_t)rnd();  // kept equal while all agree
-    long bad = 0, pixels = 0;
+    long bad = 0, pixels = 0, abiBad = 0;
     for (int k = 0; k < lines; ++k) {
         const bool big = (k % 1000) == 0;
         const int w = big ? 1280 : range(1, 300), h = big ? 720 : range(1, 200), stride = w + ((rnd() & 1) ? 0 : range(1, 9));
@@ -442,12 +525,40 @@ int checkLine(int lines) {
         l.alpha32 = ((rnd() & 3) ? frand(0.05f, 1) : frand(0, 1.5f)) * 32.0f;
         l.colour = (uint16_t)rnd();
         l.swap = (rnd() & 1) != 0;
+        // alpha32 at the a = 0 and a = 32 bounds of an inside pixel (0.5, 31.5) and either side,
+        // 0, -0, negative, tiny, huge, infinite, NaN; hw 0, -0, negative, NaN, -inf, tiny, exact
+        // and wide; y0, xoff or slope NaN, infinite, huge or a zero. (Never hw +inf or huge: then
+        // the C's loop over j would run through 2^32 rows.)
+        if ((rnd() & 7) == 0) {
+            static const float a[] = {-1.0f, -0.0f, 0.0f, 1e-30f, 0.49f, 0.5f, 0.50000006f, 31.499998f, 31.5f,
+                                      32.0f, 47.0f, 1e30f, 3.4028235e38f, NAN, INFINITY, -INFINITY};
+            l.alpha32 = a[rnd() % (sizeof a / sizeof a[0])];
+        }
+        if ((rnd() & 7) == 0) {
+            static const float hws[] = {0.0f, -0.0f, -1.0f, 1e-30f, 0.25f, 0.5f, 1.0f, 2.5f, 20.0f, 150.0f, NAN, -INFINITY};
+            l.hw = hws[rnd() % (sizeof hws / sizeof hws[0])];
+        }
+        if ((rnd() & 15) == 0) {
+            static const float v[] = {NAN, INFINITY, -INFINITY, 1e20f, -1e20f, 0.0f, -0.0f};
+            const int which = (int)(rnd() % 3);
+            float& f = which == 0 ? l.y0 : which == 1 ? l.xoff : l.slope;
+            f = v[rnd() % (sizeof v / sizeof v[0])];
+        } else if ((rnd() & 15) == 0) {
+            // A slope so steep that one column (xi = i + xoff = 0 exactly) is at y0 and those
+            // either side are past +-2^31, where floor saturates: j1 - j0 wraps round there.
+            static const float s[] = {3e9f, -3e9f, 1e10f, -1e10f, 1e30f, -1e30f};
+            l.slope = s[rnd() % (sizeof s / sizeof s[0])];
+            l.xoff = -(float)range(l.i0 - 2, l.i0 + 40);
+        }
         l.px = ref.data() + G;
         kernels::lineSpanC(l);
         l.px = got.data() + G;
-        kernels::usePie = true;
-        kernels::lineSpan(l);
-        pixels += std::max(0, l.i1 - l.i0) * (int)(2 * l.hw + 2);
+        const uint32_t abi = line_abi_call(&l);  // lineSpan's assembly (usePie), watched
+        if (abi) {
+            if (abiBad < 10) printf("ABI: line %d changed callee-saved registers (mask %08x)\n", k, abi);
+            ++abiBad;
+        }
+        if (std::isfinite(l.hw) && l.hw >= 0) pixels += std::max(0, l.i1 - l.i0) * (int)(2 * l.hw + 2);
         if (memcmp(ref.data(), got.data(), total * 2) != 0) {
             if (bad < 10) {
                 size_t i = 0;
@@ -459,8 +570,9 @@ int checkLine(int lines) {
             got = ref;
         }
     }
-    printf("line: %d lines, about %ld pixels covered: %ld differ\n", lines, pixels, bad);
-    return bad == 0 ? 0 : 1;
+    printf("line: %d lines, about %ld pixels covered: %ld differ, %ld left a callee-saved register changed\n", lines,
+           pixels, bad, abiBad);
+    return bad == 0 && abiBad == 0 ? 0 : 1;
 }
 
 // The known answer (test/test_globe/shade_kat.h): the P4's C and its assembly against the hash
