@@ -22,5 +22,8 @@ constexpr uint16_t KNOB = rgb(0x29, 0x80, 0xB9);
 constexpr uint16_t BORDER = rgb(0x44, 0x44, 0x44);
 constexpr uint16_t ERROR = rgb(0xFF, 0x4D, 0x4D);
 constexpr uint16_t AMBER = rgb(0xF3, 0x9C, 0x12);
+// A button with nothing behind it for now: outlined, its label in this (overhead's radar
+// colorDisabled), so it reads as there but unavailable.
+constexpr uint16_t GREYED = rgb(0x4A, 0x55, 0x50);
 
 }  // namespace theme

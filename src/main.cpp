@@ -339,6 +339,7 @@ void asmSearchCheck() {
 //   ##D  the next naked-eye pass's sky dome, ##E the next that vanishes, ##F the next that comes
 //        out of the Earth's shadow, ##I the ISS's details
 //   ##C  the credits (again: the next page), ##T Settings, ##H home
+//   ##Z  on the sky dome: 2x, then 4x, then the whole sky again, following (development builds)
 //   ##K  the globe drawn with the assembly and with the C, compared and timed (the Earth texture
 //        on when it is in use); ##X where the globe reads the Earth texture from, in turn: the
 //        PSRAM copy, the flash in place, none; ##Y the texture's switches, in turn: everything,
@@ -438,6 +439,7 @@ void serialCommands() {
                 goHome();
             }
         }
+        if (c == 'Z' && g_screen == Screen::DOME) skyDomeDevZoom();
         if (c == 'I') {
             if (g_screen == Screen::VIEW) globeLeave();
             if (g_screen == Screen::DOME) skyDomeLeave();
