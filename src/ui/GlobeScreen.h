@@ -18,6 +18,7 @@ void globeSet(int mode, int speed);
 // The frame on the panel into the screen's canvas, for a screenshot (##S): the globe draws
 // into buffers of its own.
 void globeCopyToCanvas();
-// Development: the same Earth drawn with the PIE kernels and with the C, compared pixel for
-// pixel and timed (##K).
+// Development: the same frame (Earth and overlay, as drawn on the screen, in the canvas's layout
+// and a page's) drawn with the PIE kernels and with the C, compared pixel for pixel and timed
+// (##K).
 void globePieCheck();

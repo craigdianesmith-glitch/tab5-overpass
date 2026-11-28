@@ -1,4 +1,4 @@
-// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) include/screen.h; changes: page mode (the panel's framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin(), pageCanvas() and the rest, at the end).
+// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) include/screen.h; changes: page mode (the panel's framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin(), pageCanvas() and the rest, at the end; pageWrites() 28 Nov).
 #pragma once
 
 #include <M5Unified.h>
@@ -213,5 +213,9 @@ M5Canvas *pageCanvas(uint16_t *page);
 void pageFlip(int x = 0, int y = 0, int w = 0, int h = 0);
 // Out of page mode: page 0 shown again, the same as the last page shown.
 void pagesEnd();
+// How many times the pages have been written other than by their screen's own drawing - a flush
+// of the canvas into them all, pagesBegin()'s copy - since boot: when it has changed, a screen
+// that remembers what its pages hold (globe::PageMemory) has to forget it.
+uint32_t pageWrites();
 
 }  // namespace screen

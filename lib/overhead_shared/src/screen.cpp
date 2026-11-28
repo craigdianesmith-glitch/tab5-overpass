@@ -1,4 +1,4 @@
-// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) src/screen.cpp; changes: includes overhead_shared_config.h for the serial timeouts in place of overhead's config.h; page mode (the panel's two or three framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin() and the rest, at the end).
+// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) src/screen.cpp; changes: includes overhead_shared_config.h for the serial timeouts in place of overhead's config.h; page mode (the panel's two or three framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin() and the rest, at the end; pageWrites() 28 Nov).
 #include "screen.h"
 
 #include "overhead_shared_config.h"
@@ -74,6 +74,7 @@ esp_lcd_panel_handle_t g_dpi = nullptr;
 volatile uint32_t g_vsyncs = 0;
 uint32_t g_leftAt[kMaxPages] = {0, 0, 0};   // the vsync count when each page stopped being shown
 bool g_leftPending[kMaxPages] = {false, false, false};
+uint32_t g_pageWrites = 0;  // pageWrites()
 
 struct Rect {
     int16_t x, y, w, h;
@@ -934,6 +935,7 @@ void flush() {
     auto blitOut = [](const Rect &r) {
         blitRect(r);
         if (g_pageMode) {
+            ++g_pageWrites;
             void *shown = g_fb;
             for (int i = 0; i < g_pageCount; ++i) {
                 if (g_pages[i] == shown) continue;
@@ -1206,9 +1208,12 @@ void waitFree(int i) {
 }
 }  // namespace
 
+uint32_t pageWrites() { return g_pageWrites; }
+
 bool pagesBegin() {
     if (!pagesAvailable()) return false;
     if (g_pageMode) return true;
+    ++g_pageWrites;
     if (g_pushing) pushBandWait();
     // The other pages made the same as the one shown (the PPA wrote it: read past the cache).
     esp_cache_msync(g_pages[0], g_fbBytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);

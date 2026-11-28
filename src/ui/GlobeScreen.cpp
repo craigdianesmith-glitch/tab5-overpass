@@ -7,6 +7,7 @@
 #include <freertos/task.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 
 #include "app/AppState.h"
@@ -22,10 +23,13 @@
 namespace {
 
 constexpr int W = 1280, H = 720;
-// The Earth is shaded in bands of rows, alternate bands on each core, so each gets a fair
-// share whatever part of the screen the Earth fills (a top/bottom split left core 0 with
-// 94 ms and core 1 with 27 in the view from outside). A multiple of 12, as globe.h asks.
+// The Earth is shaded in bands of rows, each core taking the next band not yet taken, so each
+// gets a fair share whatever part of the screen the Earth fills (a top/bottom split left core 0
+// with 94 ms and core 1 with 27 in the view from outside). A multiple of 12, as globe.h asks.
+// Each band's lines, stars and markers are drawn right after its Earth, while the band's 69 KB
+// are still in the cache.
 constexpr int BAND = 48;
+constexpr int MAX_BANDS = (W + BAND - 1) / BAND;  // the tallest frame (a page) 1280 rows
 // The bottom bar's buttons: the two views, then the speeds.
 constexpr int BAR_Y = 650, BTN_H = 56, BTN_GAP = 12;
 constexpr int MODE_X = 24, MODE_W = 300;
@@ -49,7 +53,7 @@ int g_lastX = 0, g_lastY = 0, g_startX = 0, g_startY = 0;
 float g_pinchDist = 0;
 // Timing, logged now and then.
 uint32_t g_frames = 0, g_sumUs = 0, g_sumEarthUs = 0, g_worstUs = 0;
-uint32_t g_sumOverlayUs = 0, g_sumFlushUs = 0, g_sumSceneUs = 0;
+uint32_t g_sumOverlayUs = 0, g_sumFlushUs = 0, g_sumSceneUs = 0, g_sumListUs = 0;
 
 // Two frames of the globe's own, in PSRAM: while one goes to the panel (the PPA, rotated, on
 // its own: screen::pushBandStart), both cores draw the next into the other, so the push
@@ -76,22 +80,99 @@ globe::EarthScratch *g_scratch0 = nullptr, *g_scratch1 = nullptr;
 const globe::Style *g_frameStyle = nullptr;
 volatile uint32_t g_workerUs = 0;
 
+// The overlay as a list (globe::buildOverlay), made by core 1 while core 0 starts on the bands;
+// a band drawn before it is ready has its overlay drawn once it is. In PSRAM (140 KB).
+globe::OverlayList *g_list = nullptr;
+bool g_withList = false;          // this frame's bands draw their overlay
+std::atomic<bool> g_listReady{false};
+std::atomic<int> g_nextBand{0};   // the next band not yet taken
+
+// What each page holds (globe::PageMemory): its plain space is not written again frame after
+// frame. One for each page, forgotten whenever anything else may have drawn into the pages.
+constexpr int MAX_PAGES = 3;
+globe::PageMemory *g_mems = nullptr;  // [MAX_PAGES], in PSRAM
+uint16_t *g_memPage[MAX_PAGES] = {nullptr, nullptr, nullptr};
+uint32_t g_pageWritesSeen = 0;
+
+void forgetPages() {
+    for (int i = 0; i < MAX_PAGES; ++i) {
+        g_memPage[i] = nullptr;
+        if (g_mems) g_mems[i].forget();
+    }
+}
+
+globe::PageMemory *memoryFor(uint16_t *page) {
+    if (!g_mems) return nullptr;
+    if (screen::pageWrites() != g_pageWritesSeen) {  // a flush or a copy into the pages
+        g_pageWritesSeen = screen::pageWrites();
+        forgetPages();
+    }
+    for (int i = 0; i < MAX_PAGES; ++i)
+        if (g_memPage[i] == page) return &g_mems[i];
+    for (int i = 0; i < MAX_PAGES; ++i)
+        if (!g_memPage[i]) {
+            g_memPage[i] = page;
+            g_mems[i].forget();
+            return &g_mems[i];
+        }
+    forgetPages();  // more pages than memories: start again
+    g_memPage[0] = page;
+    return &g_mems[0];
+}
+
+// This core's share of the frame's bands: the Earth, then (g_withList) its overlay.
+void drawBands(globe::EarthScratch *scratch) {
+    int pending[MAX_BANDS];
+    int np = 0;
+    const int h = g_frame.height;
+    for (;;) {
+        const int b = g_nextBand.fetch_add(1);
+        if (b * BAND >= h) break;
+        const int y0 = b * BAND, y1 = std::min(y0 + BAND, h);
+        globe::renderEarth(*g_scene, g_view, g_frame, y0, y1, g_frameStyle, scratch);
+        if (!g_withList) continue;
+        if (!g_listReady.load(std::memory_order_acquire)) {
+            if (np < MAX_BANDS) pending[np++] = b;
+            continue;
+        }
+        for (int i = 0; i < np; ++i)
+            globe::drawOverlay(*g_list, g_frame, pending[i] * BAND, std::min(pending[i] * BAND + BAND, h));
+        np = 0;
+        globe::drawOverlay(*g_list, g_frame, y0, y1);
+    }
+    if (!g_withList || !np) return;
+    while (!g_listReady.load(std::memory_order_acquire)) taskYIELD();
+    for (int i = 0; i < np; ++i)
+        globe::drawOverlay(*g_list, g_frame, pending[i] * BAND, std::min(pending[i] * BAND + BAND, h));
+}
+
 void worker(void *) {
     for (;;) {
         xSemaphoreTake(g_go, portMAX_DELAY);
         const uint32_t t0 = micros();
-        for (int b = 1; b * BAND < g_frame.height; b += 2)
-            globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, std::min((b + 1) * BAND, g_frame.height), g_frameStyle,
-                               g_scratch0);
+        drawBands(g_scratch0);
         g_workerUs = micros() - t0;
         xSemaphoreGive(g_done);
     }
 }
 
+// Internal RAM if it can be had (the Earth's working rows are read and written all the time),
+// else PSRAM.
+void *internalOr(size_t bytes) {
+    void *p = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    return p ? p : heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+}
+
 bool setUp() {
     if (!g_scene) g_scene = (globe::Scene *)heap_caps_calloc(1, sizeof(globe::Scene), MALLOC_CAP_SPIRAM);
-    if (!g_scratch0) g_scratch0 = (globe::EarthScratch *)heap_caps_malloc(sizeof(globe::EarthScratch), MALLOC_CAP_INTERNAL);
-    if (!g_scratch1) g_scratch1 = (globe::EarthScratch *)heap_caps_malloc(sizeof(globe::EarthScratch), MALLOC_CAP_INTERNAL);
+    if (!g_scratch0) g_scratch0 = (globe::EarthScratch *)internalOr(sizeof(globe::EarthScratch));
+    if (!g_scratch1) g_scratch1 = (globe::EarthScratch *)internalOr(sizeof(globe::EarthScratch));
+    if (!g_list) g_list = (globe::OverlayList *)heap_caps_malloc(sizeof(globe::OverlayList), MALLOC_CAP_SPIRAM);
+    if (!g_mems) {
+        g_mems = (globe::PageMemory *)heap_caps_malloc(MAX_PAGES * sizeof(globe::PageMemory), MALLOC_CAP_SPIRAM);
+        if (g_mems)
+            for (int i = 0; i < MAX_PAGES; ++i) new (&g_mems[i]) globe::PageMemory();
+    }
     if (!g_go) g_go = xSemaphoreCreateBinary();
     if (!g_done) g_done = xSemaphoreCreateBinary();
     if (!g_worker) xTaskCreatePinnedToCore(worker, "globe", 8192, nullptr, 2, &g_worker, 0);
@@ -105,11 +186,34 @@ bool setUp() {
     }
     g_shown = -1;
     g_pushing = false;
-    return g_scene && g_scratch0 && g_scratch1 && g_go && g_done && g_worker && g_bufs[0] && g_bufs[1];
+    return g_scene && g_scratch0 && g_scratch1 && g_list && g_go && g_done && g_worker && g_bufs[0] && g_bufs[1];
+}
+
+// The page's memory told of screen rect (x, y, w, h) drawn over by the words and buttons (a
+// pixel more each way), in the frame's turned layout.
+void drawn(int x, int y, int w, int h) {
+    if (!g_frame.memory) return;
+    x -= 2, y -= 2, w += 4, h += 4;
+    int fx = x, fy = y, fw = w, fh = h;
+    if (g_frame.turn == 1)  // screen (X, Y) at frame (Y, height - 1 - X)
+        fx = y, fy = g_frame.height - x - w, fw = h, fh = w;
+    else if (g_frame.turn == 3)  // at frame (width - 1 - Y, X)
+        fx = g_frame.width - y - h, fy = x, fw = h, fh = w;
+    globe::markDrawn(*g_frame.memory, g_frame, fx, fy, fw, fh);
+}
+
+// A line of text at (x, y) with the canvas's datum (TL or ML), its box told to the memory.
+void text(const char *str, int x, int y) {
+    auto &c = *g_c;
+    const int tw = c.textWidth(str), th = c.fontHeight();
+    c.drawString(str, x, y);
+    const int top = c.getTextDatum() == ML_DATUM ? y - th / 2 - 1 : y;
+    drawn(x, top, tw + 1, th + 2);
 }
 
 bool button(int x, int y, int w, int h, const char *label, bool on) {
     auto &c = *g_c;
+    drawn(x, y, w, h);
     c.fillRoundRect(x, y, w, h, 10, on ? theme::KNOB : theme::BTN);
     c.setFont(&fonts::Font0);
     c.setTextSize(2);
@@ -133,7 +237,7 @@ void label(const globe::Marker &m, const String &text, uint16_t colour) {
     c.setTextSize(2);
     c.setTextDatum(ML_DATUM);
     c.setTextColor(colour);
-    c.drawString(text, (int)m.x + 14, (int)m.y);
+    ::text(text.c_str(), (int)m.x + 14, (int)m.y);
 }
 
 // The hidden page as a turned frame, and the sprite over it; false outside page mode or for a
@@ -150,6 +254,7 @@ bool pageFrame(M5Canvas *&canvas) {
     canvas = turn ? screen::pageCanvas(page) : nullptr;
     if (!canvas) return false;
     g_frame = {page, H, W, H, false, turn};
+    g_frame.memory = memoryFor(page);
     return true;
 }
 
@@ -168,18 +273,25 @@ void drawFrame(bool quick) {
     }
     auto &c = *g_c;
     g_frameStyle = quick ? &g_dragStyle : &g_style;
-    // The lower half on core 0, the upper half here, then the lines and markers.
+    if (g_frame.memory) globe::prepareMemory(*g_frame.memory, g_frame, g_frameStyle);
+    // Both cores take the bands in turn, Earth and overlay; core 1 makes the overlay's list first
+    // (core 0's first bands have theirs drawn once it is there).
+    g_nextBand.store(0);
+    g_listReady.store(false);
+    g_withList = true;
     xSemaphoreGive(g_go);
     const uint32_t t1 = micros();
-    for (int b = 0; b * BAND < g_frame.height; b += 2)
-        globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, std::min((b + 1) * BAND, g_frame.height), g_frameStyle,
-                           g_scratch1);
+    globe::RenderInfo info;
+    const bool listed = globe::buildOverlay(*g_scene, g_view, g_frame, *g_list, &info, g_frameStyle, BAND);
+    g_listReady.store(true, std::memory_order_release);
+    const uint32_t listUs = micros() - t1;
+    drawBands(g_scratch1);
     const uint32_t ownUs = micros() - t1;
     xSemaphoreTake(g_done, portMAX_DELAY);
     const uint32_t earthUs = micros() - t1;
     const uint32_t t2 = micros();
-    globe::RenderInfo info;
-    globe::renderOverlay(*g_scene, g_view, g_frame, &info, g_frameStyle);
+    // A list too short for the frame (a view pulled far back): its overlay drawn whole after it.
+    if (!listed) globe::renderOverlay(*g_scene, g_view, g_frame, &info, g_frameStyle);
     const uint32_t overlayUs = micros() - t2;
 
     // The words and buttons over it.
@@ -190,7 +302,7 @@ void drawFrame(bool quick) {
     c.setTextSize(3);
     c.setTextDatum(TL_DATUM);
     c.setTextColor(theme::WHITE);
-    c.drawString(g_sat->name().c_str(), 20, 16);
+    text(g_sat->name().c_str(), 20, 16);
     float lat, lon;
     globe::toLatLon(globe::normalize(g_scene->sat), lat, lon);
     const float heightKm = (globe::length(g_scene->sat) - 1.0f) * globe::kEarthRadiusKm;  // the scene is in Earth radii
@@ -199,7 +311,7 @@ void drawFrame(bool quick) {
              lon >= 0 ? 'E' : 'W');
     c.setTextSize(2);
     c.setTextColor(theme::GREY);
-    c.drawString(t, 20, 50);
+    text(t, 20, 50);
     if (g_speed > 0) {
         const time_t sim = (time_t)llround(astro::unixFromJd(g_simJd));
         struct tm tm;
@@ -207,9 +319,10 @@ void drawFrame(bool quick) {
         char st[48];
         strftime(st, sizeof st, "simulated %H:%M:%S UTC", &tm);
         c.setTextColor(theme::AMBER);
-        c.drawString(st, 20, 74);
+        text(st, 20, 74);
     }
     // Back, as ui::drawBackButton() draws it on the screen's canvas.
+    drawn(ui::BACK_X, ui::BACK_Y, ui::BACK_W, ui::BACK_H);
     c.fillRoundRect(ui::BACK_X, ui::BACK_Y, ui::BACK_W, ui::BACK_H, 8, theme::BTN);
     c.setTextSize(2);
     c.setTextDatum(MC_DATUM);
@@ -230,6 +343,7 @@ void drawFrame(bool quick) {
     }
     const uint32_t flushUs = micros() - t3;  // the flip's write-back, or the wait for the last push
     g_sumOverlayUs += overlayUs;
+    g_sumListUs += listUs;
     g_sumFlushUs += flushUs;
     g_sumSceneUs += t1 - t0;
 
@@ -239,15 +353,18 @@ void drawFrame(bool quick) {
     g_sumEarthUs += earthUs;
     if (us > g_worstUs) g_worstUs = us;
     if (g_frames % 30 == 0) {
-        Serial.printf("[globe] %s%s %s: %u frames, average %u us: scene %u, Earth %u (here %u, core 0 %u), lines %u, "
-                      "words and push %u (waiting for the last push %u); worst %u us\n",
+        // Earth: both cores' bands, the Earth and its lines, stars and markers in each, and the
+        // overlay's list made first on this core (list); lines after: the whole overlay drawn
+        // after them, only when the list was too short.
+        Serial.printf("[globe] %s%s %s: %u frames, average %u us: scene %u, Earth and lines %u (list %u; here %u, "
+                      "core 0 %u), lines after %u, words and push %u (waiting for the last push %u); worst %u us\n",
                       paged ? "paged " : "", g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase",
                       quick ? "quick" : "full",
                       (unsigned)g_frames, (unsigned)(g_sumUs / 30), (unsigned)(g_sumSceneUs / 30), (unsigned)(g_sumEarthUs / 30),
-                      (unsigned)ownUs, (unsigned)g_workerUs, (unsigned)(g_sumOverlayUs / 30),
+                      (unsigned)(g_sumListUs / 30), (unsigned)ownUs, (unsigned)g_workerUs, (unsigned)(g_sumOverlayUs / 30),
                       (unsigned)((g_sumUs - g_sumSceneUs - g_sumEarthUs - g_sumOverlayUs) / 30), (unsigned)(g_sumFlushUs / 30),
                       (unsigned)g_worstUs);
-        g_sumUs = g_sumEarthUs = g_worstUs = g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = 0;
+        g_sumUs = g_sumEarthUs = g_worstUs = g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = 0;
     }
     g_lastDrawMs = millis();
 }
@@ -291,7 +408,9 @@ bool globeEnter(uint32_t norad) {
     g_dragStyle.blend = false;  // flat 4x4 blocks while a finger moves (globe.h)
     g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
     g_down = false;
+    forgetPages();
     g_paged = screen::pagesBegin();
+    g_pageWritesSeen = screen::pageWrites();
     if (g_paged) screen::setLiveRect(0, 0, W, H);  // screenshots from the page shown
     drawFrame(false);
     return true;
@@ -375,24 +494,41 @@ void globePieCheck() {
         g_pushing = false;
     }
     globe::buildScene(*g_sat, g_home, g_simJd, *g_scene);
-    uint32_t us[2];
-    for (int k = 0; k < 2; ++k) {
-        globe::kernels::usePie = k == 0;
-        g_frame = {g_bufs[k], W, H, W, true};
-        g_frameStyle = &g_style;
-        const uint32_t t0 = micros();
-        xSemaphoreGive(g_go);
-        for (int b = 0; b * BAND < H; b += 2)
-            globe::renderEarth(*g_scene, g_view, g_frame, b * BAND, (b + 1) * BAND, g_frameStyle, g_scratch1);
-        xSemaphoreTake(g_done, portMAX_DELAY);
-        us[k] = micros() - t0;
+    // Both layouts the screen draws: the canvas's (landscape, M5Canvas's byte order) and a
+    // page's (portrait, turned, native: the block rows' kernel). The whole frame, Earth and
+    // overlay, as drawFrame() draws it, without a page memory.
+    struct Layout {
+        const char *name;
+        int w, h, turn;
+        bool swap;
+    };
+    const Layout layouts[2] = {{"canvas", W, H, 0, true}, {"page", H, W, 1, false}};
+    for (const Layout &L : layouts) {
+        uint32_t us[2];
+        for (int k = 0; k < 2; ++k) {
+            globe::kernels::usePie = k == 0;
+            g_frame = {g_bufs[k], L.w, L.h, L.w, L.swap, L.turn};
+            g_frameStyle = &g_style;
+            const uint32_t t0 = micros();
+            g_nextBand.store(0);
+            g_listReady.store(false);
+            g_withList = true;
+            xSemaphoreGive(g_go);
+            globe::RenderInfo info;
+            const bool listed = globe::buildOverlay(*g_scene, g_view, g_frame, *g_list, &info, g_frameStyle, BAND);
+            g_listReady.store(true, std::memory_order_release);
+            drawBands(g_scratch1);
+            xSemaphoreTake(g_done, portMAX_DELAY);
+            if (!listed) globe::renderOverlay(*g_scene, g_view, g_frame, &info, g_frameStyle);
+            us[k] = micros() - t0;
+        }
+        globe::kernels::usePie = true;
+        uint32_t differ = 0;
+        for (size_t i = 0; i < (size_t)W * H; ++i) differ += g_bufs[0][i] != g_bufs[1][i];
+        Serial.printf("[globe] PIE check (%s, %s): %u of %u pixels differ; Earth and lines %u us with PIE, %u us in C\n",
+                      g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase", L.name, (unsigned)differ,
+                      (unsigned)(W * H), (unsigned)us[0], (unsigned)us[1]);
     }
-    globe::kernels::usePie = true;
-    uint32_t differ = 0;
-    for (size_t i = 0; i < (size_t)W * H; ++i) differ += g_bufs[0][i] != g_bufs[1][i];
-    Serial.printf("[globe] PIE check (%s): %u of %u pixels differ; Earth %u us with PIE, %u us in C\n",
-                  g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase", (unsigned)differ, (unsigned)(W * H),
-                  (unsigned)us[0], (unsigned)us[1]);
     g_shown = -1;
     g_redraw = true;
 }
