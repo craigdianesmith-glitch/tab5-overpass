@@ -54,7 +54,11 @@ echo "built $OUT/check-off.elf, $OUT/check-fast.elf"
 if [ "${COUNT:-0}" = 1 ]; then
     QC=${QEMU_COUNT:?QEMU_COUNT: qemu-pie built with plugins}
     PL=${INSN_PLUGIN:?INSN_PLUGIN: its tests/tcg/plugins/libinsn.so}
-    n() { "$QC" -plugin "$PL" -d plugin "$OUT/check-fast.elf" bench "$@" 2>&1 | awk '/total insns/ {print $3}'; }
+    # inline=on and a log file: the plugin's total (qemu 11's libinsn prints nothing otherwise).
+    n() {
+        "$QC" -plugin "$PL,inline=on" -d plugin -D "$OUT/insn.log" "$OUT/check-fast.elf" bench "$@" >/dev/null
+        awk '/total insns/ {print $3}' "$OUT/insn.log"
+    }
     per() {  # instructions per repetition: (2N - N) / N
         local a b
         a=$(n "$1" "$2" "$3"); b=$(n "$1" $((2 * $2)) "$3")
