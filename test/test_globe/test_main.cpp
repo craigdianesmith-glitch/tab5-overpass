@@ -578,6 +578,390 @@ static void page_memory_keeps_the_picture() {
     }
 }
 
+// --- Covers: the owner's buttons over the pages ----------------------------------------------------
+// The Tab5's canvas as the owner draws on it: M5GFX's fillRoundRect (LGFXBase.inl at the commit
+// platformio.ini pins) verbatim but for where its spans go - into a frame, turned as the page is -
+// and clipped as setClipRect() clips (every span cut to the clip). An opaque block for a label.
+struct CoverPainter {
+    uint16_t* px;
+    int fw, fh, turn;              // the frame's; the screen is fh x fw turned, fw x fh not
+    int sw, sh;                    // the screen's
+    int cl, cr, ct, cb;            // the clip, inclusive
+    uint16_t colour = 0;
+    CoverPainter(uint16_t* p, int w, int h, int t) : px(p), fw(w), fh(h), turn(t) {
+        sw = t ? h : w, sh = t ? w : h;
+        noClip();
+    }
+    void noClip() { cl = 0, cr = sw - 1, ct = 0, cb = sh - 1; }
+    void clip(int x, int y, int w, int h) {  // LGFXBase::setClipRect
+        if (x < 0) { w += x; x = 0; }
+        if (w > sw - x) w = sw - x;
+        if (w < 1) { x = 0; w = 0; }
+        cl = x, cr = x + w - 1;
+        if (y < 0) { h += y; y = 0; }
+        if (h > sh - y) h = sh - y;
+        if (h < 1) { y = 0; h = 0; }
+        ct = y, cb = y + h - 1;
+    }
+    void put(int X, int Y) {
+        const int x = turn == 1 ? Y : turn == 3 ? fw - 1 - Y : X, y = turn == 1 ? fh - 1 - X : turn == 3 ? X : Y;
+        px[(size_t)y * fw + x] = colour;
+    }
+    void writeFillRect(int32_t x, int32_t y, int32_t w, int32_t h) {
+        if (x < cl) { w += x - cl; x = cl; }
+        if (w > cr + 1 - x) w = cr + 1 - x;
+        if (w < 1) return;
+        if (y < ct) { h += y - ct; y = ct; }
+        if (h > cb + 1 - y) h = cb + 1 - y;
+        if (h < 1) return;
+        for (int j = y; j < y + h; ++j)
+            for (int i = x; i < x + w; ++i) put(i, j);
+    }
+    void writeFastHLine(int32_t x, int32_t y, int32_t w) {
+        if (y < ct || y > cb) return;
+        if (x < cl) { w += x - cl; x = cl; }
+        if (w > cr + 1 - x) w = cr + 1 - x;
+        if (w < 1) return;
+        for (int i = x; i < x + w; ++i) put(i, y);
+    }
+    void fillRoundRect(int32_t x, int32_t y, int32_t w, int32_t h, int32_t r) {
+        int32_t y2 = y + r;
+        int32_t y1 = y + h - r - 1;
+        int32_t ddF_y = -(r << 1);
+        int32_t delta = w + ddF_y;
+        writeFillRect(x, y2, w, h + ddF_y);
+        int32_t x0 = x + r;
+        int32_t f = 1 - r;
+        int32_t ddF_x = 1;
+        int32_t len = 0;
+        for (int32_t i = 0; i <= r; i++) {
+            len++;
+            if (f >= 0) {
+                writeFillRect(x0 - r, y2 - i, (r << 1) + delta, len);
+                writeFillRect(x0 - r, y1 + i - len + 1, (r << 1) + delta, len);
+                if (i == r) break;
+                len = 0;
+                writeFastHLine(x0 - i, y1 + r, (i << 1) + delta);
+                ddF_y += 2;
+                f += ddF_y;
+                writeFastHLine(x0 - i, y2 - r, (i << 1) + delta);
+                r--;
+            }
+            ddF_x += 2;
+            f += ddF_x;
+        }
+    }
+};
+
+// GlobeScreen's buttons: Back, the two views, the three speeds; the label a white block the size of
+// Font0's at size 2 (12 x 16 a letter), centred.
+struct OwnerButton {
+    int x, y, w, h, r, letters;
+};
+static const OwnerButton kOwnerButtons[] = {{1140, 8, 124, 44, 8, 4},   {24, 650, 300, 56, 10, 18},
+                                            {336, 650, 300, 56, 10, 12}, {672, 650, 110, 56, 10, 4},
+                                            {794, 650, 110, 56, 10, 3},  {916, 650, 110, 56, 10, 3}};
+static void labelBox(const OwnerButton& b, int dx, int& x, int& y, int& w, int& h) {
+    w = 12 * b.letters, h = 16, x = b.x + dx + b.w / 2 - (w >> 1), y = b.y + b.h / 2 - (h >> 1);
+}
+static void paintButton(CoverPainter& p, const OwnerButton& b, int dx, bool on) {
+    p.colour = on ? 0x2C17 : 0x29EA;
+    p.fillRoundRect(b.x + dx, b.y, b.w, b.h, b.r);
+    int x, y, w, h;
+    labelBox(b, dx, x, y, w, h);
+    p.colour = 0xFFFF;
+    p.writeFillRect(x, y, w, h);
+}
+// GlobeScreen's drawn(): a screen box (2 pixels more each way) marked in the turned frame.
+static void ownerDrawn(PageMemory& m, const Frame& f, int x, int y, int w, int h) {
+    x -= 2, y -= 2, w += 4, h += 4;
+    if (f.turn == 1)
+        markDrawn(m, f, y, f.height - x - w, h, w);
+    else if (f.turn == 3)
+        markDrawn(m, f, f.width - y - h, x, h, w);
+    else
+        markDrawn(m, f, x, y, w, h);
+}
+
+// A cover's pixels are M5GFX's: coverColumn() and coverHolds() against the painter's own, for every
+// radius and a spread of sizes.
+static void cover_columns_are_m5gfx_round_rects() {
+    for (int r = 0; r <= PageMemory::kMaxRadius; ++r)
+        for (int w : {2 * r + 1, 2 * r + 2, 2 * r + 6, 3 * r + 17})
+            for (int h : {2 * r + 1, 2 * r + 3, 4 * r + 9}) {
+                const int fw = w + 6, fh = h + 6;
+                std::vector<uint16_t> px((size_t)fw * fh, 0);
+                CoverPainter p(px.data(), fw, fh, 0);
+                p.colour = 1;
+                p.fillRoundRect(3, 3, w, h, r);
+                const Cover c{3, 3, w, h, r, 1};
+                for (int x = 0; x < fw; ++x) {
+                    int top = -1, bottom = -1, n = 0;
+                    for (int y = 0; y < fh; ++y)
+                        if (px[(size_t)y * fw + x]) top = top < 0 ? y : top, bottom = y + 1, ++n;
+                    int t, b;
+                    const bool in = coverColumn(c, x, t, b);
+                    TEST_ASSERT_EQUAL(n > 0, in);
+                    if (!in) continue;
+                    TEST_ASSERT_EQUAL_INT(bottom - top, n);  // one run a column
+                    TEST_ASSERT_EQUAL_INT(top, t);
+                    TEST_ASSERT_EQUAL_INT(bottom, b);
+                }
+                TEST_ASSERT_TRUE(coverHolds(c, 3 + r, 3, w - 2 * r, h));
+                TEST_ASSERT_TRUE(r == 0 || !coverHolds(c, 3, 3, 1, h));
+            }
+    // And in a frame, turned or not: each frame row's columns as PageMemory::CoverRows says them are
+    // the painter's.
+    static PageMemory m;
+    for (int r : {0, 1, 2, 5, 8, 10, 17, 31})
+        for (int k = 0; k < 3; ++k) {
+            const int w = k == 0 ? 2 * r + 1 : k == 1 ? 3 * r + 17 : 4 * r + 9, h = k == 0 ? 2 * r + 3 : k == 1 ? 2 * r + 1 : 3 * r + 5;
+            for (int turn : {0, 1, 3}) {
+                const int sw = w + 20, sh = h + 20, fw = turn ? sh : sw, fh = turn ? sw : sh;
+                std::vector<uint16_t> px((size_t)fw * fh, 0);
+                CoverPainter p(px.data(), fw, fh, turn);
+                p.colour = 1;
+                p.fillRoundRect(7, 5, w, h, r);
+                Frame f{px.data(), fw, fh, fw, false, turn};
+                m.forget();
+                prepareMemory(m, f);
+                const Cover c{7, 5, w, h, r, 1};
+                TEST_ASSERT_TRUE(setCovers(m, f, &c, 1));
+                const PageMemory::CoverRows& cr = m.cover[0];
+                for (int y = 0; y < fh; ++y) {
+                    int a = -1, b = -1, n = 0;
+                    for (int x = 0; x < fw; ++x)
+                        if (px[(size_t)y * fw + x]) a = a < 0 ? x : a, b = x + 1, ++n;
+                    const bool in = y >= cr.y0 && y < cr.y1;
+                    TEST_ASSERT_EQUAL(n > 0, in);
+                    TEST_ASSERT_EQUAL_INT(in ? y + 1 : 0, m.coverAt[y] ? y + 1 : 0);
+                    if (!in) continue;
+                    const int d = std::min(y - cr.y0, cr.y1 - 1 - y), inset = d < cr.n ? cr.inset[d] : 0;
+                    TEST_ASSERT_EQUAL_INT(b - a, n);
+                    TEST_ASSERT_EQUAL_INT(a, cr.x0 + inset);
+                    TEST_ASSERT_EQUAL_INT(b, cr.x1 - inset);
+                }
+            }
+        }
+}
+
+// Frame after frame over three pages in turn, GlobeScreen's buttons as covers and painted again
+// only where coverToPaint() says, through the canvas's clip: each page holds what a fresh buffer
+// drawn the old way would (every pixel rendered, the words over it, every button painted whole) -
+// in both views, the Earth under the bar and not, stars, quick and full styles and the texture's
+// per-pixel detail, bands of any size in any order, the overlay band by band and whole after
+// (renderOverlay's fallback), a button's state changing, the "Home" label across the bar, a page
+// drawn over behind the memory's back, the Tab5 turned over (turn 1 to 3, the memory kept), the
+// covers gone for a frame and the bar moved for two. Then the same frame again and again over the
+// pages: nothing of the buttons painted at all.
+static void covers_keep_the_picture() {
+    static PageMemory mems[3];
+    static OverlayList list;
+    static EarthScratch s0, s1;
+    static const std::vector<uint8_t> tex = synth_earth::make(1);
+    const int fw = H, fh = W;  // pages: portrait, turned
+    std::vector<uint16_t> pages[3], ref((size_t)fw * fh);
+    for (int p = 0; p < 3; ++p) pages[p].assign((size_t)fw * fh, (uint16_t)(0x3333 * (p + 1))), mems[p].forget();
+    uint32_t seed = 12345;
+    auto rnd = [&seed](int n) {
+        seed = seed * 1664525u + 1013904223u;
+        return (int)((seed >> 8) % (uint32_t)n);
+    };
+    long coverRows = 0, painted = 0;
+    int steadyFrames = 0, prevTurn[3] = {}, prevDx[3] = {};
+    bool prevUsed[3] = {};
+    uint16_t prevKey[3][6] = {};
+    constexpr int kFrames = 54, kQuiet = 6;
+    for (int fr = 0; fr < kFrames + kQuiet; ++fr) {
+        const bool quiet = fr >= kFrames;
+        const int p = fr % 3;
+        const int turn = fr < 27 || quiet ? 1 : 3;
+        const bool chase = !quiet && (fr / 9) % 2 == 1;
+        Scene s = sceneOver(50.0f + (quiet ? 0 : fr) * 0.3f, -6.0f + (quiet ? 0 : fr) * 0.8f, 420);
+        s.trackCount = 0;
+        View v;
+        v.mode = chase ? ViewMode::Chase : ViewMode::Satellite;
+        // The satellite's view: the disc's foot under the middle buttons (zoom 1) or well above the
+        // bar (zoom 3); from outside the Earth fills the bottom of the screen.
+        v.zoom = quiet || (!chase && fr % 2) ? 3.0f : 1.0f;
+        if (!quiet) v.pitchDeg = (float)(rnd(9) - 4) * (chase ? 3.0f : 1.5f);
+        Style st;
+        if (!quiet) {
+            st.blend = fr % 4 != 2;
+            static const int kSteps[] = {0, 2, 3, 4, 0, 4};
+            st.shadeStep = kSteps[fr % 6];
+            if (fr % 5 >= 3) st.earth = tex.data(), st.earthDetailPx = 1000.0f, st.earthLevelTexels = 1e9f;
+        }
+        if (fr == 17) {  // drawn over behind the memory's back
+            std::fill(pages[p].begin(), pages[p].end(), 0x0F0F);
+            mems[p].forget();
+        }
+        Frame f{pages[p].data(), fw, fh, fw, false, turn};
+        f.memory = &mems[p];
+        prepareMemory(mems[p], f, &st);
+        // The owner's buttons: none for a frame (drawn the old way), the bar moved for two.
+        const int dx = fr == 41 || fr == 42 ? 3 : 0;
+        const int speed = quiet ? 0 : (fr / 13) % 3;
+        const bool useCovers = fr != 40;
+        Cover covers[6];
+        bool on[6];
+        for (int i = 0; i < 6; ++i) {
+            const OwnerButton& b = kOwnerButtons[i];
+            const int bx = b.x + (i ? dx : 0);
+            on[i] = i == 1 ? !chase : i == 2 ? chase : i >= 3 && i - 3 == speed;
+            covers[i] = Cover{bx, b.y, b.w, b.h, b.r, (uint16_t)(1 + 2 * i + on[i])};
+            int lx, ly, lw, lh;
+            labelBox(b, i ? dx : 0, lx, ly, lw, lh);
+            TEST_ASSERT_TRUE(coverHolds(covers[i], lx, ly, lw, lh));
+        }
+        TEST_ASSERT_TRUE(setCovers(mems[p], f, covers, useCovers ? 6 : 0));
+        // The frame: bands of 12 to 96 rows in a random order; the overlay drawn into each, or (now
+        // and then) whole after them as for a list too short.
+        const bool listed = fr % 5 != 1;
+        if (listed) TEST_ASSERT_TRUE(buildOverlay(s, v, f, list, nullptr, &st));
+        int bands[128], nb = 0;
+        for (int y = 0; y < fh;) {
+            const int rows = 12 * (1 + rnd(8));
+            bands[nb++] = y | (std::min(fh, y + rows) << 16);
+            y += rows;
+        }
+        for (int i = nb - 1; i > 0; --i) std::swap(bands[i], bands[rnd(i + 1)]);
+        for (int i = 0; i < nb; ++i) {
+            const int y0 = bands[i] & 0xffff, y1 = bands[i] >> 16;
+            renderEarth(s, v, f, y0, y1, &st, i & 1 ? &s1 : &s0);
+            if (listed) drawOverlay(list, f, y0, y1);
+        }
+        if (!listed) renderOverlay(s, v, f, nullptr, &st);
+        // The owner's words: the "Home" label, across the bar now and then, then the buttons.
+        const int hx = 60 + (fr * 157) % 1000, hy = quiet ? 300 : 560 + (fr * 37) % 150, hw = 48, hh = 16;
+        CoverPainter pp(pages[p].data(), fw, fh, turn);
+        pp.colour = 0xFFE0;
+        pp.writeFillRect(hx, hy, hw, hh);
+        ownerDrawn(mems[p], f, hx, hy, hw, hh);
+        int paintedNow = 0;
+        for (int i = 0; i < 6; ++i) {
+            const OwnerButton& b = kOwnerButtons[i];
+            const int bdx = i ? dx : 0;
+            if (!useCovers) {
+                ownerDrawn(mems[p], f, b.x + bdx, b.y, b.w, b.h);
+                paintButton(pp, b, bdx, on[i]);
+                continue;
+            }
+            int next = 0, x, y, w, h;
+            while (coverToPaint(mems[p], f, i, next, x, y, w, h)) {
+                pp.clip(x, y, w, h);
+                paintButton(pp, b, bdx, on[i]);
+                paintedNow += turn ? w : h;
+            }
+            pp.noClip();
+            coverPainted(mems[p], f, i);
+            coverRows += b.w;
+        }
+        painted += paintedNow;
+        // With the page's buttons as they were the last time it was drawn, only the columns under the
+        // label (its box as drawn() marks it) are painted again: the Earth, the lines and the stars
+        // never make the owner paint.
+        bool steady = useCovers && prevUsed[p] && prevTurn[p] == turn && prevDx[p] == dx && fr != 17;
+        int expected = 0;
+        for (int i = 0; i < 6; ++i) {
+            const OwnerButton& b = kOwnerButtons[i];
+            steady = steady && prevKey[p][i] == covers[i].key;
+            const int bx = b.x + (i ? dx : 0);
+            if (hy - 2 < b.y + b.h && hy + hh + 2 > b.y)
+                expected += std::max(0, std::min(hx + hw + 2, bx + b.w) - std::max(hx - 2, bx));
+        }
+        if (steady) TEST_ASSERT_EQUAL_INT(expected, paintedNow);
+        steadyFrames += steady;
+        prevUsed[p] = useCovers, prevTurn[p] = turn, prevDx[p] = dx;
+        for (int i = 0; i < 6; ++i) prevKey[p][i] = covers[i].key;
+        // The same frame the old way, into a fresh buffer.
+        std::fill(ref.begin(), ref.end(), (uint16_t)0xDEAD);
+        const Frame fref{ref.data(), fw, fh, fw, false, turn};
+        render(s, v, fref, nullptr, &st);
+        CoverPainter rp(ref.data(), fw, fh, turn);
+        rp.colour = 0xFFE0;
+        rp.writeFillRect(hx, hy, hw, hh);
+        for (int i = 0; i < 6; ++i) paintButton(rp, kOwnerButtons[i], i ? dx : 0, on[i]);
+        size_t diff = 0;
+        while (diff < ref.size() && ref[diff] == pages[p][diff]) ++diff;
+        if (diff < ref.size()) {
+            char msg[160];
+            snprintf(msg, sizeof msg, "frame %d (page %d, turn %d, %s): frame pixel (%d, %d) is %04x, not %04x", fr, p,
+                     turn, chase ? "chase" : "satellite", (int)(diff % fw), (int)(diff / fw), pages[p][diff], ref[diff]);
+            TEST_FAIL_MESSAGE(msg);
+        }
+        // The same frame again on every page, nothing over the bar: no button painted at all.
+        if (fr >= kFrames + 3) TEST_ASSERT_EQUAL_INT(0, paintedNow);
+    }
+    printf("covers: %ld of %ld button columns painted again over %d frames (%d with the buttons as they were)\n",
+           painted, coverRows, kFrames + kQuiet, steadyFrames);
+    TEST_ASSERT_TRUE(steadyFrames >= 15);
+}
+
+// Not turned (turn 0), a cover's rows are the screen's: the bar's buttons share them, so setCovers()
+// refuses them all together. A 960-pixel frame (PageMemory's widest), Back moved into it, Back and
+// the last speed button (cut by the frame's edge) as covers and the rest drawn as without (marked,
+// painted whole) over the same rows: the same picture, and the same quiet once nothing changes.
+static void covers_keep_the_picture_unturned() {
+    static PageMemory mems[3];
+    const int fw = PageMemory::kMaxWidth, fh = H;
+    OwnerButton buttons[6];
+    for (int i = 0; i < 6; ++i) buttons[i] = kOwnerButtons[i];
+    buttons[0].x = fw - 140;
+    const int covered[2] = {0, 5};
+    std::vector<uint16_t> pages[3], ref((size_t)fw * fh);
+    for (int p = 0; p < 3; ++p) pages[p].assign((size_t)fw * fh, (uint16_t)0x4444), mems[p].forget();
+    for (int fr = 0; fr < 9; ++fr) {
+        const int p = fr % 3;
+        const Scene s = sceneOver(50.0f + fr * 0.5f, -6.0f, 420);
+        View v;
+        v.mode = fr % 2 ? ViewMode::Chase : ViewMode::Satellite;
+        if (fr >= 6) v = View{}, v.zoom = 3.0f;
+        Style st;
+        Frame f{pages[p].data(), fw, fh, fw, false, 0};
+        f.memory = &mems[p];
+        prepareMemory(mems[p], f, &st);
+        bool on[6];
+        Cover covers[6];
+        for (int i = 0; i < 6; ++i) {
+            const OwnerButton& b = buttons[i];
+            on[i] = i == 5 && fr < 4;  // one toggles
+            covers[i] = Cover{b.x, b.y, b.w, b.h, b.r, (uint16_t)(1 + 2 * i + on[i])};
+        }
+        if (fr == 0) TEST_ASSERT_FALSE(setCovers(mems[p], f, covers, 6));
+        const Cover two[2] = {covers[covered[0]], covers[covered[1]]};
+        TEST_ASSERT_TRUE(setCovers(mems[p], f, two, 2));
+        renderEarth(s, v, f, 0, 360, &st);
+        renderEarth(s, v, f, 360, fh, &st);
+        renderOverlay(s, v, f, nullptr, &st);
+        CoverPainter pp(pages[p].data(), fw, fh, 0);
+        int paintedNow = 0;
+        for (int i = 0; i < 6; ++i) {
+            const OwnerButton& b = buttons[i];
+            const int k = i == covered[0] ? 0 : i == covered[1] ? 1 : -1;
+            if (k < 0) {
+                ownerDrawn(mems[p], f, b.x, b.y, b.w, b.h);
+                paintButton(pp, b, 0, on[i]);
+                continue;
+            }
+            int next = 0, x, y, w, h;
+            while (coverToPaint(mems[p], f, k, next, x, y, w, h)) {
+                pp.clip(x, y, w, h);
+                paintButton(pp, b, 0, on[i]);
+                paintedNow += h;
+            }
+            pp.noClip();
+            coverPainted(mems[p], f, k);
+        }
+        const Frame fref{ref.data(), fw, fh, fw, false, 0};
+        render(s, v, fref, nullptr, &st);
+        CoverPainter rp(ref.data(), fw, fh, 0);
+        for (int i = 0; i < 6; ++i) paintButton(rp, buttons[i], 0, on[i]);
+        TEST_ASSERT_EQUAL_MEMORY(ref.data(), pages[p].data(), ref.size() * 2);
+        if (fr >= 7) TEST_ASSERT_EQUAL_INT(0, paintedNow);
+    }
+}
+
 // --- The Earth texture ----------------------------------------------------------------------------
 static const std::vector<uint8_t>& synthEarth() {
     static const std::vector<uint8_t> t = synth_earth::make(1);
@@ -1187,6 +1571,9 @@ int main(int, char**) {
     RUN_TEST(turned_frames_hold_the_same_picture);
     RUN_TEST(overlay_drawn_in_bands_is_the_same_picture);
     RUN_TEST(page_memory_keeps_the_picture);
+    RUN_TEST(cover_columns_are_m5gfx_round_rects);
+    RUN_TEST(covers_keep_the_picture);
+    RUN_TEST(covers_keep_the_picture_unturned);
     RUN_TEST(textured_shading_gives_the_p4s_bits);
     RUN_TEST(texture_renders_and_falls_back_to_flat);
     RUN_TEST(texture_level_by_ray_spacing);

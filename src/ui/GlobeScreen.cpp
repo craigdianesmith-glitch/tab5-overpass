@@ -282,8 +282,8 @@ void freeFrames() {
     }
 }
 
-// The page's memory told of screen rect (x, y, w, h) drawn over by the words and buttons (a
-// pixel more each way), in the frame's turned layout.
+// The page's memory told of screen rect (x, y, w, h) drawn over by the words (and the buttons when
+// they aren't the page's covers), a pixel more each way, in the frame's turned layout.
 void drawn(int x, int y, int w, int h) {
     if (!g_frame.memory) return;
     x -= 2, y -= 2, w += 4, h += 4;
@@ -304,16 +304,79 @@ void text(const char *str, int x, int y) {
     drawn(x, top, tw + 1, th + 2);
 }
 
-bool button(int x, int y, int w, int h, const char *label, bool on) {
+// Back (as ui::drawBackButton() draws it on the screen's canvas, but for the corners) and the bottom
+// bar's buttons: the two views, then the speeds. Drawn over every frame; in page mode they are the
+// page's covers (globe::setCovers): the frame leaves their pixels alone and they are painted again
+// only where the page doesn't hold them already - where the words went over them since, or their
+// look changed - through the canvas's clip (M5GFX's fillRoundRect and drawString write exactly
+// their unclipped pixels inside a clip and none outside it). Over plain space nothing of them is
+// written at all; the picture is the same.
+struct Button {
+    int x, y, w, h, r;
+    const char *label;
+    bool on;
+};
+constexpr int BUTTONS = 6;
+Button g_buttons[BUTTONS];
+bool g_covered = false;  // this frame's buttons are its page's covers
+
+void layButtons() {
+    g_buttons[0] = {ui::BACK_X, ui::BACK_Y, ui::BACK_W, ui::BACK_H, 8, "Back", false};
+    g_buttons[1] = {MODE_X, BAR_Y, MODE_W, BTN_H, 10, "From the satellite", g_view.mode == globe::ViewMode::Satellite};
+    g_buttons[2] = {MODE_X + MODE_W + BTN_GAP, BAR_Y, MODE_W, BTN_H, 10, "From outside",
+                    g_view.mode == globe::ViewMode::Chase};
+    for (int i = 0; i < 3; ++i)
+        g_buttons[3 + i] = {SPEED_X + i * (SPEED_W + BTN_GAP), BAR_Y, SPEED_W, BTN_H, 10, kSpeedNames[i], g_speed == i};
+}
+
+void drawButton(const Button &b) {
     auto &c = *g_c;
-    drawn(x, y, w, h);
-    c.fillRoundRect(x, y, w, h, 10, on ? theme::KNOB : theme::BTN);
+    c.fillRoundRect(b.x, b.y, b.w, b.h, b.r, b.on ? theme::KNOB : theme::BTN);
     c.setFont(&fonts::Font0);
     c.setTextSize(2);
     c.setTextDatum(MC_DATUM);
     c.setTextColor(theme::WHITE);
-    c.drawString(label, x + w / 2, y + h / 2);
-    return true;
+    c.drawString(b.label, b.x + b.w / 2, b.y + b.h / 2);
+}
+
+// The buttons as the page's covers, before the frame's bands: a button's key is its place in the
+// list and its state (its label and colours follow from them). False - drawn as before, marked and
+// painted whole - without a page memory, or if a label didn't lie within its button.
+bool coverButtons() {
+    if (!g_frame.memory) return false;
+    auto &c = *g_c;
+    c.setFont(&fonts::Font0);
+    c.setTextSize(2);
+    globe::Cover covers[BUTTONS];
+    bool fit = true;
+    for (int i = 0; i < BUTTONS; ++i) {
+        const Button &b = g_buttons[i];
+        covers[i] = {b.x, b.y, b.w, b.h, b.r, (uint16_t)(1 + 2 * i + (b.on ? 1 : 0))};
+        // drawString's box with MC_DATUM: its width and height, centred as it centres them.
+        const int tw = c.textWidth(b.label), th = c.fontHeight();
+        fit = fit && globe::coverHolds(covers[i], b.x + b.w / 2 - (tw >> 1), b.y + b.h / 2 - (th >> 1), tw, th);
+    }
+    return globe::setCovers(*g_frame.memory, g_frame, covers, fit ? BUTTONS : 0) && fit;
+}
+
+// After the words: each button whole, or (covers) only the screen columns the page needs again.
+void drawButtons() {
+    auto &c = *g_c;
+    for (int i = 0; i < BUTTONS; ++i) {
+        const Button &b = g_buttons[i];
+        if (!g_covered) {
+            drawn(b.x, b.y, b.w, b.h);
+            drawButton(b);
+            continue;
+        }
+        int next = 0, x, y, w, h;
+        while (globe::coverToPaint(*g_frame.memory, g_frame, i, next, x, y, w, h)) {
+            c.setClipRect(x, y, w, h);
+            drawButton(b);
+        }
+        c.clearClipRect();
+        globe::coverPainted(*g_frame.memory, g_frame, i);
+    }
 }
 
 // A marker's place on the screen (the frame's may be turned).
@@ -370,6 +433,8 @@ void drawFrame(bool quick) {
     g_frameStyle = quick ? &g_dragStyle : &g_style;
     if (g_frame.memory) globe::prepareMemory(*g_frame.memory, g_frame, g_frameStyle);
     globe::prepareEarth(*g_scene, g_view, g_frame, g_frameStyle);  // what both cores' bands share
+    layButtons();
+    g_covered = coverButtons();
     // Both cores take the bands in turn, Earth and overlay; core 1 makes the overlay's list first
     // (core 0's first bands have theirs drawn once it is there).
     g_nextBand.store(0);
@@ -426,17 +491,7 @@ void drawFrame(bool quick) {
         c.setTextColor(amber ? theme::AMBER : theme::GREY);
         text(ct, 20, g_speed > 0 ? 98 : 74);
     }
-    // Back, as ui::drawBackButton() draws it on the screen's canvas.
-    drawn(ui::BACK_X, ui::BACK_Y, ui::BACK_W, ui::BACK_H);
-    c.fillRoundRect(ui::BACK_X, ui::BACK_Y, ui::BACK_W, ui::BACK_H, 8, theme::BTN);
-    c.setTextSize(2);
-    c.setTextDatum(MC_DATUM);
-    c.setTextColor(theme::WHITE);
-    c.drawString("Back", ui::BACK_X + ui::BACK_W / 2, ui::BACK_Y + ui::BACK_H / 2);
-    button(MODE_X, BAR_Y, MODE_W, BTN_H, "From the satellite", g_view.mode == globe::ViewMode::Satellite);
-    button(MODE_X + MODE_W + BTN_GAP, BAR_Y, MODE_W, BTN_H, "From outside", g_view.mode == globe::ViewMode::Chase);
-    for (int i = 0; i < 3; ++i)
-        button(SPEED_X + i * (SPEED_W + BTN_GAP), BAR_Y, SPEED_W, BTN_H, kSpeedNames[i], g_speed == i);
+    drawButtons();
     // The previous frame's push done, this one's started; the next is drawn while it goes.
     const uint32_t t3 = micros();
     if (paged) {

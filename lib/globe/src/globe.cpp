@@ -75,12 +75,127 @@ bool memoryReady(const PageMemory* m, const Canvas& cv) {
     return m && m->ready && m->pixels == cv.px && m->width == cv.w && m->height == cv.h && m->stride == cv.stride;
 }
 
+// The pieces holding any of a row's pixels [a, b) (none when a >= b).
+inline uint32_t piecesOf(int a, int b, int ph) {
+    return a >= b ? 0u : lowBits(((b - 1 + ph) >> 5) + 1) & ~lowBits((a + ph) >> 5);
+}
+
+// The cover over frame row y (PageMemory::CoverRows): its columns [lo, hi) clipped to [0, w);
+// false for none.
+inline bool coverOf(const PageMemory& m, int w, int y, int& lo, int& hi) {
+    const int at = m.coverAt[y];
+    if (!at) return false;
+    const PageMemory::CoverRows& c = m.cover[at - 1];
+    const int d = std::min(y - c.y0, c.y1 - 1 - y);
+    const int in = d < c.n ? c.inset[d] : 0;
+    lo = std::max(0, c.x0 + in), hi = std::min(w, c.x1 - in);
+    return lo < hi;
+}
+
+// Whether frame pixel (x, y) is a cover's (y within the canvas's rows).
+inline bool underCover(const PageMemory* m, const Canvas& cv, int x, int y) {
+    int lo, hi;
+    return m && m->covers && y >= cv.ylo && y < cv.yhi && coverOf(*m, cv.w, y, lo, hi) && x >= lo && x < hi;
+}
+
+// A cover's pixels kept and put back round something that draws over them (PageMemory's covers):
+// the Earth's blocks cut by a cover's edges (the blocks wholly under it are not drawn at all), an
+// overlay line (its kernel draws anywhere in its box). The cover then holds the owner's paint
+// still. A row whose pixels don't fit is left to the owner to paint again.
+template <int kPx, int kSegs>
+struct CoverKeep {
+    uint16_t px[kPx];
+    struct Seg {
+        uint16_t* at;
+        int16_t n, off;
+    } seg[kSegs];
+    int segs = 0, used = 0;
+
+    // The Earth: rows y0 .. y0 + rows - 1 (rows <= 4), blocks [bxa, bxb) of S pixels. [s0, s1): the
+    // blocks under the cover in every row, not to be drawn (s0 = s1 = bxb: none); the cover's pixels
+    // in the others kept.
+    void blocks(PageMemory& m, const Canvas& cv, int y0, int rows, int S, int bxa, int bxb, int& s0, int& s1) {
+        s0 = s1 = bxb;
+        int lo[4], hi[4];
+        bool all = true, any = false;
+        for (int r = 0; r < rows; ++r) {
+            const bool has = coverOf(m, cv.w, y0 + r, lo[r], hi[r]);
+            if (!has) lo[r] = hi[r] = 0;
+            all = all && has, any = any || has;
+        }
+        if (!any) return;
+        if (all) {
+            int a = bxa, b = bxb;
+            for (int r = 0; r < rows; ++r) a = std::max(a, (lo[r] + S - 1) / S), b = std::min(b, hi[r] / S);
+            if (a < b) s0 = a, s1 = b;
+        }
+        const int xa = S * bxa, xe = std::min(cv.w, S * bxb);  // drawn: [xa, S s0) and [S s1, xe)
+        for (int r = 0; r < rows; ++r) {
+            uint16_t* row = cv.row(y0 + r);
+            if (!keep(row, std::max(lo[r], xa), std::min(hi[r], std::min(xe, S * s0))) ||
+                !keep(row, std::max(lo[r], std::max(xa, S * s1)), std::min(hi[r], xe)))
+                m.held[y0 + r] = 0;
+        }
+    }
+    // An overlay line (OverlayItem::kLine), in the canvas's rows: in each row, the pixels its kernel
+    // may draw there (kernels::lineSpan: along the major axis i, the pixels j from floor(yc - hw) to
+    // floor(yc + hw), yc = y0 + slope (i + xoff)), worked out again here two pixels wider each way
+    // than they can be, within its box. The float sums differ from the kernel's by far less than a
+    // pixel; across a row of a line not steep they are divided by the slope, so for one nearly flat
+    // (under 1/64) the box's whole row instead.
+    void line(PageMemory& m, const Canvas& cv, const OverlayItem& it) {
+        const float y0 = it.line.y0, xoff = it.line.xoff, slope = it.line.slope, hw = it.line.hw;
+        const bool flat = std::fabs(slope) < 1.0f / 64;
+        const float inv = flat ? 0.0f : 1.0f / slope;
+        for (int i = 0; i < m.covers; ++i) {
+            const PageMemory::CoverRows& c = m.cover[i];
+            if (it.x1 < c.x0 || it.x0 >= c.x1) continue;
+            const int ya = std::max(std::max<int>(it.y0, c.y0), cv.ylo), yb = std::min(std::min<int>(it.y1, c.y1 - 1), cv.yhi - 1);
+            for (int y = ya; y <= yb; ++y) {
+                int lo, hi;
+                if (!coverOf(m, cv.w, y, lo, hi) || it.x1 < lo || it.x0 >= hi) continue;
+                int a = it.x0, b = it.x1;  // the row's pixels, inclusive
+                if (it.flag) {             // steep: i is the row
+                    const float yc = y0 + slope * ((float)y + xoff);
+                    a = std::max(a, (int)std::floor(yc - hw) - 2), b = std::min(b, (int)std::floor(yc + hw) + 2);
+                } else if (!flat) {  // j is the row: the columns whose yc is within reach of it
+                    const float t0 = ((float)y - hw - y0) * inv - xoff, t1 = ((float)y + 1.0f + hw - y0) * inv - xoff;
+                    const float l = std::fmin(t0, t1) - 2.0f, r = std::fmax(t0, t1) + 2.0f;
+                    const int a2 = (int)std::floor(std::fmin(std::fmax(l, (float)a), (float)(b + 1)));
+                    b = (int)std::ceil(std::fmax(std::fmin(r, (float)b), (float)(a - 1)));
+                    a = a2;
+                }
+                if (!keep(cv.row(y), std::max(lo, a), std::min(hi, b + 1))) m.held[y] = 0;
+            }
+        }
+    }
+    bool keep(uint16_t* row, int a, int b) {
+        if (a >= b) return true;
+        if (segs == kSegs || used + (b - a) > kPx) return false;
+        seg[segs++] = {row + a, (int16_t)(b - a), (int16_t)used};
+        std::memcpy(px + used, row + a, sizeof(uint16_t) * (size_t)(b - a));
+        used += b - a;
+        return true;
+    }
+    void put() const {
+        for (int k = 0; k < segs; ++k) std::memcpy(seg[k].at, px + seg[k].off, sizeof(uint16_t) * (size_t)seg[k].n);
+    }
+};
+using EarthKeep = CoverKeep<256, 8>;
+using LineKeep = CoverKeep<384, 48>;
+
 // Clears the pieces of rows [ya, yb] holding any of columns [xa, xb] (inclusive; clipped to
-// the frame and to the canvas's rows).
-void memoryDrawn(PageMemory& m, const Canvas& cv, int xa, int ya, int xb, int yb) {
+// the frame and to the canvas's rows). overCovers: what was drawn may have gone over a cover's
+// pixels too, so the cover's rows there no longer hold the owner's paint (by its whole rectangle).
+void memoryDrawn(PageMemory& m, const Canvas& cv, int xa, int ya, int xb, int yb, bool overCovers) {
     xa = std::max(xa, 0), xb = std::min(xb, cv.w - 1);
     ya = std::max(ya, cv.ylo), yb = std::min(yb, cv.yhi - 1);
     if (xa > xb || ya > yb) return;
+    for (int i = 0; overCovers && i < m.covers; ++i) {
+        const PageMemory::CoverRows& c = m.cover[i];
+        if (xb < c.x0 || xa >= c.x1) continue;
+        for (int y = std::max(ya, (int)c.y0); y <= std::min(yb, c.y1 - 1); ++y) m.held[y] = 0;
+    }
     auto keep = [&](int ph) { return ~(lowBits(((xb + ph) >> 5) + 1) & ~lowBits((xa + ph) >> 5)); };
     if ((cv.stride & 15) == 0) {
         // Every other row has the same phase (a page's 1440-byte rows: 0, 16, 0, ...): two masks.
@@ -114,20 +229,31 @@ void fillSkipping(uint16_t* row, int x0, int x1, uint16_t v, int ph, uint32_t cl
 
 // A row of the Earth's pass: space in [0, pa) and [pb, W) (the Earth's own pixels in between
 // are the caller's). With a memory, only the space that wasn't there already, and the row's
-// pieces now wholly space noted.
-void fillSides(const Canvas& cv, uint32_t* clean, int y, int pa, int pb, uint16_t bg) {
+// pieces now wholly space noted; a cover's pixels left alone (the owner's), and a piece counted
+// as space when its pixels outside the cover are.
+void fillSides(const Canvas& cv, PageMemory* mem, int y, int pa, int pb, uint16_t bg) {
     uint16_t* row = cv.row(y);
     const int W = cv.w;
-    if (!clean) {
+    if (!mem) {
         kernels::fill565(row, pa, bg);
         kernels::fill565(row + pb, W - pb, bg);
         return;
     }
+    uint32_t* clean = mem->clean;
     const int ph = rowPhase(row);
     const uint32_t old = clean[y];
+    const int n = (W + ph + 31) >> 5;
+    int lo, hi;
+    if (coverOf(*mem, W, y, lo, hi)) {
+        fillSkipping(row, 0, std::min(pa, lo), bg, ph, old);
+        fillSkipping(row, hi, pa, bg, ph, old);
+        fillSkipping(row, pb, lo, bg, ph, old);
+        fillSkipping(row, std::max(pb, hi), W, bg, ph, old);
+        clean[y] = lowBits(n) & ~piecesOf(pa, std::min(pb, lo), ph) & ~piecesOf(std::max(pa, hi), pb, ph);
+        return;
+    }
     fillSkipping(row, 0, pa, bg, ph, old);
     fillSkipping(row, pb, W, bg, ph, old);
-    const int n = (W + ph + 31) >> 5;
     const int left = pa >= W ? n : (pa + ph) >> 5, right = pb <= 0 ? 0 : (pb + ph + 31) >> 5;
     clean[y] = lowBits(left) | (lowBits(n) & ~lowBits(right));
 }
@@ -233,7 +359,9 @@ void circleItem(float cx, float cy, float r, uint16_t c, float alpha, bool ring,
     it.y0 = box16(std::floor(cy - outer - 1)), it.y1 = box16(std::ceil(cy + outer + 1));
 }
 
-void drawCircleItem(const Canvas& cv, const OverlayItem& it) {
+// The C primitives below leave a cover's pixels alone (mem: the page's memory, or null): the owner's
+// opaque paint goes over them anyway.
+void drawCircleItem(const Canvas& cv, const OverlayItem& it, const PageMemory* mem) {
     const float cx = it.circle.cx, cy = it.circle.cy, r = it.circle.r, alpha = it.circle.alpha,
                 width = it.circle.width;
     const bool ring = it.flag != 0;
@@ -241,7 +369,10 @@ void drawCircleItem(const Canvas& cv, const OverlayItem& it) {
     const int x0 = std::max<int>(it.x0, 0), x1 = std::min<int>(it.x1, cv.w - 1);
     const int y0 = std::max<int>(it.y0, cv.ylo), y1 = std::min<int>(it.y1, cv.yhi - 1);
     for (int y = y0; y <= y1; ++y) {
+        int lo = 0, hi = 0;
+        if (mem && mem->covers) coverOf(*mem, cv.w, y, lo, hi);
         for (int x = x0; x <= x1; ++x) {
+            if (x >= lo && x < hi) continue;
             const float ddx = x + 0.5f - cx, ddy = y + 0.5f - cy;
             const float d = std::sqrt(ddx * ddx + ddy * ddy);
             const float cov = ring ? clamp01(width * 0.5f + 0.5f - std::fabs(d - r)) : clamp01(r + 0.5f - d);
@@ -251,7 +382,7 @@ void drawCircleItem(const Canvas& cv, const OverlayItem& it) {
 }
 
 // A convex polygon filled at pixel centres (its edges antialiased are lines of their own).
-void drawConvexItem(const Canvas& cv, const OverlayList::Poly& pg, uint16_t c) {
+void drawConvexItem(const Canvas& cv, const OverlayList::Poly& pg, uint16_t c, const PageMemory* mem) {
     const float* xs = pg.xs;
     const float* ys = pg.ys;
     const int n = pg.n;
@@ -272,34 +403,48 @@ void drawConvexItem(const Canvas& cv, const OverlayList::Poly& pg, uint16_t c) {
         }
         const int a = std::max(0, (int)std::ceil(xl - 0.5f)), b = std::min(cv.w - 1, (int)std::floor(xr - 0.5f));
         uint16_t* row = cv.row(y);
-        for (int x = a; x <= b; ++x) row[x] = v;
+        int lo = 0, hi = 0;
+        if (mem && mem->covers) coverOf(*mem, cv.w, y, lo, hi);
+        for (int x = a; x <= b; ++x)
+            if (x < lo || x >= hi) row[x] = v;
     }
 }
 
 void drawItem(const Canvas& cv, const OverlayItem& it, const OverlayList::Poly* polys, PageMemory* mem) {
     if (it.y1 < cv.ylo || it.y0 >= cv.yhi) return;
-    if (it.kind == OverlayItem::kLine)
-        drawLineItem(cv, it);
-    else if (it.kind == OverlayItem::kCircle)
-        drawCircleItem(cv, it);
-    else
-        drawConvexItem(cv, polys[it.poly], it.colour);
-    if (mem) memoryDrawn(*mem, cv, it.x0, it.y0, it.x1, it.y1);
+    if (it.kind == OverlayItem::kLine) {
+        if (mem && mem->covers) {
+            LineKeep keep;
+            keep.line(*mem, cv, it);
+            drawLineItem(cv, it);
+            keep.put();
+        } else {
+            drawLineItem(cv, it);
+        }
+    } else if (it.kind == OverlayItem::kCircle) {
+        drawCircleItem(cv, it, mem);
+    } else {
+        drawConvexItem(cv, polys[it.poly], it.colour, mem);
+    }
+    if (mem) memoryDrawn(*mem, cv, it.x0, it.y0, it.x1, it.y1, false);
 }
 
-// A star: a pixel, and a faint cross round the bright ones.
+// A star: a pixel, and a faint cross round the bright ones (none over a cover: see drawCircleItem).
 void drawDot(const Canvas& cv, const OverlayList::Dot& d, uint16_t c, PageMemory* mem) {
     if (d.y + 1 < cv.ylo || d.y - 1 >= cv.yhi) return;
     const int x = d.x, y = d.y;
     const float a = d.a;
-    cv.blend(x, y, c, a);
+    auto put = [&](int px, int py, float pa) {
+        if (!underCover(mem, cv, px, py)) cv.blend(px, py, c, pa);
+    };
+    put(x, y, a);
     if (a > 0.5f) {
-        cv.blend(x + 1, y, c, a * 0.3f);
-        cv.blend(x - 1, y, c, a * 0.3f);
-        cv.blend(x, y + 1, c, a * 0.3f);
-        cv.blend(x, y - 1, c, a * 0.3f);
+        put(x + 1, y, a * 0.3f);
+        put(x - 1, y, a * 0.3f);
+        put(x, y + 1, a * 0.3f);
+        put(x, y - 1, a * 0.3f);
     }
-    if (mem) memoryDrawn(*mem, cv, x - 1, y - 1, x + 1, y + 1);
+    if (mem) memoryDrawn(*mem, cv, x - 1, y - 1, x + 1, y + 1, false);
 }
 
 // Where the overlay's pieces go: drawn at once onto the canvas (list null), or kept in the list.
@@ -358,8 +503,8 @@ struct Emitter {
         it.x0 = boxLo(xmin), it.x1 = boxHi(xmax);
         it.y0 = boxLo(ymin), it.y1 = boxHi(ymax);
         if (!list) {
-            drawConvexItem(cv, pg, c);
-            if (mem) memoryDrawn(*mem, cv, it.x0, it.y0, it.x1, it.y1);
+            drawConvexItem(cv, pg, c, mem);
+            if (mem) memoryDrawn(*mem, cv, it.x0, it.y0, it.x1, it.y1, false);
         } else if (list->polys >= OverlayList::kMaxPolys) {
             list->full = true;
         } else {
@@ -587,7 +732,7 @@ int blockSize(const Camera& cam, const Style& st) {
 
 // Every pixel shaded on its own, or one colour per S x S block (the style's blend off,
 // shadeStep 3, or a frame too wide for the grid), dithered block by block.
-void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, int S, int rowBegin, int rowEnd,
+void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, PageMemory* mem, int S, int rowBegin, int rowEnd,
                  uint32_t& samples) {
     const int W = cv.w, H = std::min(cv.h, rowEnd);
     const float halfS = 0.5f * S;
@@ -606,12 +751,16 @@ void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, 
             if (bxb < bxa) bxb = bxa;
         }
         const int pa = std::min(W, bxa * S), pb = std::min(W, bxb * S);
-        for (int r = 0; r < rows; ++r) fillSides(cv, clean, y0 + r, pa, pb, bg);
+        for (int r = 0; r < rows; ++r) fillSides(cv, mem, y0 + r, pa, pb, bg);
+        EarthKeep keep;
+        int s0 = bxb, s1 = bxb;  // the blocks under a cover: not drawn
+        if (mem && mem->covers && bxb > bxa) keep.blocks(*mem, cv, y0, rows, S, bxa, bxb, s0, s1);
         const uint8_t* th = kBayer[(y0 / S) & 3];
         for (int c0 = bxa; c0 < bxb; c0 += kChunk) {
             const int n = std::min(kChunk, bxb - c0);
             kernels::shadeRow(ep.prep, ep.p, ep.u(c0 * S + halfS), S * ep.inv2F, n, cr, cg, cb);
             for (int i = 0; i < n; ++i) {
+                if (c0 + i >= s0 && c0 + i < s1) continue;
                 const int t = th[(c0 + i) & 3] << 2;  // sixteenths into the 64ths of the samples
                 const uint16_t v = cv.enc((uint16_t)((((cr[i] + t) >> 6) << 11) | (((cg[i] + t) >> 6) << 5) |
                                                      ((cb[i] + t) >> 6)));
@@ -622,6 +771,7 @@ void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, 
                 }
             }
         }
+        keep.put();
         samples += (uint32_t)(bxb - bxa);
     }
 }
@@ -710,7 +860,7 @@ void earthDetail(const kernels::TexParams& tx, const EarthScratch::Row& top, con
 // The grid: rays every S pixels (S = 2 or 4) at the corners of S x S blocks, each pixel then
 // the bilinear blend of its block's corners, dithered. Corners off the Earth and its glow
 // are space, so the limb and the glow's edge come out antialiased.
-void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, int S, int rowBegin, int rowEnd,
+void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, PageMemory* mem, int S, int rowBegin, int rowEnd,
                EarthScratch& scratch, uint32_t& samples, float detailPx) {
     const int W = cv.w, H = std::min(cv.h, rowEnd);
     const int shift = S == 2 ? 1 : 2;
@@ -774,21 +924,31 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, in
         const int pa = std::min(W, bxa * S), pb = std::min(W, bxb * S);
         const int y0 = by * S, rows = std::min(S, cv.h - y0);
         if (rows4) {
-            for (int r = 0; r < rows; ++r) fillSides(cv, clean, y0 + r, pa, pb, bg);
+            for (int r = 0; r < rows; ++r) fillSides(cv, mem, y0 + r, pa, pb, bg);
             if (bxb > bxa) {
-                kernels::blockRow4(top->r, bot->r, EarthScratch::kCols, bxa, bxb, W, rows, th4, cv.swap, cv.row(y0),
-                                   cv.stride, scratch.work4);
-                if (detail)
-                    earthDetail(ep.p.tex, *top, *bot, bxa, bxb, W, spanMin, cv, y0, 0, rows,
-                                kernels::rows4Cols(scratch.work4), 4 * kernels::kWorkCols4, kernels::kWorkCols4, bxa,
-                                scratch);
+                EarthKeep keep;
+                int s0 = bxb, s1 = bxb;  // the blocks under a cover: not drawn
+                if (mem && mem->covers) keep.blocks(*mem, cv, y0, rows, 4, bxa, bxb, s0, s1);
+                // Blocks [a, b): the kernel's work then holds their columns, from a, for the detail.
+                auto draw = [&](int a, int b) {
+                    if (b <= a) return;
+                    kernels::blockRow4(top->r, bot->r, EarthScratch::kCols, a, b, W, rows, th4, cv.swap, cv.row(y0),
+                                       cv.stride, scratch.work4);
+                    if (detail)
+                        earthDetail(ep.p.tex, *top, *bot, a, b, W, spanMin, cv, y0, 0, rows,
+                                    kernels::rows4Cols(scratch.work4), 4 * kernels::kWorkCols4, kernels::kWorkCols4, a,
+                                    scratch);
+                };
+                draw(bxa, s0);
+                draw(s1, bxb);
+                keep.put();
             }
             std::swap(top, bot);
             continue;
         }
         for (int r = 0; r < rows; ++r) {
             uint16_t* row = cv.row(y0 + r);
-            fillSides(cv, clean, y0 + r, pa, pb, bg);
+            fillSides(cv, mem, y0 + r, pa, pb, bg);
             if (bxb <= bxa) continue;
             const int fy = ((2 * r + 1) << 7) >> shift;  // the row's centre, 0..256
             const int n = bxb + 1 - bxa;
@@ -801,10 +961,19 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, in
             const uint8_t* thr = kBayer[(y0 + r) & 3];
             int32_t th[8];
             for (int k = 0; k < 8; ++k) th[k] = (thr[k & 3] << 10) + 8;
-            kernels::expandRow565(scratch.r, scratch.g, scratch.b, S, bxa, bxb, W, th, cv.swap, row);
-            if (detail)
-                earthDetail(ep.p.tex, *top, *bot, bxa, bxb, W, spanMin, cv, y0, r, 1, scratch.r,
-                            EarthScratch::kCols, 0, 0, scratch);
+            EarthKeep keep;
+            int s0 = bxb, s1 = bxb;  // the blocks under a cover: not drawn
+            if (mem && mem->covers) keep.blocks(*mem, cv, y0 + r, 1, S, bxa, bxb, s0, s1);
+            auto draw = [&](int a, int b) {
+                if (b <= a) return;
+                kernels::expandRow565(scratch.r, scratch.g, scratch.b, S, a, b, W, th, cv.swap, row);
+                if (detail)
+                    earthDetail(ep.p.tex, *top, *bot, a, b, W, spanMin, cv, y0, r, 1, scratch.r, EarthScratch::kCols, 0,
+                                0, scratch);
+            };
+            draw(bxa, s0);
+            draw(s1, bxb);
+            keep.put();
         }
         std::swap(top, bot);
     }
@@ -814,12 +983,13 @@ void drawSpaceAndEarth(const Scene& s, const Camera& cam, const Style& st, const
                        int rowBegin, int rowEnd, EarthScratch* scratch, uint32_t& samples) {
     EarthPass ep(s, cam, st);
     const uint16_t bg = cv.enc(to565(st.space));
-    uint32_t* clean = nullptr;
+    PageMemory* m = nullptr;
     if (memoryReady(mem, cv)) {
-        if (mem->bg == bg)
-            clean = mem->clean;
-        else  // drawn in another colour than prepareMemory() was told: these rows known for nothing
-            for (int y = std::max(0, rowBegin); y < std::min(cv.h, rowEnd); ++y) mem->clean[y] = 0;
+        if (mem->bg == bg) {
+            m = mem;
+        } else {  // drawn in another colour than prepareMemory() was told: these rows known for nothing
+            for (int y = std::max(0, rowBegin); y < std::min(cv.h, rowEnd); ++y) mem->clean[y] = 0, mem->held[y] = 0;
+        }
     }
     const int S = blockSize(cam, st);
     int level;
@@ -828,9 +998,9 @@ void drawSpaceAndEarth(const Scene& s, const Camera& cam, const Style& st, const
     kernels::prepareShade(ep.p, ep.prep);  // the band's shading set-up, once (the rows' own fields per span)
     if (st.blend && (S == 2 || S == 4) && cv.w / S + 2 <= EarthScratch::kCols) {
         static EarthScratch shared;
-        earthGrid(ep, cv, bg, clean, S, rowBegin, rowEnd, scratch ? *scratch : shared, samples, st.earthDetailPx);
+        earthGrid(ep, cv, bg, m, S, rowBegin, rowEnd, scratch ? *scratch : shared, samples, st.earthDetailPx);
     } else {
-        earthBlocks(ep, cv, bg, clean, S, rowBegin, rowEnd, samples);
+        earthBlocks(ep, cv, bg, m, S, rowBegin, rowEnd, samples);
     }
 }
 
@@ -1546,7 +1716,8 @@ void prepareMemory(PageMemory& m, const Frame& f, const Style* style) {
     }
     if (!(m.pixels == f.pixels && m.width == cv.w && m.height == cv.h && m.stride == cv.stride && m.bg == bg)) {
         m.pixels = f.pixels, m.width = cv.w, m.height = cv.h, m.stride = cv.stride, m.bg = bg;
-        for (int y = 0; y < f.height; ++y) m.clean[y] = 0;
+        for (int y = 0; y < f.height; ++y) m.clean[y] = 0, m.coverAt[y] = 0, m.held[y] = 0;
+        m.covers = 0;
     }
     m.ready = true;
 }
@@ -1554,7 +1725,168 @@ void prepareMemory(PageMemory& m, const Frame& f, const Style* style) {
 void markDrawn(PageMemory& m, const Frame& f, int x, int y, int w, int h) {
     const Canvas cv = canvasOf(f);
     if (!memoryReady(&m, cv) || w <= 0 || h <= 0) return;
-    memoryDrawn(m, cv, x, y, x + w - 1, y + h - 1);
+    memoryDrawn(m, cv, x, y, x + w - 1, y + h - 1, true);
+}
+
+// --- Covers -----------------------------------------------------------------------------------
+namespace {
+// M5GFX's fillRoundRect(x, y, w, h, r) (LGFXBase.inl, at the commit platformio.ini pins): the rows
+// [y + r, y + h - r) whole, then the corners in spans from a midpoint circle - its loop, run here
+// on the top left corner's offsets: col[k] the rows the corner leaves out at the top of column
+// x + k, row[k] the columns it leaves out at the left of row y + k, k = 0 .. r. The other corners
+// mirror it (the spans are symmetric about the middle both ways); further in, nothing is left out.
+void roundInsets(int r0, uint8_t* col, uint8_t* row) {
+    for (int k = 0; k <= r0; ++k) col[k] = (uint8_t)r0, row[k] = (uint8_t)(k < r0 ? 255 : 0);
+    auto span = [&](int x, int y, int rows) {  // columns from x on, rows [y, y + rows)
+        for (int k = x; k <= r0; ++k) col[k] = (uint8_t)std::min<int>(col[k], y);
+        for (int j = std::max(0, y); j < std::min(r0, y + rows); ++j) row[j] = (uint8_t)std::min<int>(row[j], x);
+    };
+    int r = r0, f = 1 - r0, ddF_x = 1, ddF_y = -2 * r0, len = 0;
+    for (int i = 0; i <= r; i++) {
+        len++;
+        if (f >= 0) {
+            span(r0 - r, r0 - i, len);  // writeFillRect(x0 - r, y2 - i, (r << 1) + delta, len)
+            if (i == r) break;
+            len = 0;
+            ddF_y += 2;
+            f += ddF_y;
+            span(r0 - i, r0 - r, 1);  // writeFastHLine(x0 - i, y2 - r, (i << 1) + delta)
+            r--;
+        }
+        ddF_x += 2;
+        f += ddF_x;
+    }
+}
+
+bool coverValid(const Cover& c) {
+    return c.w > 0 && c.h > 0 && c.r >= 0 && c.r <= PageMemory::kMaxRadius && 2 * c.r < c.w && 2 * c.r < c.h &&
+           c.key != 0 && c.w < 16384 && c.h < 16384 && std::abs(c.x) < 16384 && std::abs(c.y) < 16384;
+}
+
+// Cover c in frame f's layout: turned, a screen column is a frame row (screen (X, Y) at frame
+// (Y, Ws - 1 - X) or (Hs - 1 - Y, X), Ws the frame's height and Hs its width), so its rows' insets
+// are the rectangle's columns'; not turned, its rows'.
+PageMemory::CoverRows coverRows(const Cover& c, const Frame& f) {
+    PageMemory::CoverRows k{};
+    uint8_t col[PageMemory::kMaxRadius + 1], row[PageMemory::kMaxRadius + 1];
+    roundInsets(c.r, col, row);
+    const bool turned = f.turn == 1 || f.turn == 3;
+    if (f.turn == 1)
+        k.x0 = (int16_t)c.y, k.x1 = (int16_t)(c.y + c.h), k.y0 = (int16_t)(f.height - c.x - c.w),
+        k.y1 = (int16_t)(f.height - c.x);
+    else if (f.turn == 3)
+        k.x0 = (int16_t)(f.width - c.y - c.h), k.x1 = (int16_t)(f.width - c.y), k.y0 = (int16_t)c.x,
+        k.y1 = (int16_t)(c.x + c.w);
+    else
+        k.x0 = (int16_t)c.x, k.x1 = (int16_t)(c.x + c.w), k.y0 = (int16_t)c.y, k.y1 = (int16_t)(c.y + c.h);
+    k.sx = (int16_t)c.x, k.sy = (int16_t)c.y, k.sw = (int16_t)c.w, k.sh = (int16_t)c.h;
+    k.n = (uint8_t)(c.r + 1);
+    for (int i = 0; i <= c.r; ++i) k.inset[i] = turned ? col[i] : row[i];
+    k.key = c.key;
+    return k;
+}
+
+bool sameRows(const PageMemory::CoverRows& a, const PageMemory::CoverRows& b) {
+    if (a.x0 != b.x0 || a.x1 != b.x1 || a.y0 != b.y0 || a.y1 != b.y1 || a.n != b.n) return false;
+    for (int i = 0; i < a.n; ++i)
+        if (a.inset[i] != b.inset[i]) return false;
+    return true;
+}
+}  // namespace
+
+bool setCovers(PageMemory& m, const Frame& f, const Cover* covers, int n) {
+    const Canvas cv = canvasOf(f);
+    if (!memoryReady(&m, cv)) return false;
+    PageMemory::CoverRows next[PageMemory::kMaxCovers];
+    bool ok = n >= 0 && n <= PageMemory::kMaxCovers && (n == 0 || covers);
+    int took = 0;
+    for (int i = 0; ok && i < n; ++i) {
+        ok = coverValid(covers[i]);
+        if (!ok) break;
+        next[took] = coverRows(covers[i], f);
+        const PageMemory::CoverRows& c = next[took];
+        for (int j = 0; ok && j < took; ++j)  // no frame row under two
+            ok = std::max(std::max(0, (int)c.y0), (int)next[j].y0) >= std::min(std::min(cv.h, (int)c.y1), (int)next[j].y1);
+        ++took;
+    }
+    if (!ok) took = 0;
+    // A cover gone (or moved): its pixels are the frame's again - the pieces under it drawn afresh -
+    // and the rows it took known to hold nothing of the owner's.
+    for (int i = 0; i < m.covers; ++i) {
+        const PageMemory::CoverRows& c = m.cover[i];
+        bool kept = false;
+        for (int j = 0; j < took && !kept; ++j) kept = sameRows(c, next[j]);
+        if (kept) continue;
+        for (int y = std::max(0, (int)c.y0); y < std::min(cv.h, (int)c.y1); ++y) {
+            int lo, hi;
+            if (coverOf(m, cv.w, y, lo, hi)) m.clean[y] &= ~piecesOf(lo, hi, rowPhase(cv.row(y)));
+            m.coverAt[y] = 0, m.held[y] = 0;
+        }
+    }
+    // A cover new (or moved): nothing of it painted yet.
+    for (int j = 0; j < took; ++j) {
+        const PageMemory::CoverRows& c = next[j];
+        bool kept = false;
+        for (int i = 0; i < m.covers && !kept; ++i) kept = sameRows(m.cover[i], c);
+        for (int y = std::max(0, (int)c.y0); y < std::min(cv.h, (int)c.y1); ++y) {
+            m.coverAt[y] = (uint8_t)(j + 1);
+            if (!kept) m.held[y] = 0;
+        }
+    }
+    m.covers = took;
+    for (int j = 0; j < took; ++j) m.cover[j] = next[j];
+    return ok;
+}
+
+bool coverToPaint(const PageMemory& m, const Frame& f, int i, int& next, int& x, int& y, int& w, int& h) {
+    if (i < 0 || i >= m.covers || !memoryReady(&m, canvasOf(f))) return false;
+    const PageMemory::CoverRows& c = m.cover[i];
+    int a = std::max(next, std::max(0, (int)c.y0));
+    const int end = std::min(f.height, (int)c.y1);
+    while (a < end && m.held[a] == c.key) ++a;
+    if (a >= end) {
+        next = end;
+        return false;
+    }
+    int b = a + 1;
+    while (b < end && m.held[b] != c.key) ++b;
+    next = b;
+    // Frame rows [a, b) on the screen.
+    if (f.turn == 1)
+        x = f.height - b, w = b - a, y = c.sy, h = c.sh;
+    else if (f.turn == 3)
+        x = a, w = b - a, y = c.sy, h = c.sh;
+    else
+        x = c.sx, w = c.sw, y = a, h = b - a;
+    return true;
+}
+
+void coverPainted(PageMemory& m, const Frame& f, int i) {
+    if (i < 0 || i >= m.covers || !memoryReady(&m, canvasOf(f))) return;
+    const PageMemory::CoverRows& c = m.cover[i];
+    for (int y = std::max(0, (int)c.y0); y < std::min(f.height, (int)c.y1); ++y) m.held[y] = c.key;
+}
+
+bool coverColumn(const Cover& c, int x, int& top, int& bottom) {
+    if (!coverValid(c) || x < c.x || x >= c.x + c.w) return false;
+    uint8_t col[PageMemory::kMaxRadius + 1], row[PageMemory::kMaxRadius + 1];
+    roundInsets(c.r, col, row);
+    const int k = std::min(x - c.x, c.x + c.w - 1 - x);
+    const int in = k <= c.r ? col[k] : 0;
+    top = c.y + in, bottom = c.y + c.h - in;
+    return true;
+}
+
+bool coverHolds(const Cover& c, int x, int y, int w, int h) {
+    if (!coverValid(c) || w <= 0 || h <= 0 || x < c.x || x + w > c.x + c.w) return false;
+    uint8_t col[PageMemory::kMaxRadius + 1], row[PageMemory::kMaxRadius + 1];
+    roundInsets(c.r, col, row);
+    for (int X = x; X < x + w; ++X) {
+        const int k = std::min(X - c.x, c.x + c.w - 1 - X);
+        const int in = k <= c.r ? col[k] : 0;
+        if (y < c.y + in || y + h > c.y + c.h - in) return false;
+    }
+    return true;
 }
 
 }  // namespace globe

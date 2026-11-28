@@ -161,7 +161,9 @@ elif os.environ.get('STEPS'):
                               'sinf', 'cosf']),
         ('overlay pixels', ['globe_line_fpu', 'drawCircle', 'drawDot', 'drawConvex', 'drawItem', 'drawOverlay',
                             'fillConvex', 'lineSpan']),
-        ('page memory marks', ['memoryDrawn', 'markDrawn', 'prepareMemory']),
+        ('page memory marks', ['memoryDrawn', 'markDrawn', 'prepareMemory', 'setCovers', 'coverToPaint',
+                               'coverPainted']),
+        ("the bar's buttons", ['paintButton']),
     ]
     acc = collections.OrderedDict((g, [0, 0, 0, 0, 0]) for g, _ in groups)
     acc['other'] = [0, 0, 0, 0, 0]
