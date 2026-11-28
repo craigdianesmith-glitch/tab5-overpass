@@ -1,6 +1,7 @@
 // When to ask for clouds (docs/CLOUDS.md 3), as plain logic the device's net task drives and
 // the host tests check: hourly at minute 50 plus a per-device offset of 0-9 minutes while the
-// globe is in use, and on opening the globe when the last check is an hour old (a minute with
+// globe is in use, once at the start when no map is held (there is no flash cache), and on
+// opening the globe when the last check is an hour old (a minute with
 // no map); a failure retried after 1, 2, 5 and 15 minutes, then at the next hour's slot; after
 // three hours of failures in a row, EUMETView as well, at most every 3 hours. Not when the globe
 // hasn't been on screen since the last check. Times are Unix seconds (UTC).
@@ -35,6 +36,7 @@ struct Schedule {
     bool counted = false;      // the current check already counted as failed
     int64_t lastFallback = 0;  // the last EUMETView try (0: never)
     bool fallbackDue = false;
+    bool startAsked = false;   // the first call has been made (the fetch at the start)
 
     // What to ask for now; call about once a second. globeOnScreen: the globe is showing.
     Ask next(int64_t now, bool globeOnScreen);

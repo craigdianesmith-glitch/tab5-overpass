@@ -611,10 +611,9 @@ void loop() {
         clicked = t.wasClicked();
     }
 
-    // Live clouds fetch while the globe is in use, and write their flash cache only while it isn't;
-    // neither with Settings' switch off.
+    // Live clouds fetch once at the start and then while the globe is in use; not at all with
+    // Settings' switch off.
     clouddata::setGlobeOnScreen(g_screen == Screen::VIEW);
-    clouddata::setHoldWrites(g_screen == Screen::VIEW || g_screen == Screen::DOME);
     clouddata::setEnabled(AppState::cloudsOn());
 
     switch (g_screen) {

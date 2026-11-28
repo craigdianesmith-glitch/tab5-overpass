@@ -14,6 +14,14 @@ Ask Schedule::next(int64_t now, bool globeOnScreen) {
     if (fallbackDue) return Ask::Eumetsat;
 
     const int64_t hour = hourOf(now);
+    if (!startAsked) {  // the start: a map now, so the globe has one when it opens
+        startAsked = true;
+        if (!heldFrame && lastCheck == 0) {
+            seriesHour = hour;
+            counted = false;
+            return Ask::Noaa;
+        }
+    }
     const int64_t slot = hour * 3600 + (50 + offsetMin) * 60;
     if (now >= slot && lastSlotHour < hour && globeSeen) {
         lastSlotHour = hour;

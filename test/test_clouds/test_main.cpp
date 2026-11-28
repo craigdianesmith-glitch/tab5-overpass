@@ -323,6 +323,7 @@ static const int64_t kDay = 1795824000;  // 28 Nov 2026 00:00 UTC
 
 void schedule_hourly_slot_only_while_the_globe_is_in_use() {
     Schedule s;
+    s.startAsked = true;  // the start's fetch: its own test
     s.offsetMin = 3;
     // The globe never opened: nothing, even at the slot.
     TEST_ASSERT_TRUE(s.next(kDay + 53 * 60, false) == Ask::Nothing);
@@ -351,6 +352,7 @@ void schedule_hourly_slot_only_while_the_globe_is_in_use() {
 
 void schedule_backs_off_then_falls_back_after_three_failed_hours() {
     Schedule s;
+    s.startAsked = true;  // the start's fetch: its own test
     s.offsetMin = 0;
     s.heldFrame = (uint32_t)(kDay - 2 * 3600);
     s.lastCheck = kDay + 30 * 60;
@@ -395,6 +397,7 @@ void schedule_backs_off_then_falls_back_after_three_failed_hours() {
 
 void schedule_a_stale_source_counts_as_a_failure_but_is_not_retried() {
     Schedule s;
+    s.startAsked = true;  // the start's fetch: its own test
     const int64_t slot = kDay + 50 * 60;
     s.next(slot - 10, true);
     TEST_ASSERT_TRUE(s.next(slot, true) == Ask::Noaa);
@@ -404,8 +407,26 @@ void schedule_a_stale_source_counts_as_a_failure_but_is_not_retried() {
     TEST_ASSERT_TRUE(s.next(slot + 30 * 60, true) == Ask::Nothing);
 }
 
+
+// The fetch at the start: once, at the first call, globe or not, when no map is held; failures
+// retried as any; none when a map is held already.
+void schedule_fetches_once_at_the_start() {
+    using namespace clouds;
+    const int64_t t0 = 1764288000 + 15 * 3600 + 4 * 60;  // 28 Nov 2026 15:04 UTC
+    Schedule s;
+    TEST_ASSERT_TRUE(s.next(t0, false) == Ask::Noaa);
+    TEST_ASSERT_TRUE(s.next(t0 + 1, false) == Ask::Nothing);
+    s.done(t0 + 5, Ask::Noaa, Outcome::Failed, 0);
+    TEST_ASSERT_TRUE(s.next(t0 + 30, false) == Ask::Nothing);
+    TEST_ASSERT_TRUE(s.next(t0 + 5 + 60, false) == Ask::Noaa);  // the first retry, a minute on
+    Schedule held;
+    held.heldFrame = 1764284400;
+    TEST_ASSERT_TRUE(held.next(t0, false) == Ask::Nothing);
+}
+
 int main(int, char **) {
     UNITY_BEGIN();
+    RUN_TEST(schedule_fetches_once_at_the_start);
     RUN_TEST(png_grey_dynamic_blocks);
     RUN_TEST(png_rgb_fixed_huffman_split_idats);
     RUN_TEST(png_palette_stored_blocks);

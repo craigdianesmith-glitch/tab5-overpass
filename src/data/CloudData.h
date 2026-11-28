@@ -1,7 +1,7 @@
 // Live clouds on the device (docs/CLOUDS.md 3, 5, 8): the hourly fetch of NOAA's infrared mosaic
 // (EUMETView's after three failed hours), its decode and build (lib/clouds) in the PSRAM on the
-// net task, the finished map swapped in whole, and the last good map kept in the "clouds" flash
-// partition for the next boot.
+// net task, the finished map swapped in whole. Fetched once at the start, as there is no flash
+// cache (CLOUDS.md 5: its writes made the screen flicker).
 //
 // For the renderer: map() once a frame, and everything from that one pointer (levelOf, the
 // header's frame time and source). A pointer map() returned stays valid for at least
@@ -19,7 +19,7 @@ namespace clouddata {
 
 constexpr uint32_t kRetireMs = 5000;
 
-// Once, in setup(), after the PSRAM is up: reads the cached map, if there is a good one.
+// Once, in setup(), after the PSRAM is up.
 void begin();
 
 // The current map (clouds.bin's layout: 64-byte header, level 0 then level 1), or nullptr for no
@@ -38,15 +38,12 @@ uint32_t version();
 
 // The UI loop, every pass: whether the globe is on screen (the fetch schedule depends on it).
 void setGlobeOnScreen(bool on);
-// Whether a page-flipping screen (the globe, the sky dome) is up: the flash cache isn't written
-// meanwhile, as an erase stalls the screen.
-void setHoldWrites(bool hold);
-// The UI loop, every pass: Settings' live clouds switch. Off: no fetches and no cache writes at all;
+// The UI loop, every pass: Settings' live clouds switch. Off: no fetches at all;
 // the map held stays (it is shown again as soon as the switch is on).
 void setEnabled(bool on);
 
 // The net task, every pass, with the WiFi up and the clock set: fetches, builds and swaps when
-// the schedule says, and writes the flash cache when it is due and the globe isn't on screen.
+// the schedule says.
 void service();
 
 }  // namespace clouddata

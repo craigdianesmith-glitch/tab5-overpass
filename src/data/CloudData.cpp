@@ -6,7 +6,6 @@
 #include <WiFiClientSecure.h>
 #include <esp_heap_caps.h>
 #include <esp_mac.h>
-#include <esp_partition.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -31,22 +30,10 @@ constexpr const char *kEumetsatUrl =
     "https://view.eumetsat.int/geoserver/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
     "&LAYERS=mumi:worldcloudmap_ir108&STYLES=&CRS=CRS:84&BBOX=-180,-90,180,90&FORMAT=image/png";
 constexpr size_t kMaxBody = 4u << 20;  // NOAA's 2048 x 1024 is ~0.8 MB, EUMETView's RGB ~1.5 MB
-constexpr esp_partition_subtype_t kSubtype = (esp_partition_subtype_t)0x41;
-constexpr uint32_t kCacheEverySeconds = 3 * 3600;  // the flash cache: at most this often
-constexpr size_t kSector = 4096;
-constexpr int kSectors = (int)((clouds::kMapBytes + kSector - 1) / kSector);  // 412
-constexpr int kSectorsAPass = 8;  // the cache written a few sectors a pass of the net task
 
 std::atomic<const uint8_t *> g_map{nullptr};
 std::atomic<uint32_t> g_version{0};
 std::atomic<bool> g_onScreen{false};
-// Flash writes stall the screen's pages (and vsyncs: the DPI ISR isn't cache-safe): held off
-// while a page-flipping screen is up, the globe or the sky dome.
-std::atomic<bool> g_holdWrites{false};
-// After a failed cache write, the next try waits (a bad sector would otherwise be erased again
-// every pass).
-uint32_t g_cacheFailMs = 0;
-constexpr uint32_t kCacheRetryMs = 3UL * 3600UL * 1000UL;
 std::atomic<bool> g_enabled{true};
 uint8_t *g_buf[2] = {nullptr, nullptr};
 int g_front = -1;
@@ -54,11 +41,6 @@ uint32_t g_swapMs = 0;
 uint32_t *g_land = nullptr;  // made at the first build, kept (256 KB)
 clouds::Schedule g_sched;
 bool g_began = false;
-const esp_partition_t *g_part = nullptr;
-uint32_t g_cachedFrame = 0;  // the frame the flash holds (0: none, or a write in progress)
-int g_writeSector = -1;      // the cache write: the next sector (-1: none in progress)
-uint32_t g_writeVersion = 0;
-uint32_t g_writeStartMs = 0;
 int64_t g_lastYieldUs = 0;
 char g_why[64];
 
@@ -287,59 +269,6 @@ void check(clouds::Ask ask) {
     g_sched.done(time(nullptr), ask, clouds::Outcome::Failed, 0);
 }
 
-// The flash cache (CLOUDS.md 5): the map as it is in the PSRAM, its CRC set, a few sectors a
-// pass. Sector 0 (the header) is erased first and written last, so a write cut short leaves
-// no cache rather than a bad one.
-void cacheStep() {
-    if (!g_part || g_holdWrites.load()) return;
-    if (g_cacheFailMs && millis() - g_cacheFailMs < kCacheRetryMs) return;
-    const uint8_t *m = g_map.load();
-    if (!m) return;
-    const uint32_t frame = clouds::mapFrame(m);
-    if (g_writeSector < 0) {
-        if (frame == g_cachedFrame) return;
-        if (g_cachedFrame && frame < g_cachedFrame + kCacheEverySeconds) return;
-        if (esp_partition_erase_range(g_part, 0, kSector) != ESP_OK) {
-            Serial.println("[clouds] the cache erase failed: trying again in 3 h");
-            g_cacheFailMs = millis() | 1;
-            return;
-        }
-        g_cachedFrame = 0;
-        g_writeSector = 1;
-        g_writeVersion = g_version.load();
-        g_writeStartMs = millis();
-    }
-    if (g_writeVersion != g_version.load()) {  // a newer map came in: start again with it
-        g_writeSector = -1;
-        return;
-    }
-    for (int k = 0; k < kSectorsAPass && g_writeSector < kSectors; ++k) {
-        if (g_holdWrites.load()) return;  // carries on once the globe or the dome is closed
-        const size_t off = (size_t)g_writeSector * kSector;
-        const size_t len = clouds::kMapBytes - off < kSector ? clouds::kMapBytes - off : kSector;
-        if (esp_partition_erase_range(g_part, off, kSector) != ESP_OK ||
-            esp_partition_write(g_part, off, m + off, len) != ESP_OK) {
-            Serial.println("[clouds] the cache write failed: trying again in 3 h");
-            g_writeSector = -1;
-            g_cacheFailMs = millis() | 1;
-            return;
-        }
-        ++g_writeSector;
-    }
-    if (g_writeSector < kSectors) return;
-    g_writeSector = -1;
-    if (esp_partition_write(g_part, 0, m, kSector) != ESP_OK) {
-        Serial.println("[clouds] the cache write failed: trying again in 3 h");
-        g_cacheFailMs = millis() | 1;
-        return;
-    }
-    g_cacheFailMs = 0;
-    g_cachedFrame = frame;
-    char ft[24];
-    Serial.printf("[clouds] cached frame %s in the flash (%u ms)\n", frameText(frame, ft, sizeof ft),
-                  (unsigned)(millis() - g_writeStartMs));
-}
-
 }  // namespace
 
 void begin() {
@@ -351,43 +280,12 @@ void begin() {
     uint8_t mac[6] = {0};
     esp_efuse_mac_get_default(mac);
     g_sched.offsetMin = (int)(clouds::crc32(0, mac, 6) % 10);
-    g_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, kSubtype, "clouds");
-    if (!g_part || g_part->size < clouds::kMapBytes) {
-        g_part = nullptr;
-        Serial.println("[clouds] no clouds partition (an old partition table): no flash cache");
-        return;
-    }
-    uint8_t hdr[clouds::kHeaderBytes];
-    uint32_t magic = 0;
-    if (esp_partition_read(g_part, 0, hdr, sizeof hdr) == ESP_OK) memcpy(&magic, hdr, 4);
-    if (magic != clouds::kMagic) {
-        Serial.printf("[clouds] no cached map; fetches at minute %d of the hour while the globe is in use\n",
-                      50 + g_sched.offsetMin);
-        return;
-    }
-    const uint32_t t0 = millis();
-    g_buf[0] = (uint8_t *)heap_caps_aligned_alloc(64, clouds::kMapBytes, MALLOC_CAP_SPIRAM);
-    if (!g_buf[0]) {
-        Serial.println("[clouds] no room for the cached map");
-        return;
-    }
-    uint32_t crc;
-    memcpy(&crc, hdr + clouds::kHdrCrc, 4);
-    if (esp_partition_read(g_part, 0, g_buf[0], clouds::kMapBytes) != ESP_OK || crc == 0 ||
-        !clouds::mapLooksRight(g_buf[0], clouds::kMapBytes)) {
-        Serial.println("[clouds] the cached map is damaged: ignored");
-        heap_caps_free(g_buf[0]);
-        g_buf[0] = nullptr;
-        return;
-    }
-    publish(0);
-    g_cachedFrame = clouds::mapFrame(g_buf[0]);
-    g_sched.heldFrame = g_cachedFrame;
-    g_sched.heldSource = clouds::mapSource(g_buf[0]);
-    char ft[24];
-    Serial.printf("[clouds] cached %s frame %s read in %u ms; fetches at minute %d while the globe is in use\n",
-                  clouds::sourceName(g_sched.heldSource), frameText(g_cachedFrame, ft, sizeof ft),
-                  (unsigned)(millis() - t0), 50 + g_sched.offsetMin);
+    // No flash cache since 28 Nov 2026 (CLOUDS.md 5): each erase of the 412 sectors stalled the
+    // DPI panel's vsync interrupt (not cache-safe in the prebuilt framework), and the pass table
+    // flickered for the two minutes a write took. The map is fetched once at the start instead
+    // (clouds::Schedule), so it is there by the time the globe is opened.
+    Serial.printf("[clouds] fetching a map now, then at minute %d of the hour while the globe is in use\n",
+                  50 + g_sched.offsetMin);
 }
 
 const uint8_t *map() { return g_map.load(std::memory_order_acquire); }
@@ -405,7 +303,6 @@ const char *sourceName() {
 uint32_t version() { return g_version.load(); }
 
 void setGlobeOnScreen(bool on) { g_onScreen.store(on); }
-void setHoldWrites(bool hold) { g_holdWrites.store(hold); }
 
 void setEnabled(bool on) { g_enabled.store(on); }
 
@@ -416,9 +313,7 @@ void service() {
     const clouds::Ask ask = g_sched.next(now, g_onScreen.load());
     if (ask != clouds::Ask::Nothing) {
         check(ask);
-        return;
     }
-    cacheStep();
 }
 
 }  // namespace clouddata

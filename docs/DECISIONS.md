@@ -1119,3 +1119,20 @@ and dropped is in REUSE.md's row.
   without a request) for the fetches' count, as Overpass's real fetches are too rare to wait for.
   CelesTrak is never used for it.
 - **Not yet run on the Tab5.**
+
+## 28 Nov 2026: no flash cache for the clouds; a fetch at the start instead
+
+- **Seen on the Tab5:** the pass table flickered for about two minutes after leaving the globe. The
+  log showed the cloud cache being written then (`cached frame ... in the flash (129759 ms)`), and the
+  flicker stopped when it ended. Each 4 KB sector erase stalls the DPI panel's vsync interrupt, which
+  isn't cache-safe in the prebuilt framework, so the panel drops refreshes; 412 sectors make two
+  minutes of it. Holding the writes off while the globe and dome were up only moved the flicker to
+  whatever screen came next.
+- **Chosen:** no cache. The map is fetched once at the start (`clouds::Schedule`, `startAsked`) as
+  well as hourly while the globe is in use, so it is ready when the globe opens. Cost: an 0.8 MB
+  download and a ~5 s build on core 0 at each start; no clouds after a restart with no network.
+  Gain: no flicker, and 1.7 MB less flash erased every three hours.
+- **Not chosen:** making the DPI interrupt cache-safe (`CONFIG_LCD_DPI_ISR_IRAM_SAFE`) needs the
+  framework's libraries rebuilt; writing the cache in one burst still flickers, only for less long.
+- **Still writing flash:** Settings (NVS, a few bytes when changed) and the daily CelesTrak element
+  cache (LittleFS). Both are short; watch for a flicker when the elements are saved.

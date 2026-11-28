@@ -6,7 +6,7 @@ own cube map and shaded per ray over the ground. Phase A (28 Nov 2026) was the s
 design and a host prototype: `tools/clouds_fetch.py` fetches and converts,
 `tools/preview_clouds.py` renders it over the texture. Phase B (28 Nov 2026, section 10) is the
 device's data side: lib/clouds (the decode, the cloudiness and the cube, plain C++, checked on the
-host against clouds_fetch.py) and src/data/CloudData.cpp (the fetch, the swap, the flash cache).
+host against clouds_fetch.py) and src/data/CloudData.cpp (the fetch, the swap).
 Phase C (28 Nov 2026, section 11) is the shading: lib/globe's textured kernel in C and RV32
 assembly bit for bit, the globe screen's map, label and switches, Settings' switch. Sources and
 terms: LICENSES.md ("Live clouds"); the choices: DECISIONS.md (28 Nov 2026, live clouds).
@@ -25,7 +25,7 @@ terms: LICENSES.md ("Live clouds"); the choices: DECISIONS.md (28 Nov 2026, live
 | Cloud map | level 0 512 a face (1.6 MB) or 1024 a face (6.3 MB), level 1 128 a face (0.1 MB), in PSRAM |
 | Shading | opacity and brightness from two 256-entry tables, lit by the Sun (sunset tint, lit past the terminator), faint grey at night, city lights dimmed under it; optional shadow and relief from one more sample towards the Sun |
 | Cost | modelled on the Tab5 (section 11.4): from outside +3 ms at noon, +7 at dusk; the satellite's view +0.5 / +2.5; the shadows about +9 / +5 more |
-| Offline | the last cloud map from a flash cache, with its age; faded after 6 hours, off after 24 |
+| Offline | the map fetched last (since the start), with its age; faded after 6 hours, off after 24; none after a restart with no network |
 | Licence | NOAA: open, attribution requested; contains EUMETSAT (CC BY 4.0) and JMA data: credits in LICENSES.md |
 
 ## 2. The source
@@ -222,15 +222,14 @@ columns along a, as earth.bin's level, one byte a texel):
 The value is the cloudiness, `round(127.5 c)`, c in [0, 2]. 512 a face: 1,686,640 bytes;
 1024: 6,417,520.
 
-**The flash cache:** a `clouds` data partition (subtype 0x41) at 0xDC0000, 0x1A0000 bytes, in the
-2.25 MB that was free at the end of the flash (640 KB is left), holding the last 512 map as it is
-in the PSRAM (1.69 MB; a 1024 map would be cached as its 2 x 2 means). Written at most every 3
-hours (by frame time) and only while the globe isn't on screen (erasing stalls the flash cache,
-and the code runs from flash), never a map that failed: 412 sectors of 4 KB, 8 a pass of the net
-task (one a second), each erased then written, pausing while the globe is up and starting again
-if a newer map comes in; sector 0 (the header) is erased first and written last, so a write cut
-short leaves no cache rather than a bad one. At boot it is read into the PSRAM and used if its
-header and CRC are right. The elevation grid is const data in the app.
+**No flash cache (since 28 Nov 2026).** There was one: the last map written into a `clouds` data
+partition (subtype 0x41, 0xDC0000, 0x1A0000 bytes), 412 sectors of 4 KB a few a second while the
+globe and the dome were closed, and read back at boot. On the Tab5 the pass table flickered for the
+two minutes a write took: each sector erase stalls the DPI panel's vsync interrupt (not cache-safe in
+the prebuilt Arduino framework), so the panel drops refreshes. The partition stays in the table,
+unused (moving "storage" would clear the element cache); the device fetches a map once at the start
+instead (section 3), so one is there by the time the globe opens. With no network at the start
+there are no clouds until there is. The elevation grid is const data in the app.
 
 ## 6. Shading (what tools/preview_clouds.py does; the recommended device version)
 
@@ -323,8 +322,8 @@ assembly version alongside the Earth's (globe_shade_tex_fpu), bit for bit with t
 
 ## 8. With no network, and the age
 
-- **No network at boot:** the cached map (section 5) with its frame time; none cached: no clouds
-  (the globe as today), and nothing on screen claims clouds.
+- **No network at boot:** no clouds (the globe as without them) until a fetch works, and nothing
+  on screen claims clouds. (No flash cache: section 5.)
 - **The age shows** on the globe, small, by the attribution: "Clouds 02:00 UTC, NOAA" (local
   time if the screen uses it); older than 3 hours: "Clouds 7 h old".
 - **Stale:** past 6 hours the clouds fade (opacity times a factor falling to 0.4 at 24 hours,
