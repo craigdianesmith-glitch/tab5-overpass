@@ -86,7 +86,9 @@ struct View {
 constexpr float kMaxPanDeg = 60.0f;
 constexpr float kMinZoom = 1.0f, kMaxZoom = 12.0f;
 constexpr float kChaseDistance = 0.06f;  // Earth radii at zoom 1, about 380 km
-constexpr float kChaseBasePitchDeg = 18.0f, kChaseMinPitchDeg = -23.0f, kChaseMaxPitchDeg = 67.0f;
+// 30 degrees above (18 until 28 Nov 2026: the Earth filled under half the screen); a finger
+// tilts it from 5 below to 85 above, as before.
+constexpr float kChaseBasePitchDeg = 30.0f, kChaseMinPitchDeg = -35.0f, kChaseMaxPitchDeg = 55.0f;
 constexpr float kChaseHalfFovDeg = 32.0f;  // half the view across the shorter side
 void clampView(View& v);
 
