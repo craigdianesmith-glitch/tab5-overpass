@@ -31,6 +31,9 @@ struct Settings {
 
     // Live clouds over the globe (docs/CLOUDS.md): fetched and drawn, or neither. On by default.
     bool clouds;
+
+    // Country names on the globe (lib/globe/src/globe_names.h). Off by default.
+    bool names;
 };
 
 Settings loadSettings();
@@ -39,3 +42,4 @@ void saveWifi(const String &ssid, const String &pass);
 void saveBrightness(uint8_t pct);
 void saveBortle(uint8_t bortle);
 void saveClouds(bool on);
+void saveNames(bool on);

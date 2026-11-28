@@ -48,6 +48,17 @@ so nothing GPL or non-commercial goes in it.
   (data v4.1.0) by tools/gen_coastlines.py, which converts the coastlines to unit vectors and
   rasterises the land into a cube map. 31 KB + 48 KB of flash. This replaces the line above
   that says Natural Earth is not used yet.
+- **lib/globe/src/countries.inc: Natural Earth 1:10m admin-0 map units** (v5.1.2, the GeoJSON
+  copies in github.com/nvkelso/natural-earth-vector at tag v5.1.2), **public domain**, by
+  tools/gen_countries.py: each country's name (Natural Earth's NAME, in capitals) and the spot inside
+  its outline with the most room for it. 19 KB of source, about 7 KB of flash. Natural Earth's
+  default point of view for disputed areas. Credited on the Credits screen with the coastlines.
+- **The country names' placer and generator: overhead** (Copyright 2026 Craig Smith, MIT): the
+  globe's lib/globe/src/globe_names.cpp and .h are ported from overhead's src/names.cpp and
+  include/names.h, and tools/gen_countries.py from its tools/gen_names.py (with its radar's
+  src/radar_screen.cpp drawNameLetters() for the letters) - all three in overhead's MIT part (their
+  first lines name no PolyForm licence). Font0's glyphs for the letters are M5GFX's glcdfont.h
+  (Adafruit GFX, BSD), included from M5GFX at build time, not copied.
 - The renderer itself (lib/globe) is Overpass's own, written from scratch; none of overhead's
   3D code (scene3d/view3d, partly PolyForm Noncommercial) is in it.
 - The star field behind the globe is generated (a fixed pseudo-random scatter), not a catalogue.

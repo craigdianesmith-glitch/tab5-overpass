@@ -85,6 +85,16 @@ void setClouds(bool on) {
     g_settings.clouds = on;
 }
 
+bool namesOn() {
+    Lock l;
+    return g_settings.names;
+}
+
+void setNames(bool on) {
+    Lock l;
+    g_settings.names = on;
+}
+
 uint32_t filtersVersion() {
     Lock l;
     return g_filtersVersion;

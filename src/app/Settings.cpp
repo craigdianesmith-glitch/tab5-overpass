@@ -31,6 +31,7 @@ Settings loadSettings() {
     s.bortle = prefs.getUChar("bortle", DEFAULT_BORTLE);
     if (s.bortle < 1 || s.bortle > 9) s.bortle = DEFAULT_BORTLE;
     s.clouds = prefs.getBool("clouds", true);
+    s.names = prefs.getBool("names", false);
     prefs.end();
 
     s.brightnessPct = std::min<uint8_t>(std::max<uint8_t>(s.brightnessPct, 10), 100);
@@ -79,5 +80,12 @@ void saveClouds(bool on) {
     Preferences prefs;
     prefs.begin(NAMESPACE, false);
     prefs.putBool("clouds", on);
+    prefs.end();
+}
+
+void saveNames(bool on) {
+    Preferences prefs;
+    prefs.begin(NAMESPACE, false);
+    prefs.putBool("names", on);
     prefs.end();
 }

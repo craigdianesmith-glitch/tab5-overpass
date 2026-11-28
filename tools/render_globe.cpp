@@ -6,7 +6,7 @@
 //       [--mode sat|chase] [--yaw D] [--pitch D] [--zoom Z] [--step 0-4] [--blend 0|1] [--land 0|1]
 //       [--size WxH] [--reps N] [--frames N --every SECONDS] [--earth EARTH_BIN] [--relief 0|1]
 //       [--lights 0|1] [--glint 0|1] [--detail PX] [--clouds CLOUDS_BIN] [--shadows 0|1] [--far TEXELS]
-//       [--out FILE.png]
+//       [--names 0|1] [--out FILE.png]
 //   ./render_globe --scene NAME [the options above]     tools/preview_earth.py's and
 //       tools/preview_clouds.py's scenes, for comparing their looks with lib/globe's: the satellite 420
 //       km over the scene's place, the Sun by preview_earth.py's own formula at its time; NAME list
@@ -17,6 +17,10 @@
 // --clouds: a cloud map (docs/CLOUDS.md 5: tools/clouds_fetch.py's clouds.bin) over the texture,
 // Style::clouds; --shadows 1 with their shadows and relief (Style::cloudShadows); --far
 // Style::cloudFarTexels.
+// --names 1: the country names (lib/globe/src/globe_names.h) as Settings' "Country names" switch
+// draws them on the Tab5, with the screen's words and buttons over the picture as GlobeScreen.cpp lays
+// them out (the names keep off them), home at Glasgow; its letters are Font0's, from M5GFX's
+// glcdfont.h - add -I.pio/libdeps/tab5/M5GFX/src (after a `pio run -e tab5`) to the line above.
 // --frames N --every S: N frames S seconds of simulated time apart (FILE_00.png ...), each
 // scene built afresh at its own time as the device does every frame (at 60x, 30 s of
 // simulated time is half a second of real time).
@@ -34,8 +38,14 @@
 #include <vector>
 
 #include "globe.h"
+#include "globe_names.h"
 #include "globe_scene.h"
 #include "satellite.h"
+
+#define PROGMEM
+namespace glcd {
+#include <lgfx/Fonts/glcdfont.h>
+}
 
 namespace {
 
@@ -175,6 +185,91 @@ void previewSun(const PreviewScene& p, double out[3]) {
     out[0] = c * v[0] + s * v[1], out[1] = -s * v[0] + c * v[1], out[2] = v[2];
 }
 
+// --- The Tab5's words, buttons and names over the picture (--names) -----------------------------
+// GlobeScreen.cpp's layout: Back, the bar's two views and three speeds, the satellite's name and
+// height at the top left, "Home" and "Below ..." by their markers.
+constexpr int kBarY = 650, kBtnH = 56, kBtnGap = 12, kModeX = 24, kModeW = 300, kSpeedW = 110;
+constexpr int kSpeedX = kModeX + 2 * (kModeW + kBtnGap) + 24;
+constexpr uint16_t kWhite = 0xffff, kGrey = 0xbdf7, kAmber = 0xf4e2, kBtn = 0x29ea, kKnob = 0x2c17;
+
+void fontText(std::vector<uint16_t>& px, int w, int h, int x, int y, int size, const char* str, uint16_t colour) {
+    for (; *str; ++str, x += 6 * size) {
+        const unsigned char* g = glcd::font + (uint8_t)*str * 5;
+        for (int c = 0; c < 5; ++c)
+            for (int r = 0; r < 8; ++r)
+                if (g[c] >> r & 1)
+                    for (int yy = y + r * size; yy < y + (r + 1) * size; ++yy)
+                        for (int xx = x + c * size; xx < x + (c + 1) * size; ++xx)
+                            if (xx >= 0 && yy >= 0 && xx < w && yy < h) px[(size_t)yy * w + xx] = colour;
+    }
+}
+void fillBox(std::vector<uint16_t>& px, int w, int h, int x0, int y0, int bw, int bh, uint16_t c) {
+    for (int y = std::max(0, y0); y < std::min(h, y0 + bh); ++y)
+        for (int x = std::max(0, x0); x < std::min(w, x0 + bw); ++x) px[(size_t)y * w + x] = c;
+}
+void button(std::vector<uint16_t>& px, int w, int h, int x, int y, int bw, int bh, const char* label, bool on) {
+    fillBox(px, w, h, x, y, bw, bh, on ? kKnob : kBtn);
+    const int tw = 12 * (int)std::strlen(label);
+    fontText(px, w, h, x + bw / 2 - tw / 2, y + bh / 2 - 8, 2, label, kWhite);
+}
+
+// The names placed (kept off the screen's words, buttons and markers) and drawn, then those words
+// and buttons; returns the placer's time, microseconds.
+double namesAndWords(std::vector<uint16_t>& px, int w, int h, const globe::Scene& scene, const globe::View& view,
+                     const globe::RenderInfo& info, const char* satName, globe::NamePlacer& placer, int reps) {
+    float lat, lon;
+    globe::toLatLon(globe::normalize(scene.sat), lat, lon);
+    char line2[96];
+    std::snprintf(line2, sizeof line2, "%.0f km up, over %.1f %c %.1f %c",
+                  (globe::length(scene.sat) - 1.0f) * globe::kEarthRadiusKm, std::fabs(lat), lat >= 0 ? 'N' : 'S',
+                  std::fabs(lon), lon >= 0 ? 'E' : 'W');
+    char below[64];
+    std::snprintf(below, sizeof below, "Below %s", satName);
+    std::vector<globe::NameRect> rs;
+    rs.push_back({1140, 8, 124, 44});
+    rs.push_back({kModeX, kBarY, kModeW, kBtnH});
+    rs.push_back({kModeX + kModeW + kBtnGap, kBarY, kModeW, kBtnH});
+    for (int i = 0; i < 3; ++i) rs.push_back({kSpeedX + i * (kSpeedW + kBtnGap), kBarY, kSpeedW, kBtnH});
+    rs.push_back({20, 16, 18 * (int)std::strlen(satName), 24});
+    rs.push_back({20, 50, 12 * (int)std::strlen(line2), 16});
+    if (info.home.visible) rs.push_back({(int)info.home.x - 10, (int)info.home.y - 10, 24 + 48, 20});
+    const bool subLabel = info.subPoint.visible && info.subPoint.y < kBarY - 20;
+    if (info.subPoint.visible)
+        rs.push_back({(int)info.subPoint.x - 8, (int)info.subPoint.y - 8, subLabel ? 22 + 12 * (int)std::strlen(below) : 16, 16});
+    if (info.satellite.visible) {
+        // The model reaches 5.7 of its sizes (0.025 of its distance) from its middle: 0.15 rad.
+        const int r = view.mode == globe::ViewMode::Chase ? (int)std::ceil(0.15f * info.focalPx) : 16;
+        rs.push_back({(int)info.satellite.x - r, (int)info.satellite.y - r, 2 * r, 2 * r});
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    for (int r = 0; r < std::max(1, reps); ++r)
+        globe::placeNames(scene, view, w, h, rs.data(), (int)rs.size(), placer);
+    auto t1 = std::chrono::steady_clock::now();
+    globe::Frame frame{px.data(), w, h, w, false};
+    globe::drawNames(placer, frame, glcd::font);
+    if (info.home.visible) fontText(px, w, h, (int)info.home.x + 14, (int)info.home.y - 8, 2, "Home", kWhite);
+    if (subLabel) fontText(px, w, h, (int)info.subPoint.x + 14, (int)info.subPoint.y - 8, 2, below, kAmber);
+    fontText(px, w, h, 20, 16, 3, satName, kWhite);
+    fontText(px, w, h, 20, 50, 2, line2, kGrey);
+    button(px, w, h, 1140, 8, 124, 44, "Back", false);
+    button(px, w, h, kModeX, kBarY, kModeW, kBtnH, "From the satellite", view.mode == globe::ViewMode::Satellite);
+    button(px, w, h, kModeX + kModeW + kBtnGap, kBarY, kModeW, kBtnH, "From outside", view.mode == globe::ViewMode::Chase);
+    const char* speeds[] = {"Live", "10x", "60x"};
+    for (int i = 0; i < 3; ++i) button(px, w, h, kSpeedX + i * (kSpeedW + kBtnGap), kBarY, kSpeedW, kBtnH, speeds[i], i == 0);
+    return std::chrono::duration<double, std::micro>(t1 - t0).count() / std::max(1, reps);
+}
+
+void printNames(const globe::NamePlacer& p) {
+    std::printf("names (%d of %u tried):", p.count, (unsigned)p.tried);
+    for (int i = 0; i < p.count; ++i) {
+        std::string t = p.placed[i].text;
+        for (char& c : t)
+            if (c == '\n') c = ' ';
+        std::printf(" %s/%d", t.c_str(), p.placed[i].size);
+    }
+    std::printf("\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -199,6 +294,8 @@ int main(int argc, char** argv) {
     globe::View view;
     globe::Style style;
     int w = 1280, h = 720, reps = 1, frames = 1;
+    bool names = false;
+    static globe::NamePlacer placer;
     double every = 30;
     const char* out = "globe.png";
     std::vector<uint8_t> earth, clouds;
@@ -247,6 +344,7 @@ int main(int argc, char** argv) {
         }
         else if (!std::strcmp(argv[i], "--shadows")) style.cloudShadows = std::atoi(argv[i + 1]) != 0;
         else if (!std::strcmp(argv[i], "--far")) style.cloudFarTexels = (float)std::atof(argv[i + 1]);
+        else if (!std::strcmp(argv[i], "--names")) names = std::atoi(argv[i + 1]) != 0;
         else if (!std::strcmp(argv[i], "--size")) std::sscanf(argv[i + 1], "%dx%d", &w, &h);
         else if (!std::strcmp(argv[i], "--out")) out = argv[i + 1];
         else {
@@ -268,8 +366,29 @@ int main(int argc, char** argv) {
         double sun[3];
         previewSun(*scene0, sun);
         scene.sun = {(float)sun[0], (float)sun[1], (float)sun[2]};
+        if (names) {
+            scene.hasHome = true;
+            scene.home = globe::fromLatLon(55.86f, -4.25f);
+        }
         globe::RenderInfo info;
         globe::render(scene, view, frame, &info, &style);
+        if (names) {
+            // A few frames first, the satellite coming up to its place, so the names are as a
+            // frame in a run of them has them (their hysteresis).
+            const globe::Vec3f at = scene.sat;
+            for (int k = 8; k >= 1; --k) {
+                scene.sat = globe::normalize(at - scene.satVel * (0.0004f * k)) * globe::length(at);
+                globe::RenderInfo pre;
+                globe::render(scene, view, frame, &pre, &style);
+                std::vector<uint16_t> scratch(px);
+                namesAndWords(scratch, w, h, scene, view, pre, "ISS (ZARYA)", placer, 1);
+            }
+            scene.sat = at;
+            globe::render(scene, view, frame, &info, &style);
+            const double us = namesAndWords(px, w, h, scene, view, info, "ISS (ZARYA)", placer, 200);
+            printNames(placer);
+            std::printf("names placed in %.1f us on this PC\n", us);
+        }
         std::printf("%s: earth %.2f ms, %u rays, %dx%d blocks, level %d%s\n", scene0->name, info.usEarth / 1000.0,
                     info.earthSamples, info.blockSize, info.blockSize, info.earthLevel,
                     info.clouds ? (style.cloudShadows ? ", clouds and shadows" : ", clouds") : "");
@@ -304,6 +423,11 @@ int main(int argc, char** argv) {
         globe::render(scene, view, frame, &info, &style);
         best = std::min<uint64_t>(best, info.usTotal);
         sum += info.usTotal;
+    }
+    if (names) {
+        const double us = namesAndWords(px, w, h, scene, view, info, sat->name().c_str(), placer, 1);
+        printNames(placer);
+        std::printf("names placed in %.1f us on this PC\n", us);
     }
     float lat, lon;
     globe::toLatLon(globe::normalize(scene.sat), lat, lon);
