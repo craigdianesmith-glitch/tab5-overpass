@@ -87,6 +87,11 @@ void applyEarth() {
     g_dragStyle.earth = g_style.earth;
 }
 int g_level = -1;  // the texture's level in the last frame (-1: the flat colours)
+// Where the frames' texture is read from, for the log: by the pointer in use.
+const char *earthFrom() {
+    if (!g_style.earth) return earthdata::sourceName(earthdata::Source::None);
+    return earthdata::sourceName(g_style.earth == earthdata::copy() ? earthdata::Source::Psram : earthdata::Source::Flash);
+}
 
 // The overlay as a list (globe::buildOverlay), made by core 1 while core 0 starts on the bands;
 // a band drawn before it is ready has its overlay drawn once it is. In PSRAM (140 KB).
@@ -369,7 +374,7 @@ void drawFrame(bool quick) {
                       "lines %u (list %u; here %u, core 0 %u), lines after %u, words and push %u (waiting for the last "
                       "push %u); worst %u us\n",
                       paged ? "paged " : "", g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase",
-                      quick ? "quick" : "full", g_style.earth ? earthdata::sourceName(earthdata::source()) : "nowhere",
+                      quick ? "quick" : "full", earthFrom(),
                       g_level,
                       (unsigned)g_frames, (unsigned)(g_sumUs / 30), (unsigned)(g_sumSceneUs / 30), (unsigned)(g_sumEarthUs / 30),
                       (unsigned)(g_sumListUs / 30), (unsigned)ownUs, (unsigned)g_workerUs, (unsigned)(g_sumOverlayUs / 30),
@@ -543,7 +548,7 @@ void globePieCheck() {
         Serial.printf("[globe] PIE check (%s, %s, Earth from %s, level %d): %u of %u pixels differ; Earth and lines %u "
                       "us with PIE, %u us in C\n",
                       g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase", L.name,
-                      g_style.earth ? earthdata::sourceName(earthdata::source()) : "nowhere", g_level, (unsigned)differ,
+                      earthFrom(), g_level, (unsigned)differ,
                       (unsigned)(W * H), (unsigned)us[0], (unsigned)us[1]);
     }
     g_shown = -1;
@@ -583,8 +588,8 @@ void globeEarthSource() {
     g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
     g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = 0;
     g_redraw = true;
-    Serial.printf("[earth] the globe reads the Earth texture from %s%s\n", earthdata::sourceName(next),
-                  next == Source::Psram && !earthdata::copy() ? " (no copy could be made: the flash)" : "");
+    Serial.printf("[earth] the globe reads the Earth texture from %s%s\n", earthFrom(),
+                  next == Source::Psram && !earthdata::copy() ? " (no PSRAM copy could be made)" : "");
 }
 
 void globeEarthSwitches() {
