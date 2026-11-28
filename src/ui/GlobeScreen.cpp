@@ -586,3 +586,20 @@ void globeEarthSource() {
     Serial.printf("[earth] the globe reads the Earth texture from %s%s\n", earthdata::sourceName(next),
                   next == Source::Psram && !earthdata::copy() ? " (no copy could be made: the flash)" : "");
 }
+
+void globeEarthSwitches() {
+    // Everything; no glint; no glint or lights; the colour alone; round again.
+    static int step = 0;
+    step = (step + 1) % 4;
+    g_style.earthGlint = step == 0;
+    g_style.earthLights = step <= 1;
+    g_style.earthRelief = step <= 2;
+    g_dragStyle.earthGlint = g_style.earthGlint;
+    g_dragStyle.earthLights = g_style.earthLights;
+    g_dragStyle.earthRelief = g_style.earthRelief;
+    g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
+    g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = 0;
+    g_redraw = true;
+    Serial.printf("[earth] the texture's switches: relief %s, lights %s, glint %s\n", g_style.earthRelief ? "on" : "off",
+                  g_style.earthLights ? "on" : "off", g_style.earthGlint ? "on" : "off");
+}

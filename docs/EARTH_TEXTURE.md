@@ -3,8 +3,10 @@
 Colour, relief and night lights for the globe (lib/globe), replacing the flat land/ocean colours
 of the land mask. This file is the format's specification: the C and assembly fetches are
 written against it. Made by `tools/gen_earth.py`; looked at with `tools/preview_earth.py`;
-sources and licences in LICENSES.md ("Earth texture"); the decision in DECISIONS.md (28 Nov
-2026). Phase A (this) is the data and the look; the device's fetch and shading are the next step.
+sources and licences in LICENSES.md ("Earth texture"); the decisions in DECISIONS.md (28 Nov
+2026). Phase A was the data and the look; phase B the device's fetch and shading in lib/globe
+(`Style::earth`; C and RV32 assembly bit for bit): sections 4.5, 6.1, 7, 8 and 9 say what the
+device does.
 
 ## 1. In one table
 
@@ -16,7 +18,7 @@ sources and licences in LICENSES.md ("Earth texture"); the decision in DECISIONS
 | Level 1 | 128 x 128 a face plus border (130 x 130), 405,600 bytes; texels 60-83 km, for distant views |
 | Texel | 4 bytes, one aligned `uint32_t`: RGB565 day colour, relief code (8 bits), lights (8 bits) |
 | Relief | the code indexes a 256-entry table of (alpha, beta, land, 0) floats: the shown slope in the face's axes, and land 1 / water 0 |
-| Fetch | one division (the one landCoverage has today), 8 flops for the warp, 4 word loads; bilinear colour + relief + lights about 140 operations a ray, a lean variant about 60 (section 7) |
+| Fetch | one division (the one landCoverage had), 8 flops for the warp, 4 halfword and 4-8 byte loads; on the P4 about 120 instructions a ray more than the flat colours with everything on (section 7) |
 | Header | `earth_format.h` (generated beside earth.bin) holds the constants and the relief table |
 
 ## 2. Why this shape
@@ -117,6 +119,16 @@ Level 0: K0 = 78643.2, K1 = -13107.2, Koff = 65664, stride 514. Level 1: K0 = 19
 K1 = -3276.8, Koff = 16512, stride 130. iu stays below 2^24, so the float is exact enough;
 no fmin/fmax is needed (m is never 0 and |x| <= 1 up to rounding, which keeps i0 <= N).
 
+### 4.5 On the device (lib/globe: shadeTexK, globe_shade_tex_fpu)
+Five bits of fraction rather than eight (the colour's blend has room for 5-bit weights, and the
+others share them): `kw0 = 16 N C0, kw1 = 16 N C1, koff = 16 N + 16`,
+`iu = (int) fma(x, fma(kw1, x x, kw0), koff)`, `i0 = iu >> 5, fu = iu & 31` (and j0, fv), the
+texel `face[f] + j0 * 4 stride + 4 i0`, the next row `+ 4 stride` (2,056 bytes on level 0: past a
+load's 12-bit offset, so a second pointer). The weights, whole numbers summing to 32:
+`w11 = (fu fv) >> 5, w01 = fu - w11, w10 = fv - w11, w00 = 32 - fu - fv + w11`. `r = 1 / m` is
+the one division; the face and its axes as 4.1 (a negative component at -0.0 counts as positive,
+as `>=` does).
+
 ## 5. The texel
 
 `uint32_t`, little-endian:
@@ -198,36 +210,76 @@ mountains stand out at dawn and dusk. The night keeps today's two night colours 
 fraction, so land stays a shade lighter than the sea at night, with a trace of the day colour
 in it.
 
-## 7. Cost on the P4 (estimated; to be measured)
+### 6.1 What the device does (shadeTexK in globe_kernels.cpp is the definition)
+The above, in single precision with the colours in RGB565 steps * 64 as the flat shading's, and
+these choices, each the same in the C and the assembly:
+- **Colour:** each texel's RGB565 spread as `(c * 0x10001) & 0x07E0F81F` (G at bit 21, R at 11, B
+  at 0), the four weighted by the 5-bit weights and summed in one register (no field overflows:
+  31 * 32 and 63 * 32), then each field to float: the colour in 32nds of a step, so the texels'
+  dither still averages out.
+- **Relief and land:** the four codes' table entries blended in float with the same weights (as
+  floats, summing to 32: the gain and the night's land term are divided by 32 to match).
+  `rel = beta TB + alpha TA`, `br = max(bright - rel G / 32, 0.25)`. All four codes 255 (open
+  water): no slope and no land, nothing read from the table.
+- **Only what shows:** the slope only by day (k > 0); the land fraction only where the night shows
+  (k < 1) or for the glint; at k = 1 the colour is the day colour alone, at k = 0 the night colour
+  alone, between them the blend; the lights only where k < 1, and nothing more when the four codes
+  are 0.
+- **Lights:** the codes blended as integers with the same weights (`q`, up to 255 * 32), then
+  `lg = (q / (255 * 32))^2 * gain (1 - k)` and `col + lg (lc full - lc col)` per channel (the screen
+  blend). The gain is 0.9 on level 0 and 0.9 * `Style::farLightsGain` (3) on level 1: level 1's
+  "square of the mean square root" makes a lone town 256 times fainter than on level 0, so without
+  it the night side dims as a pinch pulls back past the switch (preview_earth.py has 1).
+- **Glint:** the reflected ray's cosine to the Sun as `rs = sqi sd + dsi`, with
+  `dsi = (As + Rs u - Fs u^2) / |d|` (the row's A, R and F dotted with the Sun once a span) and
+  `sqi = 2 sqrt(D1) / |d|` (`-(d.n) |d| = sqrt(D1)`), `1 / |d|` as `|d| / |d|^2`; above 0.6 (below,
+  rs^16 is under 1/128 of a step) `g = rs^16 max(sd, 0)`, then `col += gc g (1 - L) k`.
+- **Switches** (`Style`): earthRelief, earthLights, earthGlint, reliefGain, earthLevelTexels,
+  farLightsGain; their costs in section 7.
+- **Lines:** with the texture the coastlines fade by day to `Style::coastDayAlpha` (0.2) of their
+  alpha and the graticule to `gridDayAlpha` (0.5), across the shading's own terminator band
+  (smooth(sd / 2 tw + 1/2) at each piece's middle): the 1:110m outline is crude against the
+  imagery's own coasts by day, and still wanted at night.
 
-Operations a ray, beyond today's landCoverage (which the fetch replaces: its face pick and
-division are reused):
+## 7. Cost on the P4 (modelled: tools/globe_prof; to be measured on the Tab5)
 
-| step | full | lean |
+The estimate (about 150 operations a ray, 110 lean) was close: the assembly spends about 120
+instructions a ray more than the flat colours with everything on (shading 163-179 instructions a
+ray before, about 300 after; CPI 1.16 in the in-order model). A frame's shading, one-core cycles
+(tools/globe_prof, the Tab5's page frame, the ISS 16 s after 16:04 UTC on 27 Nov 2026, frame 4 at
+60x; ms on the Tab5 are these / 2 cores / 360 MHz):
+
+| | chase, zoom 1 | satellite's view, zoom 1 |
 |---|---|---|
-| warp and address (4.4) | 8 flops, 2 fcvt, ~10 int | same |
-| 4 texel words | 4 lw | 4 lw |
-| colour, bilinear: SWAR on `(c | c << 16) & 0x07E0F81F`, 5-bit weights (as blend565), 3 lerps, unpack, 3 fcvt | ~35 | ~35 |
-| relief + land: 4 lbu, 4 table lookups (3 flw each), bilinear in float | ~45 | nearest: 1 lbu, 3 flw, ~6 |
-| lights: 4 lbu, integer bilinear, fcvt, square | ~18 | ~18 |
-| shading changes (section 6) | ~25 | ~25 |
-| glint (optional) | ~20 | - |
-| **total** | **~150** (170 with glint) | **~110** |
+| flat colours (before) | 7.33M | 4.64M |
+| the texture, no switches | 10.08M (+2.75M, +3.8 ms) | 6.25M (+1.61M, +2.2 ms) |
+| + relief | +0.58M (+0.8 ms) | +0.30M (+0.4 ms) |
+| + lights | +1.07M (+1.5 ms; much of this frame is night) | +0.57M (+0.8 ms) |
+| + glint | +0.55M (+0.8 ms) | +0.48M (+0.7 ms) |
+| everything (the default) | 12.28M (+4.95M, +6.9 ms) | 7.59M (+2.95M, +4.1 ms) |
+| texture lines read in (L2 misses) | 1,727 | 2,785 |
+| ... from the PSRAM copy | +1.1 ms | +1.8 ms |
+| ... from the flash in place (x2.8 a line, unmeasured) | +3.1 ms | +5.0 ms |
 
-Against about 30 for landCoverage and its colour mix today. At the style's limit of 45,000 rays
-a frame the full path adds about 5M instructions (about 14 ms on one core at 360 MHz, 7 ms
-shared by both); the lean one about 3.5M; at the ISS's zoom 1 (about 20,000 rays) less than
-half that. Memory: the ISS's view covers about 16M km^2, about 50,000 level-0 texels,
-200 KB, 3,100 cache lines; if every one misses (~230 cycles, PSRAM) that is about 2 ms a frame on
-one core. Neighbouring rays read neighbouring texels, so a line is read once a frame. Reading it
-from flash through the cache costs several times a PSRAM miss; copying earth.bin into PSRAM at
-boot (6.4 MB of 32 MB, about 0.2 s) is likely worth it - measure both.
+At zoom 3 (S = 2, level 1) the shading goes 6.98M -> 11.0M (chase) and 8.69M -> 14.0M (the
+satellite's view), with 2,440-2,500 texture lines (1.6 ms). Level 0 there instead: 27,458 lines,
+17.7 ms (49 ms from the flash); at zoom 2, 14,259 lines (9.2 ms) against level 1's 1,908 (1.2 ms).
+
+Where the instructions go, a ray: the face and warp about 26 (the land mask's face, words and
+blend were about 30); the fetch's integer half 53 (place and weights 16, four halfwords spread
+and blended 26, four codes and the water test 9); the slope 32; the land 21; the colours 7-20;
+the lights about 32 where there are any; the limb, footprint and store 21. Two neighbouring rays
+fetch the same four texels only 22-32% of the time (the chase's distance, the satellite's 7 km
+rays against 20 km texels), too seldom to keep them for the next ray.
 
 ## 8. Levels
 
-Level 0 while the rays are less than about 2.5 level-0 texels apart (50 km) at the disc's centre,
-else level 1: the satellite's view up to zoom 4 (45 km at zoom 4, S = 2) and the chase view use
-level 0, further out level 1 (59 km at zoom 12) (`tools/preview_earth.py`, `ray_spacing_km`). A per-ray choice towards the limb (where
+The device: level 1 once the rays are more than `Style::earthLevelTexels` (1) level-0 texels
+(20.7 km at a face's centre) apart on the ground nearest the eye, `(|E| - 1) S / F`: the satellite's
+view at zoom 1 (7.4 km) and the view from outside use level 0, the satellite's view from about
+zoom 1.15 on level 1. Past one texel level 0 only adds cache misses (section 7: 9.2 ms a frame at
+zoom 2, 17.7 at zoom 3). RenderInfo::earthLevel says which a frame drew.
+(`tools/preview_earth.py` switches at 2.5 texels, `ray_spacing_km`: its zoom-4 scene is level 0.) A per-ray choice towards the limb (where
 the rays spread out on the ground: `edge` = sin^2 of the view angle, already computed, above
 about 0.9) would also be cheap: one compare and a second set of constants.
 
@@ -236,7 +288,13 @@ about 0.9) would also be cheap: one compare and a second set of constants.
 Decided 28 Nov 2026: its own `earth` data partition (subtype 0x40) at 0x720000, 0x6A0000
 bytes, app0 cut to 6 MB (partitions.csv). `tools/flash_earth.sh PORT earth.bin` writes it once;
 `src/data/EarthData.cpp` maps it at boot with `esp_partition_mmap` and checks the header (on the
-spare Tab5: mapped at 0x40250000). Reading in place against a PSRAM copy is still to be measured.
+spare Tab5: mapped at 0x40250000). The globe's first visit copies it into the PSRAM (6.4 MB,
+64-byte aligned, timed in the log: `[earth] copied into the PSRAM in ...`) and reads the copy;
+on a development build `##X` cycles the source - the PSRAM copy, the flash in place, none (the
+flat colours) - and the `[globe]` timing lines say which and the level, so both can be measured
+(the model, section 7: the flash costs 2-3 ms a frame more if a flash line is 2.8 PSRAM lines).
+`##Y` cycles the switches (everything; no glint; no glint or lights; the colour alone) to measure
+what each costs; `##K` compares the C and the assembly with the texture on.
 The notes from before the decision:
 
 

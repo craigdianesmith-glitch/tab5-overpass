@@ -7,7 +7,8 @@
 //              once and drawn into each 48-row band right after that band's Earth
 //     classic  as it drew before 28 Nov 2026: every band's Earth, then renderOverlay() whole
 //   ZOOM the view's zoom (1); EARTH_BIN the Earth texture (docs/EARTH_TEXTURE.md), or - for none;
-//   SWITCHES (after EARTH_BIN) the texture's: r relief, l lights, g glint (rlg by default).
+//   SWITCHES (after EARTH_BIN) the texture's: r relief, l lights, g glint (rlg by default); 0 or 1
+//   draws that level whatever the rays' spacing.
 // The pages, the list and the memories are one object, g_psram, the range the plugin models; the
 // texture another, g_tex, which it models apart (a PSRAM copy or the mapped flash: report.py).
 #include <cstdint>
@@ -62,10 +63,12 @@ int main(int argc, char** argv) {
     v.zoom = zoom;
     Style st;
     if (earth) st.earth = g_tex;
-    if (argc > 7) {  // the texture's switches: r relief, l lights, g glint (all by default)
+    if (argc > 7) {  // the texture's switches: r relief, l lights, g glint (all by default); 0 or 1 a level
         st.earthRelief = strchr(argv[7], 'r') != nullptr;
         st.earthLights = strchr(argv[7], 'l') != nullptr;
         st.earthGlint = strchr(argv[7], 'g') != nullptr;
+        if (strchr(argv[7], '0')) st.earthLevelTexels = 1e9f;
+        if (strchr(argv[7], '1')) st.earthLevelTexels = 0;
     }
     uint32_t h = 0;
     for (int fr = 0; fr <= N; ++fr) {

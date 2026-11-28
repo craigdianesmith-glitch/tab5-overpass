@@ -545,3 +545,67 @@ lines, labels, the track) instead of clearing the square - not to move them fast
   the cache's preload for the rest; the Earth texture's fetch in the satellite's view at zoom 3-4
   with level 0 misses ~28,000 lines a frame (~18 ms; level 1 ~2,500), so level 1 once rays are
   more than about a texel apart.
+
+## 2026-11-28: The Earth texture on the device: its fetch and shading in assembly, bit for bit
+(Appended at the end, as it was written alongside other work.)
+- **What:** `Style::earth` (earth.bin as mapped, or a copy) gives the globe the texture's colour,
+  its relief lit by the Sun, the night side's lights and the Sun's glint on water, as
+  tools/preview_earth.py draws them (EARTH_TEXTURE.md 6.1 says exactly how). nullptr - no file, or
+  a header this code doesn't read - is the flat look, the same bits as before: the 120 golden
+  frames (both views, two satellites, zooms 1-12, every layout and style switch) hash the same on
+  the PC and on the P4's C and assembly under qemu as at f695f10.
+- **Kept: a kernel of its own** (shadeTexK in C, globe_shade_tex_fpu in scalar FPU assembly),
+  not a branch in the flat one: the flat kernel is untouched. Its geometry, terminator, limb and
+  glow are the flat kernel's, two rays at a time; then each ray's fetch and shading on its own
+  (TEXTAIL), the integer work (the texels' place, the colour's blend) filling the floating point's
+  waits: CPI 1.0-1.1 on every hot block in the in-order model, so what is left is instructions.
+  Registers: the loop's constants reloaded each pair so fs3-fs10 can carry the rays' state; s9 and
+  s10 hold 0x10001 and the relief table once a mixed pair's glow waits on the stack instead.
+- **Kept: the colour's blend in one register:** `(c * 0x10001) & 0x07E0F81F` (G R B apart),
+  weighted by 5-bit bilinear weights and summed (31 * 32 and 63 * 32 fit their fields), each field
+  then to float: 32nds of a step, so the texels' dither averages out. The relief's and land's table
+  entries blended in float with the same weights; the lights' codes as integers. Five bits of
+  fraction suit all three (the warp's constants scaled to 32nds).
+- **Kept: only what shows:** day (k = 1) skips the night colours and the lights, night (k = 0) the
+  slope and the day blend, open water (all four codes 255) the table altogether, a lights quad of
+  zeros the light. The C takes the same branches, so they are the definition, not shortcuts.
+- **Kept: the glint cheap:** the reflected ray's cosine to the Sun from the row's A, R and F dotted
+  with the Sun once a span (`dsi = (As + Rs u - Fs u^2) / |d|`, `sqi = 2 sqrt(D1) / |d|`), the 16th
+  power out of line above the threshold only: 0.86M -> 0.55M cycles a chase frame.
+- **Kept: the level per frame** from the rays' spacing on the ground nearest the eye: level 1 past
+  one level-0 texel (Style::earthLevelTexels): at zoom 2 and 3, level 0 would cost 9.2 and 17.7 ms
+  of PSRAM misses a frame against level 1's 1.2 and 1.6. And the lights at 3 times the gain on
+  level 1 (Style::farLightsGain): its "square of the mean square root" makes a lone town 256 times
+  fainter, and the night side dimmed visibly as a pinch crossed the switch. preview_earth.py keeps 1.
+- **Kept: the lines fade by day** over the texture (coastlines to 0.2 of their alpha, the
+  graticule to 0.5) by the shading's own terminator at each piece's middle: the 1:110m outline is
+  crude against the imagery's coasts by day; at night it is what shows where the land is.
+- **Kept: the source chosen at run time:** a PSRAM copy made on the first globe visit (timed in
+  the log) is the default; ##X cycles PSRAM copy / flash in place / none, ##Y the switches, both
+  logged with the [globe] timing lines; ##K compares C and assembly with the texture on.
+- **Bit for bit:** tools/globe_pie_check shadetex (40,000 random spans: any camera, the synthetic
+  textures of test/test_globe/synth_earth.h - plausible ones and wild ones, any texel word and any
+  relief table, its water entry too - and the real earth.bin; every switch combination, odd
+  looks), kat (flat and textured), frames (68: flat, synthetic and real, both views and levels,
+  every layout): 0 differ, under both readings of the PIE manual. 32 mutations of the assembly
+  (places, weights, faces, the warp, each colour path, the glint's pieces and threshold, the lights,
+  the mixed pair's glow on the stack): all caught; two more were equivalent (the slope worked out
+  at night, unused; a discarded mixed-pair slot's glint inputs). test_globe: the textured KAT (the P4's hash on the PC), every pixel written
+  and bands agreeing with the texture, the flat look for five kinds of bad header, the level by the
+  rays' spacing, each switch changing only its side of the terminator.
+- **The cost** (tools/globe_prof, one-core cycles; EARTH_TEXTURE.md 7): the chase frame's shading
+  7.33M -> 12.28M (+6.9 ms on two cores) and 1,727 texture lines (+1.1 ms from the PSRAM copy, +3.1
+  from the flash if a flash line is 2.8 PSRAM lines); the satellite's view 4.64M -> 7.59M (+4.1 ms)
+  and 2,785 lines (+1.8 / +5.0 ms). Of that: the bare texture +2.75M / +1.61M, relief +0.58M /
+  +0.30M, lights +1.07M / +0.57M, glint +0.55M / +0.48M. By the model that matched the Tab5's flat
+  chase frame: the chase about 58-60 ms (target ~55), the satellite's view's Earth and lines about
+  52 ms (target ~50). Over: the bare texture alone is +4.9 ms in the chase. To be measured.
+- **Tried and dropped:** the spread by shift and or (a multiply by 0x10001 is one instruction a
+  texel less); the glint's d.sun from d (3 loads and 3 flops a ray; the row's constants: 2 flops)
+  and its 16th power for every ray; keeping the four texels for the next ray (two rays share them
+  only 22-32% of the time in either view: not worth eleven registers or the stack); a nearest-texel
+  slope (blocky where the chase magnifies the texture ten times); a texture format with the colour
+  pre-spread (6 bytes a texel: past the partition).
+- **Next, not tried:** the bar's buttons refilled over space every frame (~3 ms in the satellite's
+  view, 28 Nov's note) would pay for most of the texture there; the night side's colour from the
+  nearest texel (its share is 6-9% of the day colour) would save about 18 instructions a night ray.

@@ -420,7 +420,7 @@ bool earthLevel(const uint8_t* file, float spacing, const Style& st, kernels::Te
     tp.darkest = 0.25f;
     tp.nightMul = {0.06f, 0.07f, 0.09f};
     tp.lightColour = {1.00f, 0.82f, 0.55f};
-    tp.lightGain = 0.9f;
+    tp.lightGain = 0.9f * (level ? st.farLightsGain : 1.0f);
     tp.glintColour = {0.42f, 0.40f, 0.35f};
     tp.glintMin = 0.6f;
     return true;

@@ -126,6 +126,11 @@ struct Style {
     // The texture's coarser level once the rays are this many level-0 texels apart (or more) at
     // the ground nearest the eye: past one texel, level 0 only costs cache misses.
     float earthLevelTexels = 1.0f;
+    // The lights' gain on the coarser level, against level 0's: its texels hold the square of the
+    // mean square root of 16 of level 0's, so a town in one of them comes out 256 times fainter
+    // and the night side dims as the view pulls back past the switch. 1: as the data has it
+    // (tools/preview_earth.py's look).
+    float farLightsGain = 3.0f;
     // With the texture, the coastlines and the graticule fade by day to this share of their alpha
     // (the 1:110m lines are crude over the imagery), across the terminator as the day colours come
     // in; at night they stay. 1: no fade.

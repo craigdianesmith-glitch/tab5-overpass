@@ -25,3 +25,6 @@ void globePieCheck();
 // Development: where the Earth texture is read from, round the three (##X): the PSRAM copy, the
 // flash in place, none (the flat colours); logged, and the timing averages started afresh.
 void globeEarthSource();
+// Development: the Earth texture's switches, round four (##Y): everything, no glint, no glint or
+// lights, the colour alone; logged, and the timing averages started afresh.
+void globeEarthSwitches();
