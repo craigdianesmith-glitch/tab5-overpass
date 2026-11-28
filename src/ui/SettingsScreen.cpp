@@ -21,16 +21,19 @@ using namespace ui;
 
 namespace {
 
-// Left column: brightness, then the time zone.
-constexpr int BRIGHT_LABEL_Y = 84, BRIGHT_VALUE_Y = 112;
-constexpr int SLIDER_X = COL1_X + SLIDER_INSET, SLIDER_Y = 186;
-constexpr int CAPS_Y = 228;
+// Left column: brightness, then the time zone. Closer together than before 28 Nov 2026 (the
+// slider 14 pixels up, the zone's box 22 shorter), for the globe's second switch.
+constexpr int BRIGHT_LABEL_Y = 84, BRIGHT_VALUE_Y = 110;
+constexpr int SLIDER_X = COL1_X + SLIDER_INSET, SLIDER_Y = 172;
+constexpr int CAPS_Y = 210;
 constexpr int MIN_PCT = 10, MAX_PCT = 100;
 
-constexpr int ZONE_LABEL_Y = 270, ZONE_Y = 296, ZONE_H = 150;
-// Then the globe's live clouds (on or off), and About: the credits and licences.
-constexpr int CLOUDS_LABEL_Y = 470, CLOUDS_Y = 496, CLOUDS_H = 70;
-constexpr int ABOUT_LABEL_Y = 590, ABOUT_Y = 616, ABOUT_H = 80;
+constexpr int ZONE_LABEL_Y = 250, ZONE_Y = 276, ZONE_H = 128;
+// Then the globe's switches - live clouds and country names, each on or off - and About: the
+// credits and licences.
+constexpr int CLOUDS_LABEL_Y = 424, CLOUDS_Y = 450, CLOUDS_H = 60;
+constexpr int NAMES_Y = CLOUDS_Y + CLOUDS_H + 8, NAMES_H = 60;
+constexpr int ABOUT_LABEL_Y = 600, ABOUT_Y = 626, ABOUT_H = 80;
 
 // Right column: where to, and the network.
 constexpr int NAV_H = 90;
@@ -74,21 +77,25 @@ void drawZone() {
     c.setTextDatum(TL_DATUM);
     c.setTextSize(3);
     c.setTextColor(theme::WHITE);
-    c.drawString(timetext::zoneSummary(now > 1700000000 ? now : 1767225600, zone), COL1_X + 24, ZONE_Y + 18);
+    c.drawString(timetext::zoneSummary(now > 1700000000 ? now : 1767225600, zone), COL1_X + 24, ZONE_Y + 16);
     c.setTextSize(2);
     c.setTextColor(theme::DIM);
     c.drawString(now > 1700000000 ? "Now " + timetext::clock(now, zone, false) + "   " + timetext::date(now, zone)
                                   : String("The clock is not set yet"),
-                 COL1_X + 24, ZONE_Y + 58);
-    c.drawString("Set by the location, with its summer time.", COL1_X + 24, ZONE_Y + 90);
+                 COL1_X + 24, ZONE_Y + 50);
+    c.drawString("Set by the location, with its summer time.", COL1_X + 24, ZONE_Y + 76);
     // The zone map's credit, which its licence asks to travel with it.
-    c.drawString("Zone map (c) OpenStreetMap, ODbL", COL1_X + 24, ZONE_Y + 122);
+    c.drawString("Zone map (c) OpenStreetMap, ODbL", COL1_X + 24, ZONE_Y + 102);
     screen::markDirty(COL1_X, ZONE_Y, COL_W, ZONE_H);
     g_zoneMinute = (int)(now / 60);
 }
 
 void drawClouds() {
     drawToggle(COL1_X, CLOUDS_Y, COL_W, CLOUDS_H, "Live clouds", "NOAA's satellite mosaic, hourly", AppState::cloudsOn());
+}
+
+void drawNames() {
+    drawToggle(COL1_X, NAMES_Y, COL_W, NAMES_H, "Country names", "On the Earth, where they fit", AppState::namesOn());
 }
 
 void drawLocation() {
@@ -195,6 +202,7 @@ void settingsDraw() {
     drawZone();
     sectionLabel("GLOBE", COL1_X, CLOUDS_LABEL_Y);
     drawClouds();
+    drawNames();
     sectionLabel("ABOUT", COL1_X, ABOUT_LABEL_Y);
     drawNavButton(COL1_X, ABOUT_Y, COL_W, ABOUT_H, "Credits and licences", "The data and code Overpass is built on");
 
@@ -262,6 +270,15 @@ SettingsAction settingsHandleTouch(int x, int y, bool pressed, bool clicked) {
         AppState::setClouds(on);
         saveClouds(on);
         drawClouds();
+        screen::flush();
+        return SettingsAction::NONE;
+    }
+    // The globe's country names (docs/DECISIONS.md, 28 Nov 2026): drawn from its next frame.
+    if (inside(x, y, COL1_X, NAMES_Y, COL_W, NAMES_H)) {
+        const bool on = !AppState::namesOn();
+        AppState::setNames(on);
+        saveNames(on);
+        drawNames();
         screen::flush();
         return SettingsAction::NONE;
     }

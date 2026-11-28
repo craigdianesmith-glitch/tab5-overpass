@@ -1007,3 +1007,73 @@ the night, the clouds' light table, the shading's set-up once a band, the covers
 
 globe_pie_check on the merged tree: PASS, both readings (kat 0x91282c44 / 0x04eaf4b5 / 0xef6a268c, 164
 frames 0 differ); test_globe 96 of 97 (1 skipped); pio run -e tab5: firmware.bin 2,844,784 bytes.
+
+## 28 Nov 2026: country names on the globe (Settings' "Country names"), Overhead's place names ported
+A switch in Settings (GLOBE, under Live clouds; NVS `names`, **off by default**) writes the countries'
+names on the Earth in both views. The method is **Overhead's place names, ported** (the user's own
+code, MIT: overhead-cpp's tools/gen_names.py, src/names.cpp, include/names.h and radar_screen.cpp's
+drawNameLetters(), all in its MIT part - none of their first lines names PolyForm): its table, its
+rules and its look, adapted to a globe that moves under the names every frame.
+- **The table:** tools/gen_countries.py (Overhead's generator: the same name cleaning, two-line
+  layouts, multi-part countries on the part with most room) writes lib/globe/src/countries.inc from
+  **Natural Earth 1:10m admin-0 map units, v5.1.2, public domain, its default point of view** for
+  disputed areas (W. Sahara, Kosovo, Somaliland, N. Cyprus and Taiwan are named as Natural Earth draws
+  them). 288 names, in capitals as Overhead writes them, Natural Earth's short NAME: "DEM. REP.
+  CONGO", "BOSNIA AND HERZ.", and the United Kingdom's four nations apart (ENGLAND, SCOTLAND, WALES,
+  N. IRELAND, as the map units have them and Overhead keeps them); Belgium, Serbia, Somalia, Georgia
+  and Iraq rejoined (Overhead's UNSPLIT). Each at the middle of the biggest name-shaped box inside its
+  outline, with the box's size as the km a pixel of the name at size 1 can stand for (Overhead's nm,
+  times 1.852). About 7 KB of flash. `--kinds country,sea,region,lake,county` writes Overhead's other
+  kinds too; the globe shows countries only yet.
+- **Kept from Overhead:** FILL 0.8 of the room, whole sizes 2 to 3 (MAX_SIZE for a country), the
+  letters' spacing 2 a size and their spread up to 2 more as the room grows, NAME_PAD 8 between
+  names, EDGE_PAD 4, NUDGE_PAD 6 above or below when the spot is taken, the pull in from across the
+  edge (now the Earth's outline), the bigger first, the reserved rectangles.
+- **For the globe** (lib/globe/src/globe_names.cpp, pure C++, host-tested): the room becomes pixels
+  through the camera's scale at the spot - the screen pixels a km east and a km north take, **the
+  smaller of the two**, so the squeeze towards the limb and the horizon shrinks a name with its land
+  (the smaller singular value, east and north sheared together, lost Ireland and France from the ISS
+  over Glasgow). Far side culled; a spot whose ground faces the eye at under cos 0.30 (73 degrees) is
+  not named, and one named stays to cos 0.22. **A name comes in once its whole box is 1.5 of its size-1
+  pixels** (at size 2, a third past its box at most), not Overhead's 2 / 0.8 = 2.5: the globe never
+  comes closer than the satellite, and from the ISS (1.9 km a pixel under it) Overhead's rule named only
+  Germany and France in Europe - over Glasgow not Scotland or Ireland, with 1.6 to 1.8 - where Overhead,
+  closer in, would show regions; there are no borders on the globe for a name to run over.
+- **Stable as the satellite moves:** a name shown the frame before is kept until its room falls under
+  0.88 of what it came in with; keeps its size until the room is 0.25 past either end of that size's
+  band, and its spread until that is a pixel past either end of its own (the spread moves nine times
+  as fast as the room); keeps its place (its spot, above, below or pulled in) or goes - it never hops;
+  names shown the frame before are placed before any newcomer, so a newcomer never pushes one off; a
+  name gone stays gone 24 frames; a newcomer comes in only 32 pixels inside the screen's sides (one at
+  the side the ground was leaving by was gone the next frame). test_names drives the ISS's track a
+  second at a time for ten minutes over Europe and North Africa, both views: no name goes and comes back
+  within 20 frames, none changes size or spacing back within 20, none moves more than 12 pixels a frame.
+- **The look:** Overhead writes its names faintly, under everything, on plain background only; over
+  the textured, clouded globe that wouldn't read. Here Overhead's letters - Font0's 5 x 7 glyphs at a
+  whole size with its spacing, M5GFX's glcdfont.h included at build time - are light (0xf4f1e8 by day,
+  0x9aa6b2 at night, blended across the terminator's 6 degrees) with an opaque 1-pixel outline of the
+  space colour (an 85% blend read the same and cost a read a pixel), over the lines and markers and
+  under the screen's words. They keep off Back and the bar's buttons (the page's covers), the top-left
+  words, "Home" and "Below ..." with their markers, and the satellite (its marker, or the model from
+  outside: 0.15 rad of the lens, its 5.7 sizes at 0.025 of its distance).
+- **Drawn in the bands:** GlobeScreen places the names on core 1 right after the overlay's list, before
+  releasing it; each band then gets its names right after its overlay, on whichever core draws it,
+  while the band is in the cache (globe::drawNames over rows [y0, y1): every pixel written once, the
+  page's memory told of each name's box in the band's rows only, so the two cores never touch the same
+  row). With no list (a view pulled far back), into the whole frame after the overlay.
+- **Cost on the P4** (qemu-pie with libinsn, the bench in Font0, the ISS's frames over Germany with the
+  bar reserved; instructions a frame): placing 27,600 in the satellite's view (8.6 names), 34,800 from
+  outside (7.9), 61,100 at zoom 4 (the whole disc's candidates); placing and drawing 212,000, 178,000
+  and 113,000 - about 0.6 ms of one core at CPI 1 at 360 MHz, the drawing shared by both cores' bands.
+  The first frame also turns the 288 spots into directions (once).
+- **Which show** (tools/render_globe --names 1): from the ISS over Glasgow at noon SCOTLAND, ENGLAND,
+  IRELAND, FRANCE; over Germany at dusk GERMANY, FRANCE (size 3), POLAND, ITALY, AUSTRIA; over Cairo at
+  night EGYPT, SYRIA; from outside over France at night FRANCE, ITALY, ENGLAND; at zoom 4 over the
+  Mediterranean LIBYA, SUDAN, IRAN; at zoom 12 over Japan RUSSIA, CHINA, over Africa none (no country
+  there has the room on a 400-pixel globe). Belgium from 200 km straight over it, not from the ISS.
+- **Settings:** the left column drawn closer to make room - the slider 14 pixels up, the time zone's
+  box 22 shorter (its lines 16, 50, 76, 102 down), the two globe switches 60 tall, About as before.
+  Not yet seen on the panel.
+- **To check on the Tab5:** the Settings column's spacing; the names' legibility at arm's length (size
+  2 is 12 x 16 pixels a letter); their dimness at night; no flicker at Live, 10x and 60x and while a
+  finger pans; the log's "country names N us" (the placing; the drawing is in the Earth's time).

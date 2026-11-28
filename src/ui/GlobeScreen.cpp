@@ -17,6 +17,7 @@
 #include "data/EarthData.h"
 #include "globe.h"
 #include "globe_kernels.h"
+#include "globe_names.h"
 #include "globe_scene.h"
 #include "satellite.h"
 #include "screen.h"
@@ -24,6 +25,12 @@
 #include "ui/Widgets.h"
 
 namespace {
+
+// Font0's glyphs (M5GFX's copy of Adafruit GFX's glcdfont), for the country names' letters
+// (globe::drawNames), as Overhead's radar draws its place names.
+namespace glcd {
+#include <lgfx/Fonts/glcdfont.h>
+}
 
 constexpr int W = 1280, H = 720;
 // The Earth is shaded in bands of rows, each core taking the next band not yet taken, so each
@@ -56,7 +63,7 @@ int g_lastX = 0, g_lastY = 0, g_startX = 0, g_startY = 0;
 float g_pinchDist = 0;
 // Timing, logged now and then.
 uint32_t g_frames = 0, g_sumUs = 0, g_sumEarthUs = 0, g_worstUs = 0;
-uint32_t g_sumOverlayUs = 0, g_sumFlushUs = 0, g_sumSceneUs = 0, g_sumListUs = 0;
+uint32_t g_sumOverlayUs = 0, g_sumFlushUs = 0, g_sumSceneUs = 0, g_sumListUs = 0, g_sumNamesUs = 0;
 
 // Two frames of the globe's own, in PSRAM: while one goes to the panel (the PPA, rotated, on
 // its own: screen::pushBandStart), both cores draw the next into the other, so the push
@@ -154,6 +161,12 @@ const char *cloudsWhat() {
     return g_clouds == Clouds::Shadows ? "clouds and their shadows" : "clouds";
 }
 
+// The country names (Settings' switch; lib/globe/src/globe_names.h): the placer's memory of how
+// each was drawn, so that they don't flicker as the satellite moves. In PSRAM (22 KB).
+globe::NamePlacer *g_names = nullptr;
+int g_namesShown = 0;
+bool g_bandNames = false;  // this frame's bands draw the names placed (set before g_listReady)
+
 // The overlay as a list (globe::buildOverlay), made by core 1 while core 0 starts on the bands;
 // a band drawn before it is ready has its overlay drawn once it is. In PSRAM (140 KB).
 globe::OverlayList *g_list = nullptr;
@@ -194,7 +207,13 @@ globe::PageMemory *memoryFor(uint16_t *page) {
     return &g_mems[0];
 }
 
-// This core's share of the frame's bands: the Earth, then (g_withList) its overlay.
+// A band's overlay, then (g_bandNames) its country names over it.
+void bandOverlay(int y0, int y1) {
+    globe::drawOverlay(*g_list, g_frame, y0, y1);
+    if (g_bandNames) globe::drawNames(*g_names, g_frame, glcd::font, y0, y1);
+}
+
+// This core's share of the frame's bands: the Earth, then (g_withList) its overlay and names.
 void drawBands(globe::EarthScratch *scratch) {
     int pending[MAX_BANDS];
     int np = 0;
@@ -209,15 +228,13 @@ void drawBands(globe::EarthScratch *scratch) {
             if (np < MAX_BANDS) pending[np++] = b;
             continue;
         }
-        for (int i = 0; i < np; ++i)
-            globe::drawOverlay(*g_list, g_frame, pending[i] * BAND, std::min(pending[i] * BAND + BAND, h));
+        for (int i = 0; i < np; ++i) bandOverlay(pending[i] * BAND, std::min(pending[i] * BAND + BAND, h));
         np = 0;
-        globe::drawOverlay(*g_list, g_frame, y0, y1);
+        bandOverlay(y0, y1);
     }
     if (!g_withList || !np) return;
     while (!g_listReady.load(std::memory_order_acquire)) taskYIELD();
-    for (int i = 0; i < np; ++i)
-        globe::drawOverlay(*g_list, g_frame, pending[i] * BAND, std::min(pending[i] * BAND + BAND, h));
+    for (int i = 0; i < np; ++i) bandOverlay(pending[i] * BAND, std::min(pending[i] * BAND + BAND, h));
 }
 
 void worker(void *) {
@@ -242,6 +259,10 @@ bool setUp() {
     if (!g_scratch0) g_scratch0 = (globe::EarthScratch *)internalOr(sizeof(globe::EarthScratch));
     if (!g_scratch1) g_scratch1 = (globe::EarthScratch *)internalOr(sizeof(globe::EarthScratch));
     if (!g_list) g_list = (globe::OverlayList *)heap_caps_malloc(sizeof(globe::OverlayList), MALLOC_CAP_SPIRAM);
+    if (!g_names) {
+        g_names = (globe::NamePlacer *)heap_caps_malloc(sizeof(globe::NamePlacer), MALLOC_CAP_SPIRAM);
+        if (g_names) new (g_names) globe::NamePlacer();
+    }
     if (!g_mems) {
         g_mems = (globe::PageMemory *)heap_caps_malloc(MAX_PAGES * sizeof(globe::PageMemory), MALLOC_CAP_SPIRAM);
         if (g_mems)
@@ -252,7 +273,7 @@ bool setUp() {
     if (!g_worker) xTaskCreatePinnedToCore(worker, "globe", 8192, nullptr, 2, &g_worker, 0);
     g_shown = -1;
     g_pushing = false;
-    return g_scene && g_scratch0 && g_scratch1 && g_list && g_go && g_done && g_worker;
+    return g_scene && g_scratch0 && g_scratch1 && g_list && g_names && g_go && g_done && g_worker;
 }
 
 // The globe's own two landscape frames (and their canvases), when there is no page mode or for
@@ -444,8 +465,69 @@ void drawFrame(bool quick) {
     const uint32_t t1 = micros();
     globe::RenderInfo info;
     const bool listed = globe::buildOverlay(*g_scene, g_view, g_frame, *g_list, &info, g_frameStyle, BAND);
-    g_listReady.store(true, std::memory_order_release);
     const uint32_t listUs = micros() - t1;
+
+    // The words and buttons over it: worked out first, for the country names to keep clear of them.
+    const globe::Marker home = onScreen(info.home), sub = onScreen(info.subPoint), sat = onScreen(info.satellite);
+    const String below = "Below " + String(g_sat->name().c_str());
+    const bool subLabel = sub.visible && sub.y < BAR_Y - 20;
+    float lat, lon;
+    globe::toLatLon(globe::normalize(g_scene->sat), lat, lon);
+    const float heightKm = (globe::length(g_scene->sat) - 1.0f) * globe::kEarthRadiusKm;  // the scene is in Earth radii
+    char t[96];
+    snprintf(t, sizeof t, "%.0f km up, over %.1f %c %.1f %c", heightKm, fabsf(lat), lat >= 0 ? 'N' : 'S', fabsf(lon),
+             lon >= 0 ? 'E' : 'W');
+    char st[48] = "";
+    if (g_speed > 0) {
+        const time_t sim = (time_t)llround(astro::unixFromJd(g_simJd));
+        struct tm tm;
+        gmtime_r(&sim, &tm);
+        strftime(st, sizeof st, "simulated %H:%M:%S UTC", &tm);
+    }
+    // The clouds' frame and source (their attribution), when they are drawn.
+    char ct[48] = "";
+    bool ctAmber = false;
+    if (info.clouds && g_cloudMap) cloudLabel(g_cloudMap, ct, sizeof ct, ctAmber);
+    const int ctY = g_speed > 0 ? 98 : 74;
+
+    // The country names (Settings' switch), under the words: placed clear of the buttons, the words
+    // and the markers, here on core 1 before the list is released, then drawn into each band after its
+    // overlay by whichever core draws it (globe::drawNames, the page's memory told) while the band is
+    // in the cache. With no list (a view pulled far back), into the whole frame after its overlay.
+    uint32_t namesUs = 0;
+    g_namesShown = 0;
+    g_bandNames = false;
+    const bool namesOn = AppState::namesOn() && g_names;
+    if (namesOn) {
+        const uint32_t tn = micros();
+        globe::NameRect keep[BUTTONS + 8];
+        int nk = 0;
+        for (int i = 0; i < BUTTONS; ++i) keep[nk++] = {g_buttons[i].x, g_buttons[i].y, g_buttons[i].w, g_buttons[i].h};
+        c.setFont(&fonts::Font0);
+        c.setTextSize(3);
+        keep[nk++] = {20, 16, c.textWidth(g_sat->name().c_str()), c.fontHeight()};
+        c.setTextSize(2);
+        const int lineH = c.fontHeight();
+        keep[nk++] = {20, 50, c.textWidth(t), lineH};
+        if (st[0]) keep[nk++] = {20, 74, c.textWidth(st), lineH};
+        if (ct[0]) keep[nk++] = {20, ctY, c.textWidth(ct), lineH};
+        // The markers with their labels ("Home", "Below ..." 14 px to the right), and the satellite:
+        // its model in the view from outside reaches 5.7 of its sizes, 0.025 of its distance, from
+        // its middle (globe.cpp's drawSatelliteModel): 0.15 rad of the lens.
+        if (home.visible) keep[nk++] = {(int)home.x - 10, (int)home.y - 10, 24 + c.textWidth("Home"), 20};
+        if (sub.visible)
+            keep[nk++] = {(int)sub.x - 8, (int)sub.y - 8, subLabel ? 22 + c.textWidth(below) : 16, 16};
+        if (sat.visible) {
+            const int r = g_view.mode == globe::ViewMode::Chase ? (int)ceilf(0.15f * info.focalPx) : 16;
+            keep[nk++] = {(int)sat.x - r, (int)sat.y - r, 2 * r, 2 * r};
+        }
+        globe::placeNames(*g_scene, g_view, W, H, keep, nk, *g_names);
+        g_namesShown = g_names->count;
+        g_bandNames = listed && g_names->count > 0;
+        namesUs = micros() - tn;
+    }
+
+    g_listReady.store(true, std::memory_order_release);
     drawBands(g_scratch1);
     const uint32_t ownUs = micros() - t1;
     xSemaphoreTake(g_done, portMAX_DELAY);
@@ -453,43 +535,27 @@ void drawFrame(bool quick) {
     const uint32_t t2 = micros();
     // A list too short for the frame (a view pulled far back): its overlay drawn whole after it.
     if (!listed) globe::renderOverlay(*g_scene, g_view, g_frame, &info, g_frameStyle);
+    if (!listed && namesOn) globe::drawNames(*g_names, g_frame, glcd::font);
     const uint32_t overlayUs = micros() - t2;
     g_level = info.earthLevel;
 
-    // The words and buttons over it.
-    const globe::Marker home = onScreen(info.home), sub = onScreen(info.subPoint);
     label(home, "Home", theme::WHITE);
-    if (sub.y < BAR_Y - 20) label(sub, "Below " + String(g_sat->name().c_str()), theme::AMBER);
+    if (subLabel) label(sub, below, theme::AMBER);
     c.setFont(&fonts::Font0);
     c.setTextSize(3);
     c.setTextDatum(TL_DATUM);
     c.setTextColor(theme::WHITE);
     text(g_sat->name().c_str(), 20, 16);
-    float lat, lon;
-    globe::toLatLon(globe::normalize(g_scene->sat), lat, lon);
-    const float heightKm = (globe::length(g_scene->sat) - 1.0f) * globe::kEarthRadiusKm;  // the scene is in Earth radii
-    char t[96];
-    snprintf(t, sizeof t, "%.0f km up, over %.1f %c %.1f %c", heightKm, fabsf(lat), lat >= 0 ? 'N' : 'S', fabsf(lon),
-             lon >= 0 ? 'E' : 'W');
     c.setTextSize(2);
     c.setTextColor(theme::GREY);
     text(t, 20, 50);
-    if (g_speed > 0) {
-        const time_t sim = (time_t)llround(astro::unixFromJd(g_simJd));
-        struct tm tm;
-        gmtime_r(&sim, &tm);
-        char st[48];
-        strftime(st, sizeof st, "simulated %H:%M:%S UTC", &tm);
+    if (st[0]) {
         c.setTextColor(theme::AMBER);
         text(st, 20, 74);
     }
-    // The clouds' frame and source (their attribution), when they are drawn.
-    if (info.clouds && g_cloudMap) {
-        char ct[48];
-        bool amber = false;
-        cloudLabel(g_cloudMap, ct, sizeof ct, amber);
-        c.setTextColor(amber ? theme::AMBER : theme::GREY);
-        text(ct, 20, g_speed > 0 ? 98 : 74);
+    if (ct[0]) {
+        c.setTextColor(ctAmber ? theme::AMBER : theme::GREY);
+        text(ct, 20, ctY);
     }
     drawButtons();
     // The previous frame's push done, this one's started; the next is drawn while it goes.
@@ -503,6 +569,7 @@ void drawFrame(bool quick) {
     }
     const uint32_t flushUs = micros() - t3;  // the flip's write-back, or the wait for the last push
     g_sumOverlayUs += overlayUs;
+    g_sumNamesUs += namesUs;
     g_sumListUs += listUs;
     g_sumFlushUs += flushUs;
     g_sumSceneUs += t1 - t0;
@@ -518,15 +585,16 @@ void drawFrame(bool quick) {
         // after them, only when the list was too short.
         Serial.printf("[globe] %s%s %s, Earth from %s (level %d), %s: %u frames, average %u us: scene %u, Earth and "
                       "lines %u (list %u; here %u, core 0 %u), lines after %u, words and push %u (waiting for the last "
-                      "push %u); worst %u us\n",
+                      "push %u; country names %u, %d shown); worst %u us\n",
                       paged ? "paged " : "", g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase",
                       quick ? "quick" : "full", earthFrom(),
                       g_level, cloudsWhat(),
                       (unsigned)g_frames, (unsigned)(g_sumUs / 30), (unsigned)(g_sumSceneUs / 30), (unsigned)(g_sumEarthUs / 30),
                       (unsigned)(g_sumListUs / 30), (unsigned)ownUs, (unsigned)g_workerUs, (unsigned)(g_sumOverlayUs / 30),
                       (unsigned)((g_sumUs - g_sumSceneUs - g_sumEarthUs - g_sumOverlayUs) / 30), (unsigned)(g_sumFlushUs / 30),
-                      (unsigned)g_worstUs);
+                      (unsigned)(g_sumNamesUs / 30), g_namesShown, (unsigned)g_worstUs);
         g_sumUs = g_sumEarthUs = g_worstUs = g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = 0;
+        g_sumNamesUs = 0;
     }
     g_lastDrawMs = millis();
 }
@@ -537,11 +605,13 @@ bool tapBar(int x, int y) {
     if (x >= MODE_X && x < MODE_X + MODE_W) {
         g_view = {};
         g_view.mode = globe::ViewMode::Satellite;
+        g_names->forget();
         return true;
     }
     if (x >= MODE_X + MODE_W + BTN_GAP && x < MODE_X + 2 * MODE_W + BTN_GAP) {
         g_view = {};
         g_view.mode = globe::ViewMode::Chase;
+        g_names->forget();
         return true;
     }
     for (int i = 0; i < 3; ++i) {
@@ -566,6 +636,7 @@ bool globeEnter(uint32_t norad) {
     g_speed = 0;
     g_simJd = astro::jdFromUnix((double)time(nullptr));
     g_lastTickMs = millis();
+    g_names->forget();
     // The Earth texture: copied into the PSRAM on the first visit (timed: the log says), then read
     // from wherever earthdata::source() says (##X).
     earthdata::makeCopy();
@@ -676,6 +747,7 @@ void globePieCheck() {
         return;
     }
     takeClouds();  // the clouds as the frames draw them (##L, Settings)
+    g_bandNames = false;  // the kernels compared, without the country names
     globe::buildScene(*g_sat, g_home, g_simJd, *g_scene);
     // Both layouts the screen draws: the canvas's (landscape, M5Canvas's byte order) and a
     // page's (portrait, turned, native: the block rows' kernel). The whole frame, Earth and
@@ -752,7 +824,7 @@ void globeEarthSource() {
     earthdata::setSource(next);
     applyEarth();
     g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
-    g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = 0;
+    g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = g_sumNamesUs = 0;
     g_redraw = true;
     Serial.printf("[earth] the globe reads the Earth texture from %s%s\n", earthFrom(),
                   next == Source::Psram && !earthdata::copy() ? " (no PSRAM copy could be made)" : "");
@@ -769,7 +841,7 @@ void globeEarthSwitches() {
     g_dragStyle.earthLights = g_style.earthLights;
     g_dragStyle.earthRelief = g_style.earthRelief;
     g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
-    g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = 0;
+    g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = g_sumNamesUs = 0;
     g_redraw = true;
     Serial.printf("[earth] the texture's switches: relief %s, lights %s, glint %s\n", g_style.earthRelief ? "on" : "off",
                   g_style.earthLights ? "on" : "off", g_style.earthGlint ? "on" : "off");
@@ -780,7 +852,7 @@ void globeClouds() {
     g_clouds = g_clouds == Clouds::On ? Clouds::Shadows : g_clouds == Clouds::Shadows ? Clouds::Off : Clouds::On;
     takeClouds();
     g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
-    g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = 0;
+    g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = g_sumNamesUs = 0;
     g_redraw = true;
     char ct[48] = "";
     bool amber = false;
