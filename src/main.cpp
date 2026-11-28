@@ -587,9 +587,31 @@ void setup() {
     splashDone();
 }
 
+// Every 5 minutes: the memory and the tasks' stacks, for soak tests (tools/soak.py reads it). The
+// least-ever figures and the stacks' high-water marks are what a leak or an overflow shows in.
+void healthLine() {
+    static uint32_t last = 0;
+    if (millis() - last < 300000UL) return;
+    last = millis();
+    auto hwm = [](const char *name) -> int {
+        TaskHandle_t t = xTaskGetHandle(name);
+        return t ? (int)uxTaskGetStackHighWaterMark(t) : -1;  // bytes left at the worst (-1: no task)
+    };
+    Serial.printf("[health] up %lu min; internal %u free (least %u, largest %u); PSRAM %u KB free (least %u KB, "
+                  "largest %u KB); stack left: loop %d, globe %d, net %d, predict %d\n",
+                  (unsigned long)(millis() / 60000UL), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
+                  (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM) / 1024),
+                  (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024), hwm("loopTask"),
+                  hwm("globe"), hwm("net"), hwm("predict"));
+}
+
 void loop() {
     M5.update();
     serialCommands();
+    healthLine();
 
     static uint32_t lastRotationCheck = 0;
     if (millis() - lastRotationCheck > 500) {
