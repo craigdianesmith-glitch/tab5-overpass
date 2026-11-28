@@ -61,7 +61,9 @@ struct State {
     // What the panel's parts last showed (redrawn only on a change).
     // Per target: [0] the canvas, [1] to [3] the panel's pages (page mode), each keeping
     // what it last showed, as each page is drawn into every other frame.
-    String panelKey[kTargets], vanishKey[kTargets];
+    // The four lines at the top (date, clock, position, brightness): their text and colour.
+    String lineKey[4][kTargets], vanishKey[kTargets];
+    uint16_t lineCol[4][kTargets] = {};
     int knobKey[kTargets] = {-1, -1, -1, -1}, buttonsKey[kTargets] = {-1, -1, -1, -1};
     bool panelStatic[kTargets] = {false, false, false, false};
 };
@@ -639,9 +641,10 @@ bool live() {
 
 // The panel in parts, each redrawn only when what it shows changes (the threads text and the
 // scrub bar's fixed marks once; the clock and position as the time moves).
-void panelPart(int y, int h) {
-    g_pc->fillRect(PANEL_X, y, PANEL_W + 20, h, theme::BG);
-    if (g_pt == 0) screen::markDirty(PANEL_X, y, PANEL_W + 20, h);
+void panelPart(int y, int h, int x = PANEL_X) {
+    const int w = PANEL_X + PANEL_W + 20 - x;
+    g_pc->fillRect(x, y, w, h, theme::BG);
+    if (g_pt == 0) screen::markDirty(x, y, w, h);
 }
 
 void drawPanel() {
@@ -666,24 +669,26 @@ void drawPanel() {
     } else {
         snprintf(pos, sizeof pos, "%s", jd < g->row.aosJd ? "not risen yet" : "has set");
     }
-    const String clockText = timetext::clock(t, z);
-    const String key = clockText + pos + sub + String(posCol);
-    if (key != g->panelKey[g_pt]) {
-        g->panelKey[g_pt] = key;
-        panelPart(70, 150);
-        c.setTextSize(2);
-        c.setTextColor(theme::DIM);
-        c.drawString(timetext::date(t, z), PANEL_X, 74);
-        c.setTextSize(5);
-        c.setTextColor(theme::WHITE);
-        c.drawString(clockText, PANEL_X, 96);
-        c.setTextSize(3);
-        c.setTextColor(posCol);
-        c.drawString(pos, PANEL_X, 150);
-        c.setTextSize(2);
-        c.setTextColor(theme::GREY);
-        c.drawString(sub, PANEL_X, 184);
-    }
+    // Each line redrawn only from its first changed character (Font0 is 6 pixels a character
+    // at size 1): at 10x the clock's seconds change every few frames, the rest seldom.
+    auto line = [&](int k, const String &text, int y, int size, uint16_t col) {
+        String &was = g->lineKey[k][g_pt];
+        if (text == was && col == g->lineCol[k][g_pt] && g->panelStatic[g_pt]) return;
+        int from = 0;
+        if (col == g->lineCol[k][g_pt] && g->panelStatic[g_pt])
+            while (from < (int)text.length() && from < (int)was.length() && text[from] == was[from]) ++from;
+        const int x0 = PANEL_X + from * 6 * size;
+        panelPart(y - 2, 8 * size + 4, x0);
+        c.setTextSize(size);
+        c.setTextColor(col);
+        c.drawString(text.substring(from), x0, y);
+        was = text;
+        g->lineCol[k][g_pt] = col;
+    };
+    line(0, timetext::date(t, z), 74, 2, theme::DIM);
+    line(1, timetext::clock(t, z), 96, 5, theme::WHITE);
+    line(2, String(pos), 150, 3, posCol);
+    line(3, String(sub), 184, 2, theme::GREY);
     // Threads the stars (fixed for the pass).
     if (!g->panelStatic[g_pt]) {
         panelPart(224, 150);
@@ -717,13 +722,29 @@ void drawPanel() {
     const double clamped = std::max(g->row.aosJd, std::min(g->row.losJd, jd));
     const int knob = xAt(clamped);
     if (knob != g->knobKey[g_pt] || !g->panelStatic[g_pt]) {
+        const int was = g->knobKey[g_pt];
         g->knobKey[g_pt] = knob;
         const int ty = SCRUB_Y + SCRUB_H / 2;
-        panelPart(SCRUB_Y - 6, SCRUB_H + 18);
+        // A knob that moved: only round where it was and where it is (its radius 16, and the
+        // shadow mark's 28-pixel bar), the rest of the bar as it was.
+        const bool part = g->panelStatic[g_pt] && was >= 0;
+        int32_t cx0 = 0, cy0 = 0, cw = 0, ch = 0;
+        if (part) {
+            c.getClipRect(&cx0, &cy0, &cw, &ch);
+            const int32_t x0 = std::min(was, knob) - 18, x1 = std::max(was, knob) + 18;
+            c.setClipRect(std::max(x0, cx0), SCRUB_Y - 6, std::min(x1, cx0 + cw) - std::max(x0, cx0), 2 * 18 + 20);
+            c.fillRect(x0, ty - 18, x1 - x0, 36, theme::BG);
+            if (g_pt == 0) screen::markDirty(x0, ty - 18, x1 - x0, 36);
+        } else {
+            panelPart(SCRUB_Y - 6, SCRUB_H + 18);
+        }
         c.fillRoundRect(SCRUB_X, ty - 5, SCRUB_W, 10, 5, theme::TRACK);
         if (g->row.visible) c.fillRect(xAt(g->row.visStartJd), ty - 5, std::max(2, xAt(g->row.visEndJd) - xAt(g->row.visStartJd)), 10, theme::ON);
         if (g->row.shadowInJd > 0) c.fillRect(xAt(g->row.shadowInJd) - 1, ty - 14, 3, 28, theme::AMBER);
         c.fillCircle(knob, ty, 16, theme::KNOB);
+        if (part) {
+            c.setClipRect(cx0, cy0, cw, ch);
+        } else {
         c.setTextSize(1);
         c.setTextColor(theme::DIM);
         c.setTextDatum(TL_DATUM);
@@ -731,6 +752,7 @@ void drawPanel() {
         c.setTextDatum(TR_DATUM);
         c.drawString(timetext::clock(unixOf(g->row.losJd), z, false), SCRUB_X + SCRUB_W, ty + 20);
         c.setTextDatum(TL_DATUM);
+        }
     }
     // Controls: redrawn when their state changes.
     const bool liveOn = live() && g->playing && g->speed == 0 && fabs(g->simJd - astro::jdFromUnix((double)time(nullptr))) < 3.0 / 86400;
