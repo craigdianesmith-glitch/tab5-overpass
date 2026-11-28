@@ -2,11 +2,13 @@
 
 Today's real clouds over the globe's Earth texture (docs/EARTH_TEXTURE.md): a global infrared
 mosaic fetched once an hour, turned into a cloud map on the Tab5, resampled onto the texture's
-own cube map and shaded per ray over the ground. Phase A (this file, 28 Nov 2026) is the source,
-the design and a host prototype: `tools/clouds_fetch.py` fetches and converts,
-`tools/preview_clouds.py` renders it over the texture. Nothing is on the device yet (section 9
-lists what the device step needs). Sources and terms: LICENSES.md ("Live clouds"); the choices:
-DECISIONS.md (28 Nov 2026, live clouds).
+own cube map and shaded per ray over the ground. Phase A (28 Nov 2026) was the source, the
+design and a host prototype: `tools/clouds_fetch.py` fetches and converts,
+`tools/preview_clouds.py` renders it over the texture. Phase B (28 Nov 2026, section 10) is the
+device's data side: lib/clouds (the decode, the cloudiness and the cube, plain C++, checked on the
+host against clouds_fetch.py) and src/data/CloudData.cpp (the fetch, the swap, the flash cache).
+The shading in lib/globe is the next step (section 9). Sources and terms: LICENSES.md ("Live
+clouds"); the choices: DECISIONS.md (28 Nov 2026, live clouds).
 
 ## 1. In one table
 
@@ -107,9 +109,13 @@ Once a download, in a background task. Steps, as tools/clouds_fetch.py does them
 on the P4 integer or float as noted, all single passes or small loops):
 
 ### 4.1 Decode
-PNG to an 8-bit grey buffer in PSRAM (2 MB at 2048 x 1024, 8 MB at 4096 x 2048). A small
-inflate (PNGdec, Apache 2.0, or lodepng, zlib licence; both permissive) plus PNG's per-row
-filters; greyscale 8-bit only (reject anything else). About 0.1-0.4 s on one core.
+PNG to an 8-bit grey buffer in PSRAM (2 MB at 2048 x 1024, 8 MB at 4096 x 2048). Built: an
+inflate of our own (lib/clouds/src/clouds_inflate.cpp, no third-party code), PNG's per-row
+filters, 8 bits a channel, grey, grey + alpha, RGB, RGBA or palette turned to grey as Pillow's
+convert("L") does (EUMETView's answer is RGB). A grey PNG (NOAA's) is inflated straight into the
+image buffer, one filter byte a row more than the image, and each row unfiltered down into its
+place: 10 KB of scratch, no window, no copies. Others go through a 64 KB window, a row at a time.
+Measured: section 10.
 
 ### 4.2 Land and height
 - **Land or sea** for each pixel, from the globe's own land mask (lib/globe's landmask.inc, 256
@@ -209,15 +215,20 @@ columns along a, as earth.bin's level, one byte a texel):
 | 16 + 12 L | u16 N, u16 stride, u32 face bytes, u32 offset | level L (two) |
 | 40 | f32 x 2 | warp C0, C1 (1.2, -0.2: EARTH_TEXTURE.md's) |
 | 48 | u32 | the file's total bytes |
+| 52 | u32 | CRC-32 (zlib's) of the bytes after the header; 0 not set (clouds_fetch.py's files). The device sets it on every map it builds, and the flash cache is read only with it right |
 
 The value is the cloudiness, `round(127.5 c)`, c in [0, 2]. 512 a face: 1,686,640 bytes;
 1024: 6,417,520.
 
-**The flash cache:** a `clouds` data partition in the 2.25 MB free at the end of the flash
-(0xDC0000), holding the last 512 map (1.69 MB; a 1024 map is cached as its 2 x 2 means). Written
-at most every 3 hours and only while the globe isn't on screen (erasing 413 sectors stalls the
-flash cache for a while, and the code runs from flash), never during a fetch's failure. At boot
-it is read (or mapped) with its header's frame time. The elevation grid is const data in the app.
+**The flash cache:** a `clouds` data partition (subtype 0x41) at 0xDC0000, 0x1A0000 bytes, in the
+2.25 MB that was free at the end of the flash (640 KB is left), holding the last 512 map as it is
+in the PSRAM (1.69 MB; a 1024 map would be cached as its 2 x 2 means). Written at most every 3
+hours (by frame time) and only while the globe isn't on screen (erasing stalls the flash cache,
+and the code runs from flash), never a map that failed: 412 sectors of 4 KB, 8 a pass of the net
+task (one a second), each erased then written, pausing while the globe is up and starting again
+if a newer map comes in; sector 0 (the header) is erased first and written last, so a write cut
+short leaves no cache rather than a bad one. At boot it is read into the PSRAM and used if its
+header and CRC are right. The elevation grid is const data in the app.
 
 ## 6. Shading (what tools/preview_clouds.py does; the recommended device version)
 
@@ -328,15 +339,104 @@ day, dusk and night). The Sun is each scene's; the clouds are the frame's (a noo
 02:00 frame shows real clouds under a made-up Sun).
 
 The device step needs:
-1. A PSRAM budget check: 1024 a face (6.4 MB) beside the Earth's copy, or 512 (1.7 MB).
+1. A PSRAM budget check: 1024 a face (6.4 MB) beside the Earth's copy, or 512 (1.7 MB). Done:
+   512 (section 10).
 2. A `clouds` partition at 0xDC0000 (partitions.csv) for the cache, and the elevation grid as
-   const data (`clouds_fetch.py --etopo` writes cloud_elev.bin; a generator for a .inc, as
-   gen_coastlines.py's, is a small step).
+   const data. Done: tools/gen_cloud_elev.py writes lib/clouds/src/cloud_elev.inc.
 3. src/data/CloudData.cpp: the fetch (section 3, Catalogue.cpp's pattern), the PNG inflate, the
-   steps of section 4, the swap, the cache, the age.
+   steps of section 4, the swap, the cache, the age. Done (section 10).
 4. lib/globe: the fetch and shading of section 6 in shadeTexK and globe_shade_tex_fpu (C and
    assembly, bit for bit, the tables in Style), the limb's level switch, the switches; a host
    check against preview_clouds.py as preview_earth.py has.
 5. The attribution and age on the globe, the Credits lines (LICENSES.md), the Settings toggles.
 6. Measure: the frame with clouds, with and without shadows, 512 and 1024; the build time a
    download; the fetch on the Tab5's WiFi.
+
+## 10. On the device (phase B, built 28 Nov 2026)
+
+What runs where:
+
+| | |
+|---|---|
+| lib/clouds | plain C++, built for the Tab5 and the host alike: `clouds.h` (the format's constants, the decode, the land bits, the cloudiness, the cube, the header), `clouds_inflate.h` (the inflate, CRC-32), `clouds_schedule.h` (when to ask) |
+| src/data/CloudData.cpp | the fetch, the build in the PSRAM, the swap, the flash cache; the API the globe will use (`map()`, `levelOf()`, `frameTime()`, `sourceName()`, `version()`) |
+| where | the net task (core 0, priority 1), between its other jobs: `clouddata::service()` each pass; the main loop tells it whether the globe is on screen |
+| test/test_clouds | host tests, `pio test -e native -f test_clouds` |
+| tools | gen_cloud_elev.py (the elevation grid's .inc), clouds_fixture.py (the tests' fixtures), clouds_prof/run.sh (the P4 estimate) |
+
+**The fetch, as built.** A check asks the source for a 2 x 1 image and reads the frame from the
+`Warning` header; if it is newer than the map held, the 2048 x 1024 PNG is fetched with
+`&TIME=` that frame (so the image is the frame the check saw), the answer's own `Warning` naming
+the frame kept. HTTPS as Catalogue.cpp (WiFiClientSecure, `setInsecure()`, the app's mbedTLS in
+PSRAM), User-Agent `OVERPASS_USER_AGENT` (the app's name and version, nothing else), connect 10 s,
+handshake 20 s, reads 20 s, the body at most 4 MB into the PSRAM, the radio's turn held for each
+request (wifi_link.h `RadioTurn`, and nothing while the WiFi screen has the radio). The
+schedule (`clouds::Schedule`, tested on the host): the slot at minute 50 + an offset of 0-9 (from
+a CRC of the chip's MAC) of each hour, if the globe has been on screen since the last check; on
+opening the globe when the last check is an hour old (a minute when there is no map yet); a
+failure retried after 1, 2, 5 and 15 minutes, then the next slot; a source whose newest frame is
+over 3 hours old counts as failed (not retried within the hour; the frame is still taken if it
+is newer than the one held); after three hourly checks in a row have failed, EUMETView as well,
+at most every 3 hours. A failure leaves the map in use as it was.
+
+**The build and the swap.** In the net task: the land bits (made once at the first build and
+kept: 256 KB), the decode, the cloudiness, the cube into the buffer the renderer isn't using,
+its CRC, then one atomic pointer store. The map a pointer points at never changes afterwards; the
+buffer it retired is written again only `kRetireMs` (5 s) or more after the swap that retired
+it (in practice an hour). lib/clouds' loops call a hook every few rows that gives core 0's idle
+task a tick every 50 ms.
+
+**Against clouds_fetch.py** (test/test_clouds). The C++ is the Python's steps in single precision
+in bounded memory, with three differences: the cloudiness is rounded to 8 bits before the cube's
+bilinear samples (the Python keeps floats: so most texels match and the rest are 1 out), the
+cube's bilinear weights are 11-bit fixed point, and the land bits come from the mask's bilinear
+in float (one coast pixel of 2,097,152 differed on the frames tried). Measured on 28 Nov 2026's
+02:00 NOAA frame and 00:00 EUMETView frame, whole: level 0 within 1 for all but 4 texels of
+1,585,176 (mean |diff| 0.081 and 0.079, max 9 and 7: the texels around that pixel), level 1
+within 1 but for one texel at 2 (mean 0.032). The committed fixture (a 1024 x 512 NOAA frame,
+pixels doubled to 2048 x 1024): every compared value within 1. The test's tolerance: max 24, at
+most 4 + 1 in 10,000 values over 1, mean under 0.15.
+
+**Time.** On the PC (one core of a laptop): decode 12 ms, cloudiness 20-40 ms, cube 30-40 ms. On
+the P4, estimated with tools/clouds_prof/run.sh (each step built as [env:tab5] builds it, run
+under qemu with tools/globe_prof's cache model; one core at 360 MHz, nothing else running):
+
+| step | instructions | compute | PSRAM | about |
+|---|---|---|---|---|
+| decode (NOAA's grey PNG) | 87 M | 0.30 s | 0.10 s | 0.4 s |
+| land bits (the first build only) | 149 M | 0.58 s | - | 0.6 s |
+| cloudiness | 290 M | 1.10 s | 0.38 s | 1.5 s |
+| cube (512 + 128) | 463 M | 1.69 s | 0.10 s | 1.8 s |
+| **a build** | | | | **about 3.7 s** (+0.6 s the first time) |
+
+Longer in practice while the globe is up (its worker has core 0 at priority 2). The cube is
+6.5 million bilinear samples (1040 x 1040 a face: level 0's 2 x 2 and level 1's 8 x 8 share
+one grid) at ~33 instructions each in C, worked in tiles of 16 x 16 so that each reads a small
+patch of the image (untiled, the polar faces read 97 MB of PSRAM lines a build); the cloudiness
+is two passes over the 2 M pixels and the fade's box sums (most rows have no-data holes within
+reach). Not yet tried: the cube's bilinear and the cloudiness pass in PIE assembly (eight 16-bit
+lanes), and the polar faces' 8-fold symmetry (their latitude and longitude, ~70 instructions a
+grid point).
+
+**Memory (PSRAM).** Held: the map in use and the one before it (1.69 MB each) and the land bits
+(256 KB): 3.6 MB once two builds have run (1.7 MB with only the cache read). While building, on
+top: the PNG (0.8 MB, NOAA; 1.5 MB EUMETView), until it is decoded; the image (2.1 MB); the
+cloudiness's scratch (0.84 MB: the valid mask and its erosion, the fade's rings, the block grids);
+the cube's tables (48 KB). Peak about 6.6 MB, NOAA (7.4 MB EUMETView). Internal RAM: about 230 bytes.
+Flash: about 340 KB (the elevation grid 259 KB, lib/globe's land mask a second time 48 KB, code).
+
+**Check on the Tab5** (the log's `[clouds]` lines):
+1. Boot with no cache: "no cached map; fetches at minute 5x". Open the globe: the 2 x 1 check
+   and the PNG over its WiFi ("frame HH:00 UTC: N bytes in T ms"), then "built: decode, cloudiness,
+   cube, CRC ... in all", against the estimate above; the frame a little under 1-2 hours old.
+2. The globe's frame time while it builds (core 0 shared with the globe's worker): it should not
+   change much (the build is priority 1 under the worker's 2), and nothing on the UI stalls.
+3. Close the globe: "cached frame ... in the flash (T ms)" about a minute later; the home screen
+   should not stutter while it writes (8 sectors a second). Reopen the globe during a write: it
+   pauses, and carries on after.
+4. Reboot: "cached NOAA GMGSI frame ... read in T ms"; `clouddata::map()` non-null at once.
+5. The hourly slot: leave the globe open past HH:5x; the check comes, "the one held" if the
+   frame hasn't changed, else a new build.
+6. Offline: WiFi off at a slot: "no answer", retries at +1, +2, +5, +15 minutes.
+7. PSRAM free in the build line: room left for everything else with the Earth's 6.4 MB copy.
+

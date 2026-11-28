@@ -277,8 +277,14 @@ never committed (tools/gen_earth.py pins each by URL and SHA-256).
       "NASA and NOAA do not endorse Overpass.",
 
 ## Live clouds (docs/CLOUDS.md; tools/clouds_fetch.py)
-Checked 28 Nov 2026. A service the device will call (not yet in the firmware): the image is
-fetched at run time and never shipped; downloads made while developing are never committed.
+Checked 28 Nov 2026. A service the device calls (src/data/CloudData.cpp, from 28 Nov 2026): the
+image is fetched at run time and never shipped; the app keeps the cloud map it derives in its
+own flash. Downloads made while developing are not committed, but for one small test fixture:
+test/test_clouds/fixture/frame.png, NOAA GMGSI's longwave mosaic of 28 Nov 2026 02:00 UTC as
+nowCOAST's WMS served it at 1024 x 512 (218 KB, unaltered), under the same terms as below (NOAA
+open data, attribution requested; its Meteosat and Himawari parts as below), with
+fixture/ref.bin.z, the cloud map tools/clouds_fetch.py derives from it (CLOUDS.md 10).
+lib/clouds' PNG decode and inflate are Overpass's own: no third-party code.
 
 - **NOAA/NESDIS Global Mosaic of Geostationary Satellite Imagery (GMGSI)**, longwave infrared,
   through NOAA nowCOAST's WMS (nowcoast.noaa.gov/geoserver/satellite/wms, layer

@@ -2,7 +2,10 @@
 # The app has 6 MB (the image is about 2.4 MB; sounds and voice are to come). The coredump
 # follows it, as in overhead. "storage" is LittleFS: the CelesTrak element cache and the facts
 # file. "earth" is the globe's Earth texture (docs/EARTH_TEXTURE.md: tools/gen_earth.py makes
-# it, tools/flash_earth.sh writes it), memory-mapped where it lies. 2.25 MB at the end is free.
+# it, tools/flash_earth.sh writes it), memory-mapped where it lies. "clouds" is live clouds' flash
+# cache (docs/CLOUDS.md 5): the last good cloud map (clouds.bin's layout, 1,686,640 bytes, its
+# header holding the frame time, source and CRC), written by the app at most every 3 hours while
+# the globe isn't on screen, read at boot. 640 KB at the end is free.
 # (Until 28 Nov 2026 the app had 10 MB and storage sat at 0xA20000: moving it cleared the
 # element cache once.)
 # Name,   Type, SubType,  Offset,   Size,     Flags
@@ -12,3 +15,4 @@ app0,     app,  factory,  0x10000,  0x600000,
 coredump, data, coredump, 0x610000, 0x10000,
 storage,  data, spiffs,   0x620000, 0x100000,
 earth,    data, 0x40,     0x720000, 0x6A0000,
+clouds,   data, 0x41,     0xDC0000, 0x1A0000,

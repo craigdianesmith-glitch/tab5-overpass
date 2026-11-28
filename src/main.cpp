@@ -16,6 +16,7 @@
 #include "passes.h"
 #include "fast_orbit.h"
 #include "data/Catalogue.h"
+#include "data/CloudData.h"
 #include "data/EarthData.h"
 #include "app/Settings.h"
 #include "geocode.h"
@@ -430,6 +431,7 @@ void setup() {
     // Set before the net task exists, or its first pass could race the scan
     // the WiFi screen is about to start.
     AppState::setUiOwnsWifi(!haveCredentials);
+    clouddata::begin();  // live clouds: the cached map, if one was written (before the net task uses it)
     net::start();
     earthdata::begin();  // the globe's Earth texture, if its partition has been written
     predictor::start();
@@ -464,6 +466,9 @@ void loop() {
         pressed = t.isPressed();
         clicked = t.wasClicked();
     }
+
+    // Live clouds fetch while the globe is in use, and write their flash cache only while it isn't.
+    clouddata::setGlobeOnScreen(g_screen == Screen::VIEW);
 
     switch (g_screen) {
     case Screen::HOME:

@@ -665,3 +665,42 @@ tools/preview_clouds.py). Nothing on the device yet.
 - **Night:** a faint blue-grey (0.15, 0.165, 0.20), city lights 35% through. Clouds stay lit
   ~2 degrees past the ground's terminator and take a sunset tint; a stronger tint went brown.
 - **Offline:** the last map from a flash partition with its age; faded past 6 hours, off past 24.
+
+## 2026-11-28: Live clouds, phase B: the device's data side (lib/clouds, CloudData)
+docs/CLOUDS.md 10 has what was built and the measurements. Not yet shaded: lib/globe gets the
+map's pointer next.
+- **512 a face (with level 1, 128), from a 2048 x 1024 PNG.** 1.69 MB a map against 6.4 MB at
+  1024; two maps are held (the one in use and the one being built), so 1024 would need 12.8 MB
+  beside the Earth's 6.4 MB copy and the frame buffers. 1024 stays an option (the face-by-face
+  build, CLOUDS.md 4.5).
+- **Our own inflate, not PNGdec or lodepng.** About 300 lines, no licence to carry, and shaped for
+  the job: a grey PNG is inflated straight into the image buffer (one filter byte a row more)
+  and unfiltered down in place, so the decode needs 10 KB of scratch and copies nothing; other
+  colour types (EUMETView's RGB) through a 64 KB window. Checked on synthetic PNGs of every
+  colour type, filter and block type (Pillow's grey), on broken ones, and on the real frames.
+- **The cloudiness rounded to 8 bits before the cube's samples; 11-bit fixed-point bilinear.**
+  The image is turned into its cloudiness in place (2 MB, not 8 for floats); the cost is that 8%
+  of texels are 1 out from clouds_fetch.py's float result (invisible: one step in 255 of
+  cloudiness). The test's tolerance is stated in test/test_clouds.
+- **lib/globe's land mask included a second time** (48 KB of flash) rather than through
+  landCoverage(): the Python's land test is a float bilinear, the kernel's an 8-bit fixed point
+  one, and the float one matches it but for one pixel in two million. lib/globe is untouched.
+- **The elevation grid as 259 KB of const bytes** (tools/gen_cloud_elev.py; a 605 KB .inc): read
+  in place from the flash, no copy.
+- **The build on the net task, not a task of its own.** It runs between the net task's jobs
+  (priority 1, core 0, under the globe's worker at 2), yields a tick every 50 ms for the idle
+  task, and holds the WiFi for nothing (the radio's turn is held only for each request). About
+  3.7 s a build on the P4, estimated (CLOUDS.md 10): to be measured.
+- **A double buffer and one atomic pointer; a retired buffer is reused only 5 s after the swap**
+  (in practice an hour later), so the renderer never sees a map change under it.
+- **The flash cache: the map itself, its CRC in the header** (bytes 52-55, which clouds_fetch.py
+  leaves 0), 8 sectors a second while the globe is off screen, the header's sector erased first
+  and written last; at most every 3 hours of frame time. The partition is 0x1A0000 at 0xDC0000;
+  640 KB of the flash is still free.
+- **The schedule as plain C++ (clouds::Schedule), host-tested.** Failures count once a check
+  (retries that run into the next hour don't count again); a source offering only a frame over
+  3 hours old counts as failed, so the fallback comes in when NOAA's mosaic stalls as well as
+  when it can't be reached; the PNG is asked for with TIME= the frame the 2 x 1 check saw.
+- **Not tried yet:** PIE assembly for the cube's bilinear and the cloudiness pass (the C is about
+  33 instructions a sample, 6.5 M samples), the polar faces' 8-fold symmetry. Worth it if the
+  Tab5's build time (step 6 of CLOUDS.md 10's checks) hurts the globe.

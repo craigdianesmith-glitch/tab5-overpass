@@ -8,6 +8,7 @@
 
 #include "app/AppState.h"
 #include "data/Catalogue.h"
+#include "data/CloudData.h"
 #include "overpass_config.h"
 #include "wifi_link.h"
 
@@ -87,6 +88,9 @@ void netTask(void *) {
         // The orbital elements, once a day (data/Catalogue.cpp keeps CelesTrak's limits).
         if (AppState::timeSynced() && !AppState::uiOwnsWifi()) {
             catalogue::fetchIfDue();
+            // Live clouds, hourly while the globe is in use, and their flash cache
+            // (data/CloudData.cpp: the decode and build run here too, in the PSRAM).
+            clouddata::service();
         }
 
         vTaskDelay(pdMS_TO_TICKS(1000));
