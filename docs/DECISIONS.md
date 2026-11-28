@@ -1118,7 +1118,12 @@ and dropped is in REUSE.md's row.
   m M 1 2 3 4 0, plus f, a test connection (a name lookup and TCP to nowcoast.noaa.gov:443, closed
   without a request) for the fetches' count, as Overpass's real fetches are too rare to wait for.
   CelesTrak is never used for it.
-- **Not yet run on the Tab5.**
+- **Run on the Tab5, 28 Nov 2026 (d5f59ae + e60f3e5):** `##!s` all well; `##!x` (the C6 told to leave,
+  the Tab5 not told) caught in 18 s, step 1 rejoined in 2.0 s, "recovered" 47 s after it began;
+  `##!2` stopped, started and rejoined in 6.3 s; `##!z` (the #243 stall made) caught in 8 s, step 2
+  unanswered, the restart with the C6's power cut asked 18 s in, back on the network 9 s after the
+  restart and "a fetch answers again" 9 s later; `##!m` with a 15 s flood ping (1,494 x 1,400 bytes,
+  none lost): "[mem] ... given PSRAM instead", no episode. No line names the network.
 
 ## 28 Nov 2026: no flash cache for the clouds; a fetch at the start instead
 
