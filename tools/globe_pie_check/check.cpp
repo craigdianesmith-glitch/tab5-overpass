@@ -13,8 +13,15 @@
 //   check fill [seed]       fill565 against fill565C: every length to 1292, every alignment
 //   check line [seed [n]]   lineSpan against lineSpanC: random frames and lines, edges and all, the
 //                           whole frame's rows or a band of them
-//   check kat               test/test_globe/shade_kat.h's rays: C and assembly give its hash
-//   check frames            whole frames of both views, PIE on and off
+//   check shadetex [seed [spans [EARTH_BIN]]]  shadeSpan with the Earth texture
+//                           (globe_shade_tex_fpu) against its C: random cameras and rows as
+//                           shade's, textures made by test/test_globe/synth_earth.h (plausible ones
+//                           and wild ones: any texel, any relief table) and EARTH_BIN (the real
+//                           earth.bin) when given, either level, every switch, odd looks
+//   check kat               test/test_globe/shade_kat.h's rays: C and assembly give its hashes,
+//                           flat and with the synthetic texture
+//   check frames [EARTH_BIN]  whole frames of both views, PIE on and off; with the synthetic texture
+//                           too, and with EARTH_BIN when given
 //   check bench WHAT REPS PIE   for instruction counts (run.sh COUNT=1): WHAT is expand4,
 //                           expand2, lerp (a row), or sat, chase, sat2 (S = 2): the Earth of a
 //                           1280x720 frame; sat+, chase+, sat2+ the whole frame; page-sat,
@@ -35,6 +42,7 @@
 #include "globe_scene.h"
 #include "satellite.h"
 #include "../../test/test_globe/shade_kat.h"
+#include "../../test/test_globe/synth_earth.h"
 
 using namespace globe;
 using kernels::expandRow565;
@@ -449,7 +457,104 @@ int checkKat() {
         ha = shade_kat::hash(r, g, b, s.n, ha);
     }
     printf("kat: C %08x, assembly %08x, expected %08x\n", hc, ha, shade_kat::kExpected);
-    return hc == shade_kat::kExpected && ha == shade_kat::kExpected ? 0 : 1;
+    // With the synthetic texture: both levels, everything on.
+    const std::vector<uint8_t> tex = synth_earth::make(1);
+    uint32_t tc = 2166136261u, ta = tc;
+    for (int level = 0; level < 2; ++level)
+        for (const shade_kat::Span& s : sp) {
+            kernels::ShadeParams p = s.p;
+            if (!kernels::texLevel(tex.data(), level, p.tex)) return printf("texLevel failed\n"), 2;
+            shade_kat::texLook(p.tex);
+            int16_t r[400], g[400], b[400];
+            kernels::shadeSpanC(p, s.u0, s.du, s.n, r, g, b);
+            tc = shade_kat::hash(r, g, b, s.n, tc);
+            kernels::shadeSpan(p, s.u0, s.du, s.n, r, g, b);
+            ta = shade_kat::hash(r, g, b, s.n, ta);
+        }
+    printf("kat textured: C %08x, assembly %08x, expected %08x\n", tc, ta, shade_kat::kExpectedTex);
+    return hc == shade_kat::kExpected && ha == shade_kat::kExpected && tc == shade_kat::kExpectedTex &&
+                   ta == shade_kat::kExpectedTex
+               ? 0
+               : 1;
+}
+
+// --- The Earth texture --------------------------------------------------------------------------
+std::vector<uint8_t> readFile(const char* path) {
+    std::vector<uint8_t> b;
+    FILE* f = path ? fopen(path, "rb") : nullptr;
+    if (!f) return b;
+    uint8_t buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) b.insert(b.end(), buf, buf + n);
+    fclose(f);
+    return b;
+}
+
+// The look globe.cpp gives the shading (earthLevel), or (odd) anything near it.
+void texLook(kernels::TexParams& tp, uint32_t flags, bool odd) {
+    tp.flags = flags;
+    tp.reliefGain = 1, tp.darkest = 0.25f;
+    tp.nightMul = {0.06f, 0.07f, 0.09f}, tp.lightColour = {1.0f, 0.82f, 0.55f}, tp.lightGain = 0.9f;
+    tp.glintColour = {0.42f, 0.40f, 0.35f}, tp.glintMin = 0.6f;
+    if (odd) {
+        tp.reliefGain = frand(-3, 6), tp.darkest = frand(-1, 1);
+        tp.nightMul = {frand(-1, 2), frand(-1, 2), frand(-1, 2)};
+        tp.lightColour = {frand(-2, 3), frand(-2, 3), frand(-2, 3)}, tp.lightGain = frand(-2, 4);
+        tp.glintColour = {frand(-2, 3), frand(-2, 3), frand(-2, 3)}, tp.glintMin = frand(-1.5f, 1);
+    }
+}
+
+int checkShadeTex(int spans, const char* earthPath) {
+    std::vector<std::vector<uint8_t>> tex = {synth_earth::make(1), synth_earth::make(2), synth_earth::make(3, true),
+                                             synth_earth::make(4, true)};
+    std::vector<uint8_t> real = readFile(earthPath);
+    if (earthPath && real.empty()) return printf("can't read %s\n", earthPath), 2;
+    if (!real.empty()) tex.push_back(std::move(real));
+    constexpr int kMax = 1280 / 2 + 2, G = 8;
+    static int16_t ref[3][kMax + 2 * G], got[3][kMax + 2 * G];
+    long rays = 0, bad = 0, badSpans = 0, earth = 0;
+    long perTex[8] = {};
+    for (int sp = 0; sp < spans; ++sp) {
+        float u0, du;
+        int n;
+        const bool odd = sp % 5 == 4;
+        kernels::ShadeParams p = randomParams(odd, u0, du, n);
+        // The real file most of the time when there is one: it is what the device draws.
+        const int t = tex.size() > 4 && (rnd() & 1) ? 4 : (int)(rnd() % 4);
+        if (!kernels::texLevel(tex[t].data(), (int)(rnd() & 1), p.tex)) return printf("texLevel failed\n"), 2;
+        texLook(p.tex, rnd() & 7, odd);
+        if ((rnd() & 3) == 0) p.tex.flags = 7;
+        ++perTex[t];
+        const int off = range(0, 3);
+        for (int c = 0; c < 3; ++c)
+            for (int i = 0; i < kMax + 2 * G; ++i) ref[c][i] = got[c][i] = (int16_t)rnd();
+        kernels::usePie = false;
+        kernels::shadeSpan(p, u0, du, n, ref[0] + G + off, ref[1] + G + off, ref[2] + G + off);
+        kernels::usePie = true;
+        kernels::shadeSpan(p, u0, du, n, got[0] + G + off, got[1] + G + off, got[2] + G + off);
+        rays += n;
+        long d = 0;
+        for (int c = 0; c < 3; ++c)
+            for (int i = 0; i < kMax + 2 * G; ++i) d += ref[c][i] != got[c][i];
+        for (int i = 0; i < n; ++i) earth += ref[0][G + off + i] != (int16_t)(int)std::fmin(p.space.r * 64, 31 * 64);
+        if (d) {
+            if (badSpans < 10) {
+                int first = -1;
+                for (int i = 0; i < kMax + 2 * G && first < 0; ++i)
+                    for (int c = 0; c < 3; ++c)
+                        if (ref[c][i] != got[c][i]) first = i - G - off;
+                printf("MISMATCH span %d tex %d flags %u n=%d: %ld values, first at ray %d (C %d %d %d, asm %d %d %d)\n",
+                       sp, t, p.tex.flags, n, d, first, ref[0][G + off + first], ref[1][G + off + first],
+                       ref[2][G + off + first], got[0][G + off + first], got[1][G + off + first],
+                       got[2][G + off + first]);
+            }
+            ++badSpans, bad += d;
+        }
+    }
+    printf("shadetex: %d spans (textures %ld %ld %ld %ld %ld), %ld rays (%ld not plain space): %ld spans, %ld values "
+           "differ\n",
+           spans, perTex[0], perTex[1], perTex[2], perTex[3], perTex[4], rays, earth, badSpans, bad);
+    return badSpans == 0 ? 0 : 1;
 }
 
 // --- Whole frames -----------------------------------------------------------------------------
@@ -466,6 +571,7 @@ struct FrameCase {
     int w, h, stride, pixOff;
     bool swap, bands;
     int turn = 0;  // Frame::turn: 1 the Tab5's pages (720 x 1280, the screen turned)
+    const uint8_t* earth = nullptr;  // Style::earth
 };
 
 std::vector<uint16_t> renderOnce(const Scene& sc, const FrameCase& fc, bool pie, uint32_t* hashOut) {
@@ -476,6 +582,7 @@ std::vector<uint16_t> renderOnce(const Scene& sc, const FrameCase& fc, bool pie,
     v.mode = fc.mode, v.zoom = fc.zoom, v.yawDeg = fc.yaw, v.pitchDeg = fc.pitch;
     Style st;
     st.shadeStep = fc.step;
+    st.earth = fc.earth;
     kernels::usePie = pie;
     if (fc.bands) {
         // As the Tab5 draws it: 48-row bands, each core its own scratch (from a heap that gives
@@ -504,11 +611,14 @@ std::vector<uint16_t> renderOnce(const Scene& sc, const FrameCase& fc, bool pie,
 
 std::unique_ptr<astro::Satellite> iss() { return astro::Satellite::fromCsv(kIss); }
 
-int checkFrames() {
+int checkFrames(const char* earthPath) {
     auto sat = iss();
     if (!sat) return printf("no satellite\n"), 2;
     const double jd0 = astro::jdFromUnix(1795795470.0);
-    const FrameCase cases[] = {
+    static const std::vector<uint8_t> synth = synth_earth::make(1);
+    static const std::vector<uint8_t> real = readFile(earthPath);
+    if (earthPath && real.empty()) return printf("can't read %s\n", earthPath), 2;
+    std::vector<FrameCase> cases = {
         {"satellite 1280x720", ViewMode::Satellite, 1, 0, 0, 0, 0, 1280, 720, 1280, 0, true, true},
         {"satellite unswapped", ViewMode::Satellite, 1, 0, 0, 0, 0, 1280, 720, 1280, 0, false, false},
         {"satellite +6h", ViewMode::Satellite, 1, 0, 0, 0, 6, 1280, 720, 1280, 0, true, true},
@@ -538,6 +648,20 @@ int checkFrames() {
         {"page swapped +8 bytes", ViewMode::Chase, 1, 0, 0, 0, 0, 720, 1280, 720, 4, true, true, 1},
         {"page 704 wide", ViewMode::Satellite, 1, 0, 0, 4, 2, 704, 1240, 712, 2, false, true, 1},
     };
+    // The same frames with the Earth texture: the synthetic one, and the real one when given (every
+    // other case, both views, both levels: zoom 3 and 12 draw level 1).
+    const size_t plain = cases.size();
+    for (size_t i = 0; i < plain; ++i) {
+        FrameCase fc = cases[i];
+        fc.earth = synth.data();
+        cases.push_back(fc);
+    }
+    if (!real.empty())
+        for (size_t i = 0; i < plain; i += 2) {
+            FrameCase fc = cases[i];
+            fc.earth = real.data();
+            cases.push_back(fc);
+        }
     int bad = 0, frames = 0;
     long pixels = 0;
     for (const FrameCase& fc : cases) {
@@ -550,7 +674,8 @@ int checkFrames() {
         for (size_t i = 0; i < c.size(); ++i) diff += c[i] != p[i];
         ++frames;
         pixels += (long)fc.w * fc.h;
-        printf("frame %-28s %4dx%-4d C %08x PIE %08x: %ld differ\n", fc.name, fc.w, fc.h, hc, hp, diff);
+        printf("frame %-28s %-5s %4dx%-4d C %08x PIE %08x: %ld differ\n", fc.name,
+               !fc.earth ? "flat" : fc.earth == synth.data() ? "synth" : "earth", fc.w, fc.h, hc, hp, diff);
         if (diff) ++bad;
     }
     printf("frames: %d frames, %ld pixels: %d differ\n", frames, pixels, bad);
@@ -638,11 +763,12 @@ int main(int argc, char** argv) {
     if (!strcmp(what, "lerp")) return checkLerp();
     if (!strcmp(what, "rows4")) return checkRows4(argc > 3 ? atoi(argv[3]) : 20000);
     if (!strcmp(what, "shade")) return checkShade(argc > 3 ? atoi(argv[3]) : 20000);
+    if (!strcmp(what, "shadetex")) return checkShadeTex(argc > 3 ? atoi(argv[3]) : 20000, argc > 4 ? argv[4] : nullptr);
     if (!strcmp(what, "fill")) return checkFill();
     if (!strcmp(what, "kat")) return checkKat();
     if (!strcmp(what, "line")) return checkLine(argc > 3 ? atoi(argv[3]) : 200000);
-    if (!strcmp(what, "frames")) return checkFrames();
+    if (!strcmp(what, "frames")) return checkFrames(argc > 2 ? argv[2] : nullptr);
     if (!strcmp(what, "bench") && argc > 4) return bench(argv[2], atoi(argv[3]), atoi(argv[4]) != 0);
-    printf("check rows|lerp|shade|fill|line|kat|frames [seed] | check bench WHAT REPS PIE\n");
+    printf("check rows|lerp|shade|shadetex|fill|line|kat|frames [seed] | check bench WHAT REPS PIE\n");
     return 2;
 }

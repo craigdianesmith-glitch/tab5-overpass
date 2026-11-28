@@ -2,11 +2,14 @@
 // p4prof.so to count. Three 720 x 1280 portrait pages (the screen turned, native byte order) in
 // turn, each frame 4 s of simulated time after the last (60x at about 67 ms a frame), the ISS over
 // Glasgow; the count is of frame N (4 by default: page 1 drawn into the second time).
-//   prof VIEW [N [PIE [FLOW]]]   VIEW sat | chase; PIE 1 | 0; FLOW
+//   prof VIEW [N [PIE [FLOW [ZOOM [EARTH_BIN [SWITCHES]]]]]]   VIEW sat | chase; PIE 1 | 0; FLOW
 //     paged    (default) as GlobeScreen draws now: each page's memory, the overlay's list made
 //              once and drawn into each 48-row band right after that band's Earth
 //     classic  as it drew before 28 Nov 2026: every band's Earth, then renderOverlay() whole
-// The pages, the list and the memories are one object, g_psram, the range the plugin models.
+//   ZOOM the view's zoom (1); EARTH_BIN the Earth texture (docs/EARTH_TEXTURE.md), or - for none;
+//   SWITCHES (after EARTH_BIN) the texture's: r relief, l lights, g glint (rlg by default).
+// The pages, the list and the memories are one object, g_psram, the range the plugin models; the
+// texture another, g_tex, which it models apart (a PSRAM copy or the mapped flash: report.py).
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +31,8 @@ struct Psram {
     PageMemory mem[3];
 };
 alignas(64) Psram g_psram;
+constexpr size_t kTexMax = 7u << 20;
+alignas(64) uint8_t g_tex[kTexMax];  // the texture: a PSRAM copy or the flash partition on the device
 static EarthScratch g_s0, g_s1;  // internal RAM on the device: not modelled
 
 int main(int argc, char** argv) {
@@ -35,6 +40,16 @@ int main(int argc, char** argv) {
     const int N = argc > 2 ? atoi(argv[2]) : 4;
     kernels::usePie = argc > 3 ? atoi(argv[3]) != 0 : true;
     const bool paged = !(argc > 4 && !strcmp(argv[4], "classic"));
+    const float zoom = argc > 5 ? (float)atof(argv[5]) : 1.0f;
+    const char* earth = argc > 6 && strcmp(argv[6], "-") ? argv[6] : nullptr;
+    size_t texBytes = 0;
+    if (earth) {
+        FILE* f = fopen(earth, "rb");
+        if (!f) return printf("can't read %s\n", earth), 2;
+        size_t n;
+        while (texBytes < kTexMax && (n = fread(g_tex + texBytes, 1, kTexMax - texBytes, f)) > 0) texBytes += n;
+        fclose(f);
+    }
     constexpr int kBand = 48;
     const char* kIss =
         "ISS (ZARYA),1998-067A,2026-11-27T03:17:57.838272,15.49629659,.00073816,51.6313,213.6849,69.8495,290.3287,0,U,"
@@ -44,7 +59,14 @@ int main(int argc, char** argv) {
     static Scene sc;
     View v;
     v.mode = chase ? ViewMode::Chase : ViewMode::Satellite;
+    v.zoom = zoom;
     Style st;
+    if (earth) st.earth = g_tex;
+    if (argc > 7) {  // the texture's switches: r relief, l lights, g glint (all by default)
+        st.earthRelief = strchr(argv[7], 'r') != nullptr;
+        st.earthLights = strchr(argv[7], 'l') != nullptr;
+        st.earthGlint = strchr(argv[7], 'g') != nullptr;
+    }
     uint32_t h = 0;
     for (int fr = 0; fr <= N; ++fr) {
         buildScene(*sat, astro::Observer{55.8642, -4.2518, 40}, jd0 + fr * 4.0 / 86400.0, sc);
@@ -75,7 +97,7 @@ int main(int argc, char** argv) {
         h = 2166136261u;
         for (uint16_t px : g_psram.page[p]) h = (h ^ px) * 16777619u;
     }
-    printf("%s frame %d pie %d %s: hash %08x\n", chase ? "chase" : "sat", N, (int)kernels::usePie,
-           paged ? "paged" : "classic", h);
+    printf("%s frame %d pie %d %s zoom %.1f %s: hash %08x\n", chase ? "chase" : "sat", N, (int)kernels::usePie,
+           paged ? "paged" : "classic", zoom, earth ? "textured" : "flat", h);
     return 0;
 }

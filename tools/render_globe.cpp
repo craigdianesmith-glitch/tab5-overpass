@@ -4,8 +4,13 @@
 //       lib/globe/src/*.cpp lib/astro/src/*.cpp lib/sgp4/src/*.cpp -o render_globe
 //   ./render_globe OMM_CSV_FILE NORAD UNIX_TIME LAT LON ALT_M
 //       [--mode sat|chase] [--yaw D] [--pitch D] [--zoom Z] [--step 0-4] [--blend 0|1] [--land 0|1]
-//       [--size WxH] [--reps N] [--frames N --every SECONDS] [--out FILE.png]
+//       [--size WxH] [--reps N] [--frames N --every SECONDS] [--earth EARTH_BIN] [--relief 0|1]
+//       [--lights 0|1] [--glint 0|1] [--out FILE.png]
+//   ./render_globe --scene NAME [the options above]     tools/preview_earth.py's scenes, for
+//       comparing its look with lib/globe's: the satellite 420 km over the scene's place, the Sun
+//       by preview_earth.py's own formula at its time; NAME list for the names
 //
+// --earth: the Earth texture (docs/EARTH_TEXTURE.md), the whole of earth.bin read into memory.
 // --frames N --every S: N frames S seconds of simulated time apart (FILE_00.png ...), each
 // scene built afresh at its own time as the device does every frame (at 60x, 30 s of
 // simulated time is half a second of real time).
@@ -13,10 +18,12 @@
 // OMM_CSV_FILE: CelesTrak's elements as CSV (FORMAT=csv), header line and all.
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -114,26 +121,81 @@ std::string findLine(const char* path, unsigned norad) {
     return {};
 }
 
+// tools/preview_earth.py's scenes and its Sun (the Astronomical Almanac's low-precision formula
+// and GMST), so that the two renderers can be compared frame for frame.
+struct PreviewScene {
+    const char* name;
+    bool chase;
+    double lat, lon;
+    int y, mo, d, h, mi;
+    float zoom;
+};
+const PreviewScene kScenes[] = {
+    {"glasgow_day", false, 55.86, -4.25, 2026, 11, 28, 12, 0, 1},
+    {"alps_morning", false, 46.3, 9.0, 2026, 11, 28, 8, 30, 1},
+    {"himalaya_morning", false, 29.5, 85.0, 2026, 11, 28, 3, 30, 1},
+    {"cairo_night", false, 30.04, 31.24, 2026, 11, 28, 20, 0, 1},
+    {"tokyo_night", false, 35.68, 139.7, 2026, 11, 28, 13, 0, 1},
+    {"europe_dusk", false, 50.0, 10.0, 2026, 11, 28, 15, 0, 1},
+    {"outside_zoom4", false, 35.0, 15.0, 2026, 11, 28, 17, 0, 4},
+    {"outside_zoom12", false, 20.0, 30.0, 2026, 11, 28, 18, 0, 12},
+    {"atlantic_glint", false, 2.0, -5.0, 2026, 11, 28, 12, 0, 1},
+    {"chase_alps", true, 47.5, 6.0, 2026, 11, 28, 8, 30, 1},
+};
+
+void previewSun(const PreviewScene& p, double out[3]) {
+    const double kD = 3.14159265358979323846 / 180;
+    const int a = (14 - p.mo) / 12, yy = p.y + 4800 - a, mm = p.mo + 12 * a - 3;
+    const long jdn = p.d + (153 * mm + 2) / 5 + 365L * yy + yy / 4 - yy / 100 + yy / 400 - 32045;
+    const double jd = jdn - 0.5 + (p.h + p.mi / 60.0) / 24.0, n = jd - 2451545.0;
+    const double L = std::fmod(280.460 + 0.9856474 * n, 360) * kD, g = std::fmod(357.528 + 0.9856003 * n, 360) * kD;
+    const double lam = L + 1.915 * kD * std::sin(g) + 0.020 * kD * std::sin(2 * g);
+    const double eps = (23.439 - 0.0000004 * n) * kD;
+    const double v[3] = {std::cos(lam), std::cos(eps) * std::sin(lam), std::sin(eps) * std::sin(lam)};
+    const double gmst = std::fmod(280.46061837 + 360.98564736629 * n, 360) * kD;
+    const double c = std::cos(gmst), s = std::sin(gmst);
+    out[0] = c * v[0] + s * v[1], out[1] = -s * v[0] + c * v[1], out[2] = v[2];
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 7) {
+    const bool preview = argc > 1 && !std::strcmp(argv[1], "--scene");
+    if (preview && (argc < 3 || !std::strcmp(argv[2], "list"))) {
+        for (const PreviewScene& p : kScenes) std::printf("%s\n", p.name);
+        return argc < 3 ? 2 : 0;
+    }
+    if (!preview && argc < 7) {
         std::fprintf(stderr,
                      "usage: %s OMM_CSV NORAD UNIX_TIME LAT LON ALT_M [--mode sat|chase] [--yaw D] [--pitch D] "
                      "[--zoom Z] [--step N] [--blend 0|1] [--land 0|1] [--size WxH] [--reps N] "
-                     "[--frames N --every S] [--out FILE.png]\n",
-                     argv[0]);
+                     "[--frames N --every S] [--earth EARTH_BIN] [--relief 0|1] [--lights 0|1] [--glint 0|1] "
+                     "[--out FILE.png]\n       %s --scene NAME|list [options]\n",
+                     argv[0], argv[0]);
         return 2;
     }
-    const unsigned norad = (unsigned)std::strtoul(argv[2], nullptr, 10);
-    const double unixTime = std::atof(argv[3]);
-    astro::Observer home{std::atof(argv[4]), std::atof(argv[5]), std::atof(argv[6])};
+    const unsigned norad = preview ? 0 : (unsigned)std::strtoul(argv[2], nullptr, 10);
+    const double unixTime = preview ? 0 : std::atof(argv[3]);
+    astro::Observer home{preview ? 0 : std::atof(argv[4]), preview ? 0 : std::atof(argv[5]),
+                         preview ? 0 : std::atof(argv[6])};
     globe::View view;
     globe::Style style;
     int w = 1280, h = 720, reps = 1, frames = 1;
     double every = 30;
     const char* out = "globe.png";
-    for (int i = 7; i + 1 < argc; i += 2) {
+    std::vector<uint8_t> earth;
+    const PreviewScene* scene0 = nullptr;
+    if (preview) {
+        for (const PreviewScene& p : kScenes)
+            if (!std::strcmp(p.name, argv[2])) scene0 = &p;
+        if (!scene0) {
+            std::fprintf(stderr, "no scene %s (--scene list)\n", argv[2]);
+            return 2;
+        }
+        view.mode = scene0->chase ? globe::ViewMode::Chase : globe::ViewMode::Satellite;
+        view.zoom = scene0->zoom;
+    }
+    for (int i = preview ? 3 : 7; i + 1 < argc; i += 2) {
         if (!std::strcmp(argv[i], "--mode"))
             view.mode = !std::strcmp(argv[i + 1], "chase") ? globe::ViewMode::Chase : globe::ViewMode::Satellite;
         else if (!std::strcmp(argv[i], "--yaw")) view.yawDeg = (float)std::atof(argv[i + 1]);
@@ -145,12 +207,47 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--step")) style.shadeStep = std::atoi(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--reps")) reps = std::atoi(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--land")) style.land = std::atoi(argv[i + 1]) != 0;
+        else if (!std::strcmp(argv[i], "--relief")) style.earthRelief = std::atoi(argv[i + 1]) != 0;
+        else if (!std::strcmp(argv[i], "--lights")) style.earthLights = std::atoi(argv[i + 1]) != 0;
+        else if (!std::strcmp(argv[i], "--glint")) style.earthGlint = std::atoi(argv[i + 1]) != 0;
+        else if (!std::strcmp(argv[i], "--earth")) {
+            std::ifstream in(argv[i + 1], std::ios::binary);
+            earth.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            if (earth.size() < 8192) {
+                std::fprintf(stderr, "can't read the Earth texture %s\n", argv[i + 1]);
+                return 1;
+            }
+        }
         else if (!std::strcmp(argv[i], "--size")) std::sscanf(argv[i + 1], "%dx%d", &w, &h);
         else if (!std::strcmp(argv[i], "--out")) out = argv[i + 1];
         else {
             std::fprintf(stderr, "unknown option %s\n", argv[i]);
             return 2;
         }
+    }
+    if (!earth.empty()) style.earth = earth.data();  // a vector's data: aligned well past 16 bytes
+    static globe::Scene scene;  // 12 KB: not on the stack
+    std::vector<uint16_t> px((size_t)w * h);
+    globe::Frame frame{px.data(), w, h, w, false};
+    if (preview) {
+        // preview_earth.py's scene: the satellite 420 km over the place, heading east-north-east.
+        const globe::Vec3f up = globe::fromLatLon((float)scene0->lat, (float)scene0->lon);
+        scene.satValid = true;
+        scene.sat = up * (1.0f + 420.0f / globe::kEarthRadiusKm);
+        scene.satVel = globe::cross(globe::Vec3f{0, 0, 1}, up) + globe::Vec3f{0, 0, 0.6f};
+        double sun[3];
+        previewSun(*scene0, sun);
+        scene.sun = {(float)sun[0], (float)sun[1], (float)sun[2]};
+        globe::RenderInfo info;
+        globe::render(scene, view, frame, &info, &style);
+        std::printf("%s: earth %.2f ms, %u rays, %dx%d blocks, level %d\n", scene0->name, info.usEarth / 1000.0,
+                    info.earthSamples, info.blockSize, info.blockSize, info.earthLevel);
+        if (!writePng(out, px, w, h)) {
+            std::fprintf(stderr, "can't write %s\n", out);
+            return 1;
+        }
+        std::printf("wrote %s\n", out);
+        return 0;
     }
     const std::string line = findLine(argv[1], norad);
     std::string why;
@@ -160,7 +257,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    static globe::Scene scene;  // 12 KB: not on the stack
     const double jd = astro::jdFromUnix(unixTime);
     auto b0 = std::chrono::steady_clock::now();
     globe::buildScene(*sat, home, jd, scene);
@@ -169,8 +265,6 @@ int main(int argc, char** argv) {
     auto b2 = std::chrono::steady_clock::now();
     globe::buildScene(*sat, home, jd, scene);
 
-    std::vector<uint16_t> px((size_t)w * h);
-    globe::Frame frame{px.data(), w, h, w, false};
     for (int fr = 0; fr < frames; ++fr) {
     if (fr > 0) globe::buildScene(*sat, home, jd + fr * every / 86400.0, scene);
     globe::RenderInfo info;

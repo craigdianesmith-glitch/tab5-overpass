@@ -12,6 +12,7 @@
 
 #include "app/AppState.h"
 #include "data/Catalogue.h"
+#include "data/EarthData.h"
 #include "globe.h"
 #include "globe_kernels.h"
 #include "globe_scene.h"
@@ -79,6 +80,13 @@ globe::Frame g_frame;
 globe::EarthScratch *g_scratch0 = nullptr, *g_scratch1 = nullptr;
 const globe::Style *g_frameStyle = nullptr;
 volatile uint32_t g_workerUs = 0;
+
+// The Earth texture (data/EarthData.h) into both styles: the source earthdata::source() says.
+void applyEarth() {
+    g_style.earth = earthdata::texture();
+    g_dragStyle.earth = g_style.earth;
+}
+int g_level = -1;  // the texture's level in the last frame (-1: the flat colours)
 
 // The overlay as a list (globe::buildOverlay), made by core 1 while core 0 starts on the bands;
 // a band drawn before it is ready has its overlay drawn once it is. In PSRAM (140 KB).
@@ -293,6 +301,7 @@ void drawFrame(bool quick) {
     // A list too short for the frame (a view pulled far back): its overlay drawn whole after it.
     if (!listed) globe::renderOverlay(*g_scene, g_view, g_frame, &info, g_frameStyle);
     const uint32_t overlayUs = micros() - t2;
+    g_level = info.earthLevel;
 
     // The words and buttons over it.
     const globe::Marker home = onScreen(info.home), sub = onScreen(info.subPoint);
@@ -356,10 +365,12 @@ void drawFrame(bool quick) {
         // Earth: both cores' bands, the Earth and its lines, stars and markers in each, and the
         // overlay's list made first on this core (list); lines after: the whole overlay drawn
         // after them, only when the list was too short.
-        Serial.printf("[globe] %s%s %s: %u frames, average %u us: scene %u, Earth and lines %u (list %u; here %u, "
-                      "core 0 %u), lines after %u, words and push %u (waiting for the last push %u); worst %u us\n",
+        Serial.printf("[globe] %s%s %s, Earth from %s (level %d): %u frames, average %u us: scene %u, Earth and "
+                      "lines %u (list %u; here %u, core 0 %u), lines after %u, words and push %u (waiting for the last "
+                      "push %u); worst %u us\n",
                       paged ? "paged " : "", g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase",
-                      quick ? "quick" : "full",
+                      quick ? "quick" : "full", g_style.earth ? earthdata::sourceName(earthdata::source()) : "nowhere",
+                      g_level,
                       (unsigned)g_frames, (unsigned)(g_sumUs / 30), (unsigned)(g_sumSceneUs / 30), (unsigned)(g_sumEarthUs / 30),
                       (unsigned)(g_sumListUs / 30), (unsigned)ownUs, (unsigned)g_workerUs, (unsigned)(g_sumOverlayUs / 30),
                       (unsigned)((g_sumUs - g_sumSceneUs - g_sumEarthUs - g_sumOverlayUs) / 30), (unsigned)(g_sumFlushUs / 30),
@@ -404,6 +415,10 @@ bool globeEnter(uint32_t norad) {
     g_speed = 0;
     g_simJd = astro::jdFromUnix((double)time(nullptr));
     g_lastTickMs = millis();
+    // The Earth texture: copied into the PSRAM on the first visit (timed: the log says), then read
+    // from wherever earthdata::source() says (##X).
+    earthdata::makeCopy();
+    applyEarth();
     g_dragStyle = g_style;
     g_dragStyle.blend = false;  // flat 4x4 blocks while a finger moves (globe.h)
     g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
@@ -525,8 +540,10 @@ void globePieCheck() {
         globe::kernels::usePie = true;
         uint32_t differ = 0;
         for (size_t i = 0; i < (size_t)W * H; ++i) differ += g_bufs[0][i] != g_bufs[1][i];
-        Serial.printf("[globe] PIE check (%s, %s): %u of %u pixels differ; Earth and lines %u us with PIE, %u us in C\n",
-                      g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase", L.name, (unsigned)differ,
+        Serial.printf("[globe] PIE check (%s, %s, Earth from %s, level %d): %u of %u pixels differ; Earth and lines %u "
+                      "us with PIE, %u us in C\n",
+                      g_view.mode == globe::ViewMode::Satellite ? "satellite" : "chase", L.name,
+                      g_style.earth ? earthdata::sourceName(earthdata::source()) : "nowhere", g_level, (unsigned)differ,
                       (unsigned)(W * H), (unsigned)us[0], (unsigned)us[1]);
     }
     g_shown = -1;
@@ -548,4 +565,24 @@ void globeSet(int mode, int speed) {
     g_view.mode = mode == 1 ? globe::ViewMode::Chase : globe::ViewMode::Satellite;
     g_speed = speed;
     g_redraw = true;
+}
+
+void globeEarthSource() {
+    using earthdata::Source;
+    if (!earthdata::bytes()) {
+        Serial.printf("[earth] no texture to choose a source for: %s\n", earthdata::problem());
+        return;
+    }
+    // The PSRAM copy, the flash in place, none (the flat colours), round again.
+    const Source next = earthdata::source() == Source::Psram ? Source::Flash
+                        : earthdata::source() == Source::Flash ? Source::None
+                                                                : Source::Psram;
+    if (next == Source::Psram) earthdata::makeCopy();
+    earthdata::setSource(next);
+    applyEarth();
+    g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
+    g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = 0;
+    g_redraw = true;
+    Serial.printf("[earth] the globe reads the Earth texture from %s%s\n", earthdata::sourceName(next),
+                  next == Source::Psram && !earthdata::copy() ? " (no copy could be made: the flash)" : "");
 }

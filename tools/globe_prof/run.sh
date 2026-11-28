@@ -6,13 +6,16 @@
 # model of the P4's caches; report.py turns that into each function's or step's instructions,
 # in-order cycles and PSRAM lines.
 #
-#   tools/globe_prof/run.sh WORK_DIR VIEW [N [PIE [FLOW]]]
+#   tools/globe_prof/run.sh WORK_DIR VIEW [N [PIE [FLOW [ZOOM [EARTH_BIN [SWITCHES]]]]]]
 #   STEPS=1 tools/globe_prof/run.sh ...           by step instead of by function
 #   GLOBE_SRC=DIR tools/globe_prof/run.sh ...     another lib/globe/src (with this one's API)
 #
 # VIEW sat | chase, N the frame counted (4: page 1's second use), PIE 1 | 0, FLOW paged (as
 # GlobeScreen draws now) | classic (the flow before 28 Nov 2026 - no page memory, the overlay
-# after all the bands - with today's kernels).
+# after all the bands - with today's kernels), ZOOM the view's (1), EARTH_BIN the Earth texture
+# (- none), SWITCHES its relief, lights and glint (rlg: all). The texture's lines are counted
+# apart and costed both ways (report.py): a copy in the PSRAM, and read in place from the mapped
+# flash (FLASHX times a PSRAM line, 2.8 by default: unmeasured).
 #
 # QEMU_COUNT: qemu-pie (overhead-cpp's tools/pie_qemu/build.sh, branch pie-qemu) configured with
 # --enable-plugins, as tools/globe_pie_check/run.sh's COUNT=1 takes it; QEMU_SRC its source tree
@@ -43,5 +46,7 @@ off=0x$("$NM" "$OUT/prof.elf" | awk '$3 == "prof_off" {print $1}')
 lo=0x$(sym g_psram 1)
 size=0x$(sym g_psram 2)
 hi=$(printf '0x%x' $((lo + size)))
-"$QC" -plugin "$OUT/p4prof.so,on=$on,off=$off,lo=$lo,hi=$hi,out=$OUT/prof.out" "$OUT/prof.elf" "$@"
+tlo=0x$(sym g_tex 1)
+thi=$(printf '0x%x' $((tlo + 0x$(sym g_tex 2))))
+"$QC" -plugin "$OUT/p4prof.so,on=$on,off=$off,lo=$lo,hi=$hi,tlo=$tlo,thi=$thi,out=$OUT/prof.out" "$OUT/prof.elf" "$@"
 python3 "$HERE/report.py" "$OUT/prof.elf" "$OUT/prof.out"

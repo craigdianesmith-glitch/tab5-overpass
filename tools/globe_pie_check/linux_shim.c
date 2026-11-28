@@ -14,7 +14,8 @@ struct _reent *__getreent(void) { return _impure_ptr; }
 int _write(int fd, const void *p, size_t n) { return (int)sc(64, fd, (long)p, (long)n); }
 int _read(int fd, void *p, size_t n) { return (int)sc(63, fd, (long)p, (long)n); }
 void _exit(int c) { sc(93, c, 0, 0); for (;;) {} }
-int _close(int fd) { return 0; }
+int _open(const char *path, int flags, int mode) { return (int)sc(56, -100, (long)path, flags); }  // openat
+int _close(int fd) { return (int)sc(57, fd, 0, 0); }
 int _fstat(int fd, struct stat *st) { st->st_mode = S_IFCHR; return 0; }
 int _isatty(int fd) { return 1; }
 int _lseek(int fd, int o, int w) { return 0; }

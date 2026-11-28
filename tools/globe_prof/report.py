@@ -93,6 +93,7 @@ def sim(pc, n):
 
 fi, fc = collections.Counter(), collections.Counter()
 mem = collections.defaultdict(lambda: [0, 0, 0, 0])
+tex = collections.defaultdict(lambda: [0, 0, 0])  # the texture's accesses, L1 misses, L2 misses
 blocks = []
 end_dirty = 0
 for l in open(prof):
@@ -107,6 +108,9 @@ for l in open(prof):
     elif p[0] == 'M':
         f = func_of.get(int(p[1], 16), '?')
         for k in range(4): mem[f][k] += int(p[2 + k])
+    elif p[0] == 'T':
+        f = func_of.get(int(p[1], 16), '?')
+        for k in range(3): tex[f][k] += int(p[2 + k])
     elif p[0] == 'E':
         end_dirty = int(p[1])
 
@@ -114,6 +118,16 @@ for l in open(prof):
 def memcyc(m):
     a, l1, l2, wb = m
     return 9 * max(0, l1 - l2) + 231 * l2 + 137 * wb
+
+
+FLASHX = float(os.environ.get('FLASHX', '2.8'))
+
+
+def texcyc(t, flash=False):
+    """A texture line from the PSRAM costs what a page's does; read in place from the flash,
+    FLASHX times that (unmeasured)."""
+    a, l1, l2 = t
+    return 9 * max(0, l1 - l2) + (231 * FLASHX if flash else 231) * l2
 
 
 def short(f):
@@ -132,7 +146,8 @@ if os.environ.get('DETAIL'):
         print(f'{pc:8x} {n:4d} instructions {sim(pc, n):4d} cycles x {e:8d} = {c:9d}')
 elif os.environ.get('STEPS'):
     groups = [
-        ('shading (rays)', ['globe_shade_fpu', 'makeK', 'shadeSpan', 'shadeK']),
+        ('shading (rays)', ['globe_shade_fpu', 'globe_shade_tex_fpu', 'makeK', 'makeTexK', 'shadeSpan', 'shadeK',
+                            'shadeTexK']),
         ('blend: lerp + expand', ['globe_expand4_pie', 'globe_expand2_pie', 'globe_lerp8_pie', 'lerpColumns',
                                   'expandRow565', 'globe_rows4_pie', 'blockRow4', 'expand<']),
         ('space fill', ['globe_fill8_pie', 'fill565', 'fillSides', 'fillSkipping', '__ctzsi2']),
@@ -171,3 +186,7 @@ else:
 print(f'{"TOTAL":44s} {ti:12d} {tc:10d} {tc / max(1, ti):5.2f} {"":9s} {L2:7d} {WB:7d} {tm:10d}')
 print(f'compute {tc / 360e3:.2f} ms, PSRAM {tm / 360e3:.2f} ms (and the flip\'s write-back of {end_dirty} lines '
       f'{end_dirty * 137 / 360e3:.2f} ms), one core at 360 MHz')
+if tex:
+    T = [sum(t[k] for t in tex.values()) for k in range(3)]
+    print(f'texture: {T[0]} reads, {T[1]} L1 misses, {T[2]} lines read in: as a PSRAM copy {texcyc(T) / 360e3:.2f} ms, '
+          f'read from the flash {texcyc(T, True) / 360e3:.2f} ms (x{FLASHX:g} a line)')

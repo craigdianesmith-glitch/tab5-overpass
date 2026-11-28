@@ -22,3 +22,6 @@ void globeCopyToCanvas();
 // and a page's) drawn with the PIE kernels and with the C, compared pixel for pixel and timed
 // (##K).
 void globePieCheck();
+// Development: where the Earth texture is read from, round the three (##X): the PSRAM copy, the
+// flash in place, none (the flat colours); logged, and the timing averages started afresh.
+void globeEarthSource();

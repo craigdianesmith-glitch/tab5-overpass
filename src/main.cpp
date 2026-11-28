@@ -257,6 +257,9 @@ void asmSearchCheck() {
 //   ##D  the next naked-eye pass's sky dome, ##E the next that vanishes, ##F the next that comes
 //        out of the Earth's shadow, ##I the ISS's details
 //   ##C  the credits (again: the next page), ##T Settings, ##H home
+//   ##K  the globe drawn with the assembly and with the C, compared and timed (the Earth texture
+//        on when it is in use); ##X where the globe reads the Earth texture from, in turn: the
+//        PSRAM copy, the flash in place, none (development builds only)
 void serialCommands() {
     static int hashes = 0;
     while (Serial.available()) {
@@ -284,6 +287,7 @@ void serialCommands() {
             }
         }
         if (c == 'K' && g_screen == Screen::VIEW) globePieCheck();
+        if (c == 'X') globeEarthSource();
         // ##A the pass search with the assembly and with the C, every satellite, 48 hours:
         // compared field for field (bit for bit) and timed.
         if (c == 'A') asmSearchCheck();

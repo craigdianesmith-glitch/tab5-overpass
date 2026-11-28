@@ -1,7 +1,7 @@
-// The globe's ray shading (globe_kernels.cpp, shadeK), and at the end its lines' pixels
-// (lineSpanC), in scalar floating point for the ESP32-P4. The shading: the same operations in
-// the same order, two rays at a time so that each one's chain of 3-4 cycle FPU results is
-// filled with the other's work. Built for the P4 only, with -DGLOBE_PIE; globe_kernels.cpp
+// The globe's ray shading (globe_kernels.cpp, shadeK; with the Earth texture, shadeTexK), and at
+// the end its lines' pixels (lineSpanC), in scalar floating point for the ESP32-P4. The shading:
+// the same operations in the same order, two rays at a time so that each one's chain of 3-4 cycle
+// FPU results is filled with the other's work. Built for the P4 only, with -DGLOBE_PIE; globe_kernels.cpp
 // calls these through shadeSpan() and lineSpan(), which keep the C (shadeSpanC, lineSpanC) as
 // the reference. tools/globe_pie_check compares the two bit for bit under qemu.
 //
@@ -663,6 +663,751 @@ globe_shade_fpu:
     j           .Learth
 
     .size   globe_shade_fpu, .-globe_shade_fpu
+
+// ---------------------------------------------------------------------------------------------
+// void globe_shade_tex_fpu(const ShadeTexK* T, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0);
+//
+// shadeTexK (globe_kernels.cpp) for rays fi0 .. fi0 + 2 pairs - 1: the surface from the Earth
+// texture (docs/EARTH_TEXTURE.md). The geometry, the terminator and the limb are globe_shade_fpu's,
+// two rays at a time; each ray's texel fetch and shading then on its own (TEXTAIL), whose integer
+// work (the texels' place, the colour's blend in one register) and floating point (the relief's
+// blend, the light) fill each other's waits. Where this takes another road to the C's values:
+//   - The glint's pieces are worked out for both rays of a pair and the rays below the threshold
+//     given 0 (the C works them out only above it): the same values where they are used.
+//   - A mixed pair is shaded as two Earth rays with the other's glow written over it, as above
+//     (the glow kept on the stack meanwhile).
+// Registers kept through the loop: a0 T, a1 pairs left, a2 a3 a4 the outputs; fs0 1.0, fs1 0.0,
+// fs2 the pair's first ray index; s0 the flags, s1 the texture's row bytes, s2 0x07E0F81F, s9
+// 0x10001, s10 the relief table; ra which ray of a mixed pair has its glow waiting on the stack.
+// The loop's constants (u0 .. K1) are loaded again each pair into fs3-fs9, which then hold the
+// rays' state.
+// ---------------------------------------------------------------------------------------------
+
+// ShadeTexK past its ShadeK (globe_kernels.cpp, which static_asserts the same offsets).
+.equ T_face, 348
+.equ T_rowBytes, 372
+.equ T_relief, 376
+.equ T_flags, 380
+.equ T_kw0, 384
+.equ T_kw1, 388
+.equ T_koff, 392
+.equ T_gs, 396
+.equ T_darkest, 400
+.equ T_two, 404
+.equ T_c32, 408
+.equ T_dN32, 412
+.equ T_nm, 424
+.equ T_lc, 436
+.equ T_lcm, 448
+.equ T_qs, 460
+.equ T_gain, 464
+.equ T_glintMin, 468
+.equ T_gFs, 472
+.equ T_gc, 476
+.equ T_gAs, 488
+.equ T_gRs, 492
+
+.equ TEX_RELIEF, 1
+.equ TEX_LIGHTS, 2
+.equ TEX_GLINT, 4
+
+.equ TS_RA, 0
+.equ TS_S, 4          // s0-s11
+.equ TS_FS, 52        // fs0-fs11
+.equ TS_GLOW, 100     // a mixed pair's glow, waiting (3 halfwords)
+.equ TS_SIZE, 112
+
+// The face under P and the position on it (EARTH_TEXTURE.md 4.1): fb the face's first texel, ta
+// tb the Sun's slope terms Sa - a sd and Sb - b sd, fx fy the face coordinates a / m, b / m. ax ay
+// az are |P|, r = 1 / max|P|. t0 t1 scratch.
+.macro TFACE px, py, pz, ax, ay, az, r, sd, fb, ta, tb, fx, fy
+    fle.s       t0, \ay, \ax
+    fle.s       t1, \az, \ax
+    and         t0, t0, t1
+    bnez        t0, .Ltfx\@                 // ax >= ay && ax >= az
+    fle.s       t0, \az, \ay
+    bnez        t0, .Ltfy\@                 // ay >= az
+    fle.s       t0, fs1, \pz                // z: a = x, b = y
+    flw         \ta, K_sun(a0)
+    flw         \tb, K_sun+4(a0)
+    fmul.s      \fx, \px, \r
+    fmul.s      \fy, \py, \r
+    fnmsub.s    \ta, \px, \sd, \ta
+    fnmsub.s    \tb, \py, \sd, \tb
+    addi        t1, a0, T_face+16
+    j           .Ltfj\@
+.Ltfx\@:
+    fle.s       t0, fs1, \px                // x: a = y, b = z
+    flw         \ta, K_sun+4(a0)
+    flw         \tb, K_sun+8(a0)
+    fmul.s      \fx, \py, \r
+    fmul.s      \fy, \pz, \r
+    fnmsub.s    \ta, \py, \sd, \ta
+    fnmsub.s    \tb, \pz, \sd, \tb
+    addi        t1, a0, T_face
+    j           .Ltfj\@
+.Ltfy\@:
+    fle.s       t0, fs1, \py                // y: a = x, b = z
+    flw         \ta, K_sun(a0)
+    flw         \tb, K_sun+8(a0)
+    fmul.s      \fx, \px, \r
+    fmul.s      \fy, \pz, \r
+    fnmsub.s    \ta, \px, \sd, \ta
+    fnmsub.s    \tb, \pz, \sd, \tb
+    addi        t1, a0, T_face+8
+.Ltfj\@:
+    xori        t0, t0, 1                   // !(P >= 0): the negative face, the next pointer
+    slli        t0, t0, 2
+    add         t1, t1, t0
+    lw          \fb, 0(t1)
+.endm
+
+// One ray's texel fetch and shading, its colour stored at byte off of the outputs. In: iu iv the
+// position on the face in 32nds of a texel, fb the face's first texel, foot the footprint's flag;
+// k bright lit keep ta tb gp (the terminator, brightness, the limb's light and keep, the Sun's
+// slope terms, the glint before the land). Scratch: t0-t5 s5 s6 and iu iv fb; fa0-fa7 ft1 ft5 ft7
+// ft11 fs5 fs6 fs11.
+.macro TEXTAIL iu, iv, fb, foot, k, bright, lit, keep, ta, tb, gp, off
+    // The texels' place, the weights (5 bits: w00 + w01 + w10 + w11 = 32).
+    andi        t0, \iu, 31                 // fu
+    andi        t1, \iv, 31                 // fv
+    srai        \iv, \iv, 5                 // j0
+    srai        \iu, \iu, 5                 // i0
+    mul         \iv, \iv, s1                // j0 row
+    mul         t2, t0, t1
+    slli        \iu, \iu, 2
+    add         \fb, \fb, \iv
+    add         t3, t0, t1
+    add         \fb, \fb, \iu               // texel (i0, j0)
+    srli        t2, t2, 5                   // w11
+    lhu         t4, 0(\fb)                  // c00
+    lhu         t5, 4(\fb)                  // c01
+    add         \iv, \fb, s1                // texel (i0, j0 + 1)
+    sub         t3, t2, t3
+    sub         t0, t0, t2                  // w01
+    lhu         s5, 0(\iv)                  // c10
+    lhu         s6, 4(\iv)                  // c11
+    sub         t1, t1, t2                  // w10
+    addi        t3, t3, 32                  // w00
+    // The colour: the four spread (c 0x10001 & 0x07E0F81F: G R B apart), weighted and summed in
+    // one register.
+    mul         t4, t4, s9
+    mul         t5, t5, s9
+    mul         s5, s5, s9
+    mul         s6, s6, s9
+    and         t4, t4, s2
+    and         t5, t5, s2
+    and         s5, s5, s2
+    and         s6, s6, s2
+    mul         t4, t4, t3
+    mul         t5, t5, t0
+    mul         s5, s5, t1
+    mul         s6, s6, t2
+    add         t4, t4, t5
+    add         t4, t4, s5
+    add         t4, t4, s6
+    srli        t5, t4, 11
+    srli        s5, t4, 21                  // G, 32nds of a step
+    andi        t4, t4, 1023                // B
+    andi        t5, t5, 1023                // R
+    fcvt.s.w    fa1, s5
+    fcvt.s.w    fa0, t5
+    fcvt.s.w    fa2, t4
+    // The relief codes: all four 255 (water), no slope and no land.
+    lbu         t4, 2(\fb)
+    lbu         t5, 6(\fb)
+    lbu         s5, 2(\iv)
+    lbu         s6, 6(\iv)
+    fmv.s       fa3, \bright                // br
+    fmv.s       fa4, fs1                    // L
+    and         \iu, t4, t5
+    and         \iu, \iu, s5
+    and         \iu, \iu, s6
+    xori        \iu, \iu, 255
+    beqz        \iu, .Lxw\@
+    // Their table entries, and the weights as floats.
+    slli        t4, t4, 4
+    slli        t5, t5, 4
+    slli        s5, s5, 4
+    slli        s6, s6, 4
+    fcvt.s.w    fa5, t3                     // W00
+    fcvt.s.w    fa6, t0                     // W01
+    fcvt.s.w    fa7, t1                     // W10
+    fcvt.s.w    ft1, t2                     // W11
+    add         t4, t4, s10
+    add         t5, t5, s10
+    add         s5, s5, s10
+    add         s6, s6, s10
+    andi        \iu, s0, TEX_RELIEF
+    beqz        \iu, .Lxr\@
+    flt.s       \iu, fs1, \k
+    beqz        \iu, .Lxr\@                 // night: no relief
+    // The slope, blended: alpha, beta; sun . t; the brightness.
+    flw         fs5, 0(t4)
+    flw         fs6, 4(t4)
+    flw         fs11, 0(t5)
+    flw         ft5, 4(t5)
+    fmul.s      fs5, fa5, fs5
+    fmul.s      fs6, fa5, fs6
+    flw         ft7, 0(s5)
+    flw         ft11, 4(s5)
+    fmadd.s     fs5, fa6, fs11, fs5
+    fmadd.s     fs6, fa6, ft5, fs6
+    flw         fs11, 0(s6)
+    flw         ft5, 4(s6)
+    fmadd.s     fs5, fa7, ft7, fs5
+    fmadd.s     fs6, fa7, ft11, fs6
+    flw         ft7, T_gs(a0)
+    fmadd.s     fs5, ft1, fs11, fs5         // alpha
+    fmadd.s     fs6, ft1, ft5, fs6          // beta
+    flw         ft11, T_darkest(a0)
+    fmul.s      fs5, fs5, \ta
+    fmadd.s     fs5, fs6, \tb, fs5          // rel = beta TB + alpha TA
+    fnmsub.s    fs5, fs5, ft7, \bright      // bright - rel gs
+    fmax.s      fa3, fs5, ft11
+.Lxr\@:
+    fle.s       \iu, fs0, \k
+    beqz        \iu, .Lxl\@                 // not full day: the land's night colour
+    flt.s       \iu, fs1, \gp
+    beqz        \iu, .Lxw\@                 // day without the glint: no land needed
+.Lxl\@:
+    flw         fs5, 8(t4)
+    flw         fs6, 8(t5)
+    flw         fs11, 8(s5)
+    flw         ft5, 8(s6)
+    fmul.s      fa4, fa5, fs5
+    fmadd.s     fa4, fa6, fs6, fa4
+    fmadd.s     fa4, fa7, fs11, fa4
+    fmadd.s     fa4, ft1, ft5, fa4          // L, 32nds
+.Lxw\@:
+    // Day, night or between.
+    fadd.s      fa3, fa3, fa3               // br 2
+    fle.s       \iu, fs0, \k
+    beqz        \iu, .Lxn\@
+    fmul.s      fa0, fa0, fa3
+    fmul.s      fa1, fa1, fa3
+    fmul.s      fa2, fa2, fa3
+    j           .Lxc\@
+.Lxn\@:
+    flw         ft5, T_dN32(a0)
+    flw         ft7, T_dN32+4(a0)
+    flw         ft11, T_dN32+8(a0)
+    flw         fs5, K_nO(a0)
+    flw         fs6, K_nO+4(a0)
+    flw         fs11, K_nO+8(a0)
+    fmadd.s     ft5, ft5, fa4, fs5          // dN L + nO
+    fmadd.s     ft7, ft7, fa4, fs6
+    fmadd.s     ft11, ft11, fa4, fs11
+    flw         fs5, T_nm(a0)
+    flw         fs6, T_nm+4(a0)
+    flw         fs11, T_nm+8(a0)
+    fmadd.s     ft5, fa0, fs5, ft5          // night: C nm + .
+    fmadd.s     ft7, fa1, fs6, ft7
+    fmadd.s     ft11, fa2, fs11, ft11
+    flt.s       \iu, fs1, \k
+    beqz        \iu, .Lxnn\@
+    fmsub.s     fa0, fa0, fa3, ft5          // C br2 - night
+    fmsub.s     fa1, fa1, fa3, ft7
+    fmsub.s     fa2, fa2, fa3, ft11
+    fmadd.s     fa0, fa0, \k, ft5           // (.) k + night
+    fmadd.s     fa1, fa1, \k, ft7
+    fmadd.s     fa2, fa2, \k, ft11
+    j           .Lxc\@
+.Lxnn\@:
+    fmv.s       fa0, ft5
+    fmv.s       fa1, ft7
+    fmv.s       fa2, ft11
+.Lxc\@:
+    // The glint: by day (k > 0), gp > 0.
+    flt.s       \iu, fs1, \gp
+    beqz        \iu, .Lxg\@
+    flt.s       \iu, fs1, \k
+    beqz        \iu, .Lxg\@
+    flw         ft5, T_c32(a0)
+    flw         ft7, T_gc(a0)
+    flw         ft11, T_gc+4(a0)
+    fnmsub.s    ft5, fa4, ft5, fs0          // 1 - L / 32
+    flw         fs5, T_gc+8(a0)
+    fmul.s      ft5, \gp, ft5
+    fmul.s      ft5, ft5, \k
+    fmadd.s     fa0, ft7, ft5, fa0
+    fmadd.s     fa1, ft11, ft5, fa1
+    fmadd.s     fa2, fs5, ft5, fa2
+.Lxg\@:
+    // The lights: not in full day; their codes blended as integers, then squared.
+    andi        \iu, s0, TEX_LIGHTS
+    beqz        \iu, .Lxq\@
+    fle.s       \iu, fs0, \k
+    bnez        \iu, .Lxq\@
+    lbu         t4, 3(\fb)
+    lbu         t5, 7(\fb)
+    lbu         s5, 3(\iv)
+    lbu         s6, 7(\iv)
+    mul         t4, t4, t3
+    mul         t5, t5, t0
+    mul         s5, s5, t1
+    mul         s6, s6, t2
+    add         t4, t4, t5
+    add         s5, s5, s6
+    add         t4, t4, s5
+    beqz        t4, .Lxq\@
+    fcvt.s.w    ft5, t4
+    flw         ft7, T_qs(a0)
+    flw         ft11, T_gain(a0)
+    flw         fs5, T_lc(a0)
+    fmul.s      ft5, ft5, ft7               // ql
+    fnmsub.s    ft11, ft11, \k, ft11        // gain (1 - k)
+    flw         fs6, T_lc+4(a0)
+    fmul.s      ft5, ft5, ft5
+    flw         fs11, T_lc+8(a0)
+    fmul.s      ft5, ft5, ft11              // lg
+    flw         ft7, T_lcm(a0)
+    flw         ft11, T_lcm+4(a0)
+    fnmsub.s    fs5, fs5, fa0, ft7          // lcm - lc col
+    flw         ft7, T_lcm+8(a0)
+    fnmsub.s    fs6, fs6, fa1, ft11
+    fnmsub.s    fs11, fs11, fa2, ft7
+    fmadd.s     fa0, ft5, fs5, fa0          // col + lg (.)
+    fmadd.s     fa1, ft5, fs6, fa1
+    fmadd.s     fa2, ft5, fs11, fa2
+.Lxq\@:
+    // The limb (keep, the atmosphere's light), the footprint, the clamp.
+    flw         ft5, K_atm(a0)
+    flw         ft7, K_atm+4(a0)
+    flw         ft11, K_atm+8(a0)
+    fmul.s      fa0, fa0, \keep
+    fmul.s      fa1, fa1, \keep
+    fmul.s      fa2, fa2, \keep
+    fmadd.s     fa0, ft5, \lit, fa0
+    fmadd.s     fa1, ft7, \lit, fa1
+    fmadd.s     fa2, ft11, \lit, fa2
+    beqz        \foot, .Lxf\@
+    flw         ft5, K_c107(a0)
+    flw         ft7, K_foot(a0)
+    flw         ft11, K_foot+4(a0)
+    flw         fs5, K_foot+8(a0)
+    fmadd.s     fa0, fa0, ft5, ft7
+    fmadd.s     fa1, fa1, ft5, ft11
+    fmadd.s     fa2, fa2, ft5, fs5
+.Lxf\@:
+    flw         ft5, K_maxRB(a0)
+    flw         ft7, K_maxG(a0)
+    fmin.s      fa0, fa0, ft5
+    fmin.s      fa1, fa1, ft7
+    fmin.s      fa2, fa2, ft5
+    fcvt.w.s    t4, fa0, rtz
+    fcvt.w.s    t5, fa1, rtz
+    fcvt.w.s    s5, fa2, rtz
+    sh          t4, \off(a2)
+    sh          t5, \off(a3)
+    sh          s5, \off(a4)
+.endm
+
+    .align  2
+    .global globe_shade_tex_fpu
+    .type   globe_shade_tex_fpu, @function
+globe_shade_tex_fpu:
+    blez    a1, .Ltret
+    addi    sp, sp, -TS_SIZE
+    sw      ra, TS_RA(sp)
+    sw      s0, TS_S+0(sp)
+    sw      s1, TS_S+4(sp)
+    sw      s2, TS_S+8(sp)
+    sw      s3, TS_S+12(sp)
+    sw      s4, TS_S+16(sp)
+    sw      s5, TS_S+20(sp)
+    sw      s6, TS_S+24(sp)
+    sw      s7, TS_S+28(sp)
+    sw      s8, TS_S+32(sp)
+    sw      s9, TS_S+36(sp)
+    sw      s10, TS_S+40(sp)
+    sw      s11, TS_S+44(sp)
+    fsw     fs0, TS_FS+0(sp)
+    fsw     fs1, TS_FS+4(sp)
+    fsw     fs2, TS_FS+8(sp)
+    fsw     fs3, TS_FS+12(sp)
+    fsw     fs4, TS_FS+16(sp)
+    fsw     fs5, TS_FS+20(sp)
+    fsw     fs6, TS_FS+24(sp)
+    fsw     fs7, TS_FS+28(sp)
+    fsw     fs8, TS_FS+32(sp)
+    fsw     fs9, TS_FS+36(sp)
+    fsw     fs10, TS_FS+40(sp)
+    fsw     fs11, TS_FS+44(sp)
+    fmv.s   fs2, fa0
+    flw     fs0, K_one(a0)
+    fmv.w.x fs1, zero
+    lw      s0, T_flags(a0)
+    lw      s1, T_rowBytes(a0)
+    li      s2, 0x07E0F81F
+    li      s9, 0x10001
+    lw      s10, T_relief(a0)
+    li      ra, 0
+
+.Ltpair:
+    flw         fs3, K_u0(a0)
+    flw         fs4, K_du(a0)
+    flw         fs5, K_eA(a0)
+    flw         fs6, K_eR(a0)
+    flw         fs7, K_eF(a0)
+    flw         fs8, K_lv(a0)
+    flw         fs9, K_K1(a0)
+    // --- Both rays: d = A + R u - F u^2, e = E.d, D = e^2 - K1 |d|^4, inv = 1 / |d|^2.
+    fadd.s      fa0, fs2, fs0               // the second ray's index
+    fmadd.s     fa1, fs4, fs2, fs3          // u = du i + u0
+    fmadd.s     fa2, fs4, fa0, fs3
+    fadd.s      fs2, fa0, fs0               // the next pair's
+    fmul.s      fa3, fa1, fa1               // u^2
+    fmul.s      fa4, fa2, fa2
+    fmadd.s     ft0, fa1, fs6, fs5          // u eR + eA
+    fmadd.s     ft6, fa2, fs6, fs5
+    fadd.s      fa5, fa3, fs8               // |d| = u^2 + (1 + v^2)
+    fadd.s      fa6, fa4, fs8
+    fnmsub.s    ft0, fa3, fs7, ft0          // e = - u^2 eF + .
+    fnmsub.s    ft6, fa4, fs7, ft6
+    fmul.s      fa5, fa5, fa5               // |d|^2
+    fmul.s      fa6, fa6, fa6
+    fdiv.s      ft2, fs0, fa5               // inv
+    fdiv.s      ft8, fs0, fa6
+    fmul.s      fa5, fs9, fa5               // K1 |d|^2
+    fmul.s      fa6, fs9, fa6
+    flw         fa7, K_A(a0)
+    flw         fs10, K_R(a0)
+    flw         fs11, K_F(a0)
+    fmsub.s     ft1, ft0, ft0, fa5          // D
+    fmsub.s     ft7, ft6, ft6, fa6
+    fmadd.s     ft3, fs10, fa1, fa7         // dx = - F u^2 + (R u + A)
+    fmadd.s     ft9, fs10, fa2, fa7
+    flw         fa7, K_A+4(a0)
+    flw         fs10, K_R+4(a0)
+    fnmsub.s    ft3, fs11, fa3, ft3
+    fnmsub.s    ft9, fs11, fa4, ft9
+    flw         fs11, K_F+4(a0)
+    fmadd.s     ft4, fs10, fa1, fa7         // dy
+    fmadd.s     ft10, fs10, fa2, fa7
+    flw         fa7, K_A+8(a0)
+    flw         fs10, K_R+8(a0)
+    fnmsub.s    ft4, fs11, fa3, ft4
+    fnmsub.s    ft10, fs11, fa4, ft10
+    flw         fs11, K_F+8(a0)
+    fmadd.s     ft5, fs10, fa1, fa7         // dz
+    fmadd.s     ft11, fs10, fa2, fa7
+    fle.s       t0, fs1, ft1                // D >= 0
+    flt.s       t1, ft0, fs1                // e < 0
+    fnmsub.s    ft5, fs11, fa3, ft5
+    fnmsub.s    ft11, fs11, fa4, ft11
+    and         t0, t0, t1                  // ray 0 on the Earth
+    fle.s       t2, fs1, ft7
+    flt.s       t1, ft6, fs1
+    and         t2, t2, t1                  // ray 1
+    // The glint's d.sun / |d| (fs3 fs4; d.sun = As + Rs u - Fs u^2) and 1 / |d| (fs5 fs6).
+    andi        t1, s0, TEX_GLINT
+    beqz        t1, 1f
+    flw         fa5, T_gAs(a0)
+    flw         fa6, T_gRs(a0)
+    flw         fa7, T_gFs(a0)
+    fadd.s      fs5, fa3, fs8               // |d|
+    fadd.s      fs6, fa4, fs8
+    fmadd.s     fs3, fa6, fa1, fa5
+    fmadd.s     fs4, fa6, fa2, fa5
+    fmul.s      fs5, fs5, ft2               // 1 / |d| as |d| / |d|^2
+    fmul.s      fs6, fs6, ft8
+    fnmsub.s    fs3, fa7, fa3, fs3
+    fnmsub.s    fs4, fa7, fa4, fs4
+    fmul.s      fs3, fs3, fs5
+    fmul.s      fs4, fs4, fs6
+1:
+    and         t1, t0, t2
+    beqz        t1, .Ltnotboth
+
+.Ltearth:
+    // --- Both on the Earth. The distance, the surface point P = E - d tn, the limb's edge.
+    fsqrt.s     fa0, ft1
+    fsqrt.s     fa1, ft7
+    flw         fa2, K_E(a0)
+    flw         fa3, K_E+4(a0)
+    flw         fa4, K_E+8(a0)
+    fnmsub.s    ft1, ft1, ft2, fs0          // edge = 1 - D inv
+    fnmsub.s    ft7, ft7, ft8, fs0
+    andi        t1, s0, TEX_GLINT
+    beqz        t1, 2f
+    fadd.s      fa5, fa0, fa0               // the glint: 2 sqrt(D) / |d|
+    fadd.s      fa6, fa1, fa1
+    fmul.s      fs5, fa5, fs5
+    fmul.s      fs6, fa6, fs6
+2:
+    fadd.s      fa0, ft0, fa0               // e + sqrt D
+    fadd.s      fa1, ft6, fa1
+    fmul.s      fa0, fa0, ft2               // tn
+    fmul.s      fa1, fa1, ft8
+    fnmsub.s    ft3, ft3, fa0, fa2          // P
+    fnmsub.s    ft9, ft9, fa1, fa2
+    fnmsub.s    ft4, ft4, fa0, fa3
+    fnmsub.s    ft10, ft10, fa1, fa3
+    fnmsub.s    ft5, ft5, fa0, fa4
+    fnmsub.s    ft11, ft11, fa1, fa4
+    // The face's scale 1 / max|P| (its divide runs under the dot products).
+    fsgnjx.s    fa0, ft3, ft3
+    fsgnjx.s    fa3, ft9, ft9
+    fsgnjx.s    fa1, ft4, ft4
+    fsgnjx.s    fa4, ft10, ft10
+    fsgnjx.s    fa2, ft5, ft5
+    fsgnjx.s    fa5, ft11, ft11
+    fmax.s      ft2, fa0, fa1
+    fmax.s      ft8, fa3, fa4
+    fmax.s      ft2, ft2, fa2
+    fmax.s      ft8, ft8, fa5
+    fdiv.s      ft2, fs0, ft2               // r
+    fdiv.s      ft8, fs0, ft8
+    // sd = P.sun; the footprint: P.sat > cosFoot.
+    flw         fa6, K_sun(a0)
+    flw         fa7, K_sun+4(a0)
+    flw         fs10, K_sun+8(a0)
+    fmul.s      ft0, ft3, fa6
+    fmul.s      ft6, ft9, fa6
+    flw         fa6, K_sat(a0)
+    fmadd.s     ft0, ft4, fa7, ft0
+    fmadd.s     ft6, ft10, fa7, ft6
+    flw         fa7, K_sat+4(a0)
+    fmadd.s     ft0, ft5, fs10, ft0         // sd
+    fmadd.s     ft6, ft11, fs10, ft6
+    fmul.s      fs10, ft3, fa6
+    fmul.s      fs11, ft9, fa6
+    flw         fa6, K_sat+8(a0)
+    fmadd.s     fs10, ft4, fa7, fs10
+    fmadd.s     fs11, ft10, fa7, fs11
+    flw         fa7, K_cosFoot(a0)
+    fmadd.s     fs10, ft5, fa6, fs10
+    fmadd.s     fs11, ft11, fa6, fs11
+    flt.s       s3, fa7, fs10
+    flt.s       s4, fa7, fs11
+    // The faces: s7 s8, TA TB in fs7 fs8 and fs9 fs10, the face coordinates fa6 fa7 and fa0 fa1.
+    TFACE       ft3, ft4, ft5, fa0, fa1, fa2, ft2, ft0, s7, fs7, fs8, fa6, fa7
+    TFACE       ft9, ft10, ft11, fa3, fa4, fa5, ft8, ft6, s8, fs9, fs10, fa0, fa1
+    // The warp (EARTH_TEXTURE.md 4.2): iu = (int)(x (kw1 x^2 + kw0) + koff), 32nds of a texel.
+    flw         fa2, T_kw0(a0)
+    flw         fa3, T_kw1(a0)
+    flw         fa4, T_koff(a0)
+    fmul.s      ft3, fa6, fa6
+    fmul.s      ft4, fa7, fa7
+    fmul.s      ft9, fa0, fa0
+    fmul.s      ft10, fa1, fa1
+    fmadd.s     ft3, fa3, ft3, fa2
+    fmadd.s     ft4, fa3, ft4, fa2
+    fmadd.s     ft9, fa3, ft9, fa2
+    fmadd.s     ft10, fa3, ft10, fa2
+    fmadd.s     ft3, fa6, ft3, fa4
+    fmadd.s     ft4, fa7, ft4, fa4
+    fmadd.s     ft9, fa0, ft9, fa4
+    fmadd.s     ft10, fa1, ft10, fa4
+    fcvt.w.s    a5, ft3, rtz                // iu
+    fcvt.w.s    a6, ft4, rtz                // iv
+    fcvt.w.s    a7, ft9, rtz
+    fcvt.w.s    t6, ft10, rtz
+    // The glint before the land: rs = sqi sd + dsi; above the threshold rs^16 max(sd, 0) (out of
+    // line: near the Sun's reflection only), else 0.
+    andi        t1, s0, TEX_GLINT
+    beqz        t1, 3f
+    fmadd.s     fa0, fs5, ft0, fs3
+    fmadd.s     fa1, fs6, ft6, fs4
+    flw         fa2, T_glintMin(a0)
+    fmv.s       fs3, fs1
+    fmv.s       fs4, fs1
+    flt.s       t1, fa2, fa0
+    flt.s       t2, fa2, fa1
+    or          t3, t1, t2
+    bnez        t3, .Ltglint
+    j           .Ltgdone
+3:
+    fmv.s       fs3, fs1
+    fmv.s       fs4, fs1
+.Ltgdone:
+    // The terminator k1 = smooth(sd invTw + twO); the limb's k2 = smooth(sd s2 + o2).
+    flw         fa0, K_invTw(a0)
+    flw         fa1, K_twO(a0)
+    flw         fa4, K_s2(a0)
+    flw         fa5, K_o2(a0)
+    fmadd.s     ft2, ft0, fa0, fa1
+    fmadd.s     ft8, ft6, fa0, fa1
+    fmadd.s     ft4, ft0, fa4, fa5
+    fmadd.s     ft10, ft6, fa4, fa5
+    flw         fa2, K_mtwo(a0)
+    flw         fa3, K_three(a0)
+    fmax.s      ft2, ft2, fs1
+    fmax.s      ft8, ft8, fs1
+    fmax.s      ft4, ft4, fs1
+    fmax.s      ft10, ft10, fs1
+    fmin.s      ft2, ft2, fs0
+    fmin.s      ft8, ft8, fs0
+    fmin.s      ft4, ft4, fs0
+    fmin.s      ft10, ft10, fs0
+    fmadd.s     ft3, fa2, ft2, fa3          // 3 - 2t
+    fmadd.s     ft9, fa2, ft8, fa3
+    fmadd.s     ft5, fa2, ft4, fa3
+    fmadd.s     ft11, fa2, ft10, fa3
+    fmul.s      ft2, ft2, ft2               // t^2
+    fmul.s      ft8, ft8, ft8
+    fmul.s      ft4, ft4, ft4
+    fmul.s      ft10, ft10, ft10
+    flw         fa0, K_c02(a0)
+    flw         fa1, K_c08(a0)
+    fmul.s      ft2, ft2, ft3               // k1
+    fmul.s      ft8, ft8, ft9
+    fmul.s      ft4, ft4, ft5               // k2
+    fmul.s      ft10, ft10, ft11
+    // bright = 0.2 max(sd, 0) + 0.8
+    fmax.s      ft3, ft0, fs1
+    fmax.s      ft9, ft6, fs1
+    fmadd.s     ft3, fa0, ft3, fa1
+    fmadd.s     ft9, fa0, ft9, fa1
+    // The limb: e2 = edge^2, w = e2 edge / 2, lit = (0.78 k2 + 0.22) w,
+    // keep = (1 - 0.3 e2)(1 - w).
+    fmul.s      ft0, ft1, ft1               // e2
+    fmul.s      ft6, ft7, ft7
+    flw         fa0, K_half(a0)
+    flw         fa1, K_c078(a0)
+    flw         fa2, K_c022(a0)
+    fmul.s      ft1, ft0, ft1
+    fmul.s      ft7, ft6, ft7
+    fmadd.s     ft4, fa1, ft4, fa2
+    fmadd.s     ft10, fa1, ft10, fa2
+    flw         fa3, K_c03(a0)
+    fmul.s      ft1, ft1, fa0               // w
+    fmul.s      ft7, ft7, fa0
+    fnmsub.s    ft0, fa3, ft0, fs0          // 1 - 0.3 e2
+    fnmsub.s    ft6, fa3, ft6, fs0
+    fmul.s      ft4, ft4, ft1               // lit
+    fmul.s      ft10, ft10, ft7
+    fsub.s      ft1, fs0, ft1               // 1 - w
+    fsub.s      ft7, fs0, ft7
+    fmul.s      ft0, ft0, ft1               // keep
+    fmul.s      ft6, ft6, ft7
+    // --- Each ray's texels and colour.
+    TEXTAIL     a5, a6, s7, s3, ft2, ft3, ft4, ft0, fs7, fs8, fs3, 0
+    TEXTAIL     a7, t6, s8, s4, ft8, ft9, ft10, ft6, fs9, fs10, fs4, 2
+    bnez        ra, .Ltfix
+
+.Ltnext:
+    addi        a2, a2, 4
+    addi        a3, a3, 4
+    addi        a4, a4, 4
+    addi        a1, a1, -1
+    bnez        a1, .Ltpair
+
+    lw      ra, TS_RA(sp)
+    lw      s0, TS_S+0(sp)
+    lw      s1, TS_S+4(sp)
+    lw      s2, TS_S+8(sp)
+    lw      s3, TS_S+12(sp)
+    lw      s4, TS_S+16(sp)
+    lw      s5, TS_S+20(sp)
+    lw      s6, TS_S+24(sp)
+    lw      s7, TS_S+28(sp)
+    lw      s8, TS_S+32(sp)
+    lw      s9, TS_S+36(sp)
+    lw      s10, TS_S+40(sp)
+    lw      s11, TS_S+44(sp)
+    flw     fs0, TS_FS+0(sp)
+    flw     fs1, TS_FS+4(sp)
+    flw     fs2, TS_FS+8(sp)
+    flw     fs3, TS_FS+12(sp)
+    flw     fs4, TS_FS+16(sp)
+    flw     fs5, TS_FS+20(sp)
+    flw     fs6, TS_FS+24(sp)
+    flw     fs7, TS_FS+28(sp)
+    flw     fs8, TS_FS+32(sp)
+    flw     fs9, TS_FS+36(sp)
+    flw     fs10, TS_FS+40(sp)
+    flw     fs11, TS_FS+44(sp)
+    addi    sp, sp, TS_SIZE
+.Ltret:
+    ret
+
+    // --- Out of line.
+.Ltglint:
+    // rs^16 max(sd, 0) for the rays above the glint's threshold (t1, t2).
+    fmax.s      fa5, ft0, fs1
+    fmax.s      fa6, ft6, fs1
+    fmul.s      fa3, fa0, fa0
+    fmul.s      fa4, fa1, fa1
+    fmul.s      fa3, fa3, fa3
+    fmul.s      fa4, fa4, fa4
+    fmul.s      fa3, fa3, fa3
+    fmul.s      fa4, fa4, fa4
+    fmul.s      fa3, fa3, fa3
+    fmul.s      fa4, fa4, fa4
+    beqz        t1, 7f
+    fmul.s      fs3, fa3, fa5
+7:
+    beqz        t2, .Ltgdone
+    fmul.s      fs4, fa4, fa6
+    j           .Ltgdone
+
+.Ltfix:
+    // A mixed pair: the glow ray's output (ray ra - 1) over the Earth's copy.
+    addi        t0, ra, -1
+    slli        t0, t0, 1
+    lh          t2, TS_GLOW(sp)
+    add         t1, a2, t0
+    sh          t2, 0(t1)
+    lh          t2, TS_GLOW+2(sp)
+    add         t1, a3, t0
+    sh          t2, 0(t1)
+    lh          t2, TS_GLOW+4(sp)
+    add         t1, a4, t0
+    sh          t2, 0(t1)
+    li          ra, 0
+    j           .Ltnext
+
+.Ltnotboth:
+    or          t1, t0, t2
+    bnez        t1, .Ltmixed
+    GLOW        ft0, ft1, ft2, ft3, ft4, ft5, a5, a6, a7
+    GLOW        ft6, ft7, ft8, ft9, ft10, ft11, t3, t4, t5
+    sh          a5, 0(a2)
+    sh          t3, 2(a2)
+    sh          a6, 0(a3)
+    sh          t4, 2(a3)
+    sh          a7, 0(a4)
+    sh          t5, 2(a4)
+    j           .Ltnext
+
+.Ltmixed:
+    bnez        t0, .Ltmixed1
+    // Ray 0 off the Earth, ray 1 on it.
+    GLOW        ft0, ft1, ft2, ft3, ft4, ft5, t3, t4, t5
+    sh          t3, TS_GLOW(sp)
+    sh          t4, TS_GLOW+2(sp)
+    sh          t5, TS_GLOW+4(sp)
+    fmv.s       ft0, ft6
+    fmv.s       ft1, ft7
+    fmv.s       ft2, ft8
+    fmv.s       ft3, ft9
+    fmv.s       ft4, ft10
+    fmv.s       ft5, ft11
+    fmv.s       fs3, fs4
+    fmv.s       fs5, fs6
+    li          ra, 1
+    j           .Ltearth
+.Ltmixed1:
+    // Ray 0 on, ray 1 off.
+    GLOW        ft6, ft7, ft8, ft9, ft10, ft11, t3, t4, t5
+    sh          t3, TS_GLOW(sp)
+    sh          t4, TS_GLOW+2(sp)
+    sh          t5, TS_GLOW+4(sp)
+    fmv.s       ft6, ft0
+    fmv.s       ft7, ft1
+    fmv.s       ft8, ft2
+    fmv.s       ft9, ft3
+    fmv.s       ft10, ft4
+    fmv.s       ft11, ft5
+    fmv.s       fs4, fs3
+    fmv.s       fs6, fs5
+    li          ra, 2
+    j           .Ltearth
+
+    .size   globe_shade_tex_fpu, .-globe_shade_tex_fpu
+
 
 // ---------------------------------------------------------------------------------------------
 // void globe_line_fpu(const LineSpan* l);

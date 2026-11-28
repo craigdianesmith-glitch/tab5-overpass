@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 
 // The shading's sums are spelt out operation by operation, with fused multiply-adds only where
 // fma_() says so: then the assembly twin (globe_kernels_fpu.S) can repeat them exactly, and
@@ -213,7 +214,245 @@ void shadeK(const ShadeK& K, float fi0, int n, int16_t* outR, int16_t* outG, int
 }
 }  // namespace
 
+// --- Shading with the Earth texture (docs/EARTH_TEXTURE.md 4-6) ----------------------------------
+// ShadeK, then what the texture adds, as globe_kernels_fpu.S's globe_shade_tex_fpu reads it (the
+// T_ offsets there; checked below). Colours are RGB565 steps * 64 as above; the texture's own
+// colour comes out of the fetch in 32nds of a step, and its land fraction in 32nds.
+struct ShadeTexK {
+    ShadeK k;                       // 0
+    const uint8_t* face[6];         // 87: each face's first stored texel at the frame's level
+    int32_t rowBytes;               // 93
+    const float* relief;            // 94: 256 x (alpha, beta, land, 0)
+    int32_t flags;                  // 95: kTexRelief | kTexLights | kTexGlint
+    float kw0, kw1, koff;           // 96: the warp and the texel centres, in 32nds of a texel
+    float gs, darkest, two, c32;    // 99: relief gain / 32, its floor, 2, 1/32
+    float dN32[3], nm[3];           // 103: night land - ocean per 32nd of land; night share * 2
+    float lc[3], lcm[3];            // 109: the lights' colour, and times full scale
+    float qs, gain, glintMin, gFs;  // 115: 1 / (255 * 32), the lights' gain, the glint's threshold, F.sun
+    float gc[3];                    // 119: the glint's colour times full scale
+    float gAs, gRs;                 // 122: A.sun, R.sun (d.sun = A.sun + R.sun u - F.sun u^2)
+};
+static_assert(sizeof(void*) != 4 ||
+                  (offsetof(ShadeTexK, face) == 87 * 4 && offsetof(ShadeTexK, rowBytes) == 93 * 4 &&
+                   offsetof(ShadeTexK, flags) == 95 * 4 && offsetof(ShadeTexK, kw0) == 96 * 4 &&
+                   offsetof(ShadeTexK, gs) == 99 * 4 && offsetof(ShadeTexK, dN32) == 103 * 4 &&
+                   offsetof(ShadeTexK, lc) == 109 * 4 && offsetof(ShadeTexK, qs) == 115 * 4 &&
+                   offsetof(ShadeTexK, gc) == 119 * 4 && offsetof(ShadeTexK, gAs) == 122 * 4 &&
+                   sizeof(ShadeTexK) == 124 * 4),
+              "ShadeTexK as globe_kernels_fpu.S reads it");
+
+namespace {
+void makeTexK(const ShadeParams& p, float u0, float du, ShadeTexK& T) {
+    makeK(p, u0, du, T.k);
+    const TexParams& x = p.tex;
+    for (int f = 0; f < 6; ++f) T.face[f] = x.level + (size_t)f * x.faceBytes;
+    T.rowBytes = x.rowBytes;
+    T.relief = x.relief;
+    T.flags = (int32_t)x.flags;
+    // iu = (int)(x (kw0 + kw1 x^2) + koff): s (N/2) + N/2 + 0.5 texels, in 32nds.
+    const float h = 16.0f * (float)x.n;
+    T.kw0 = h * x.warpC0, T.kw1 = h * x.warpC1, T.koff = h + 16.0f;
+    T.gs = x.reliefGain * (1.0f / 32), T.darkest = x.darkest, T.two = 2.0f, T.c32 = 1.0f / 32;
+    const float full[3] = {31.0f * 64, 63.0f * 64, 31.0f * 64};
+    const float nm[3] = {x.nightMul.r, x.nightMul.g, x.nightMul.b};
+    const float lc[3] = {x.lightColour.r, x.lightColour.g, x.lightColour.b};
+    const float gc[3] = {x.glintColour.r, x.glintColour.g, x.glintColour.b};
+    for (int c = 0; c < 3; ++c) {
+        T.dN32[c] = T.k.dN[c] * (1.0f / 32);
+        T.nm[c] = nm[c] * 2.0f;  // the colour's 32nds of a step to 64ths
+        T.lc[c] = lc[c], T.lcm[c] = lc[c] * full[c];
+        T.gc[c] = gc[c] * full[c];
+    }
+    T.qs = 1.0f / (255.0f * 32.0f), T.gain = x.lightGain, T.glintMin = x.glintMin;
+    // The ray's d.sun, for the glint, from the row's: d = A + R u - F u^2.
+    T.gAs = fma_(p.A.z, p.sun.z, fma_(p.A.y, p.sun.y, p.A.x * p.sun.x));
+    T.gRs = fma_(p.right2.z, p.sun.z, fma_(p.right2.y, p.sun.y, p.right2.x * p.sun.x));
+    T.gFs = fma_(p.fwd.z, p.sun.z, fma_(p.fwd.y, p.sun.y, p.fwd.x * p.sun.x));
+}
+
+inline uint32_t rd16(const uint8_t* q) { return (uint32_t)q[0] | ((uint32_t)q[1] << 8); }
+// An RGB565 colour spread for a blend of all three channels at once: G at bit 21, R at 11, B at 0.
+inline uint32_t spread565(uint32_t c) { return (c | (c << 16)) & 0x07E0F81Fu; }
+
+// The C: shadeK with the texture's surface (EARTH_TEXTURE.md 6). The geometry, the terminator, the
+// limb and the glow are shadeK's, operation for operation.
+void shadeTexK(const ShadeTexK& T, float fi0, int n, int16_t* outR, int16_t* outG, int16_t* outB) {
+    const ShadeK& K = T.k;
+    float fi = fi0;
+    for (int i = 0; i < n; ++i, fi += 1.0f) {
+        const float u = fma_(K.du, fi, K.u0), u2 = u * u;
+        const float e = fma_(-u2, K.eF, fma_(u, K.eR, K.eA));  // E.d
+        const float len = u2 + K.lv;                             // |d|
+        const float dd = len * len;
+        const float D1 = fma_(e, e, -(K.K1 * dd));
+        const float inv = K.one / dd;
+        float d[3];
+        for (int c = 0; c < 3; ++c) d[c] = fma_(-K.F[c], u2, fma_(K.R[c], u, K.A[c]));
+        float col[3];
+        if (D1 >= 0 && e < 0) {
+            const float sq = std::sqrt(D1);
+            const float tn = (e + sq) * inv;
+            const Vec3f P = {fma_(-d[0], tn, K.E[0]), fma_(-d[1], tn, K.E[1]), fma_(-d[2], tn, K.E[2])};
+            const float sd = fma_(P.z, K.sun[2], fma_(P.y, K.sun[1], P.x * K.sun[0]));
+            const float k = smooth(sd, K.invTw, K.twO, K);  // night 0 .. day 1
+            const float sdp = std::fmax(sd, 0.0f);
+            const float bright = fma_(K.c02, sdp, K.c08);
+            const float edge = fma_(-D1, inv, K.one);
+            const float e2 = edge * edge, w = (e2 * edge) * K.half;
+            const float lit = fma_(K.c078, smooth(sd, K.s2, K.o2, K), K.c022) * w;
+            const float keep = fma_(-K.c03, e2, K.one) * (K.one - w);
+            const bool foot = fma_(P.z, K.sat[2], fma_(P.y, K.sat[1], P.x * K.sat[0])) > K.cosFoot;
+            // The Sun's glint: the ray mirrored in the surface, its cosine to the Sun
+            // (d.sun + 2 sqrt(D1) sd) / |d| (-(d.n) |d| = sqrt(D1)), to the 16th, by the Sun's height.
+            float gpre = 0;
+            if (T.flags & kTexGlint) {
+                const float ilen = len * inv;  // 1 / |d|
+                const float dsi = fma_(-T.gFs, u2, fma_(T.gRs, u, T.gAs)) * ilen;
+                const float sqi = (sq + sq) * ilen;
+                const float rs = fma_(sqi, sd, dsi);
+                if (rs > T.glintMin) {
+                    float g = rs * rs;
+                    g = g * g, g = g * g, g = g * g;
+                    gpre = g * sdp;
+                }
+            }
+            // The face, the position on it, and the Sun's slope term's axes (EARTH_TEXTURE.md 4.1, 6).
+            const float ax = std::fabs(P.x), ay = std::fabs(P.y), az = std::fabs(P.z);
+            const float r = K.one / std::fmax(std::fmax(ax, ay), az);
+            int f;
+            float a, b, Sa, Sb;
+            if (ax >= ay && ax >= az) {
+                f = P.x >= 0 ? 0 : 1, a = P.y, b = P.z, Sa = K.sun[1], Sb = K.sun[2];
+            } else if (ay >= az) {
+                f = P.y >= 0 ? 2 : 3, a = P.x, b = P.z, Sa = K.sun[0], Sb = K.sun[2];
+            } else {
+                f = P.z >= 0 ? 4 : 5, a = P.x, b = P.y, Sa = K.sun[0], Sb = K.sun[1];
+            }
+            const float TA = fma_(-a, sd, Sa), TB = fma_(-b, sd, Sb);
+            const float xa = a * r, xb = b * r;
+            const int iu = (int)fma_(xa, fma_(T.kw1, xa * xa, T.kw0), T.koff);
+            const int iv = (int)fma_(xb, fma_(T.kw1, xb * xb, T.kw0), T.koff);
+            // The four texels: (i0, j0) and the next along each axis, 5 bits of fraction.
+            const int fu = iu & 31, fv = iv & 31;
+            const uint8_t* t0 = T.face[f] + (iv >> 5) * T.rowBytes + 4 * (iu >> 5);
+            const uint8_t* t1 = t0 + T.rowBytes;
+            const int w11 = (fu * fv) >> 5, w01 = fu - w11, w10 = fv - w11, w00 = 32 - fu - fv + w11;
+            const uint32_t s = spread565(rd16(t0)) * (uint32_t)w00 + spread565(rd16(t0 + 4)) * (uint32_t)w01 +
+                               spread565(rd16(t1)) * (uint32_t)w10 + spread565(rd16(t1 + 4)) * (uint32_t)w11;
+            const float C[3] = {(float)(int)((s >> 11) & 1023), (float)(int)(s >> 21), (float)(int)(s & 1023)};
+            const int c00 = t0[2], c01 = t0[6], c10 = t1[2], c11 = t1[6];
+            const bool allWater = (c00 & c01 & c10 & c11) == 255;
+            const bool day = k >= K.one, night = !(k > 0.0f);
+            const bool glint = gpre > 0.0f && !night;
+            float br = bright, L = 0;
+            if (!allWater && (((T.flags & kTexRelief) && !night) || !day || glint)) {
+                const float W00 = (float)w00, W01 = (float)w01, W10 = (float)w10, W11 = (float)w11;
+                const float *e00 = T.relief + 4 * c00, *e01 = T.relief + 4 * c01, *e10 = T.relief + 4 * c10,
+                            *e11 = T.relief + 4 * c11;
+                if ((T.flags & kTexRelief) && !night) {
+                    const float al = fma_(W11, e11[0], fma_(W10, e10[0], fma_(W01, e01[0], W00 * e00[0])));
+                    const float be = fma_(W11, e11[1], fma_(W10, e10[1], fma_(W01, e01[1], W00 * e00[1])));
+                    const float rel = fma_(be, TB, al * TA);  // 32 (sun . t)
+                    br = std::fmax(fma_(-rel, T.gs, bright), T.darkest);
+                }
+                if (!day || glint) L = fma_(W11, e11[2], fma_(W10, e10[2], fma_(W01, e01[2], W00 * e00[2])));
+            }
+            const float br2 = br * T.two;
+            for (int c = 0; c < 3; ++c) {
+                if (day) {
+                    col[c] = C[c] * br2;
+                } else {
+                    const float nc = fma_(C[c], T.nm[c], fma_(T.dN32[c], L, K.nO[c]));
+                    col[c] = night ? nc : fma_(fma_(C[c], br2, -nc), k, nc);
+                }
+            }
+            if (glint) {
+                const float g = (gpre * fma_(-L, T.c32, K.one)) * k;
+                for (int c = 0; c < 3; ++c) col[c] = fma_(T.gc[c], g, col[c]);
+            }
+            if ((T.flags & kTexLights) && !day) {
+                const int q = t0[3] * w00 + t0[7] * w01 + t1[3] * w10 + t1[7] * w11;
+                if (q != 0) {
+                    const float ql = (float)q * T.qs;
+                    const float lg = (ql * ql) * fma_(-T.gain, k, T.gain);
+                    // Screen: col + l (full - col), so that bright towns roll off and never clip.
+                    for (int c = 0; c < 3; ++c) col[c] = fma_(lg, fma_(-T.lc[c], col[c], T.lcm[c]), col[c]);
+                }
+            }
+            for (int c = 0; c < 3; ++c) {
+                float v = fma_(K.atm[c], lit, col[c] * keep);
+                if (foot) v = fma_(v, K.c107, K.foot[c]);
+                col[c] = v;
+            }
+        } else {
+            col[0] = K.space[0], col[1] = K.space[1], col[2] = K.space[2];
+            if (e < 0) {
+                const float gl0 = fma_(D1 * inv, K.invGlow, K.one);
+                if (gl0 > 0) {
+                    const float gl = std::fmin(gl0, K.one);
+                    const float G = (K.c075 * gl) * (gl * gl);
+                    const float s = e * inv;
+                    const Vec3f Pc = {fma_(-d[0], s, K.E[0]), fma_(-d[1], s, K.E[1]), fma_(-d[2], s, K.E[2])};
+                    const float sd = fma_(Pc.z, K.sun[2], fma_(Pc.y, K.sun[1], Pc.x * K.sun[0]));
+                    const float lit = fma_(K.c082, smooth(sd, K.s2, K.o2, K), K.c018) * G;
+                    const float keep = K.one - G;
+                    for (int c = 0; c < 3; ++c) col[c] = fma_(K.atm[c], lit, K.space[c] * keep);
+                }
+            }
+        }
+        outR[i] = out16(col[0], K.maxRB);
+        outG[i] = out16(col[1], K.maxG);
+        outB[i] = out16(col[2], K.maxRB);
+    }
+}
+}  // namespace
+
+bool texLevel(const uint8_t* file, int level, TexParams& tp, float* texel0, int* levelsOut) {
+    if (!file || level < 0 || level > 1) return false;
+    uint32_t magic, total;
+    uint16_t version, headerBytes;
+    std::memcpy(&magic, file, 4);
+    std::memcpy(&version, file + 4, 2);
+    std::memcpy(&headerBytes, file + 6, 2);
+    std::memcpy(&total, file + 28, 4);
+    const int texelBytes = file[8], levels = file[9];
+    // The relief table at 128 and the lights' at 4224 inside the header; 16-byte aligned where the
+    // file is.
+    if (magic != 0x4550564fu || version != 1 || texelBytes != 4 || levels < 1 || headerBytes < 5248 ||
+        ((uintptr_t)file & 3) != 0 || level >= levels)
+        return false;
+    auto levelAt = [&](int l, uint16_t& n, uint32_t& faceBytes, uint32_t& offset) {
+        uint16_t stride;
+        std::memcpy(&n, file + 32 + 16 * l, 2);
+        std::memcpy(&stride, file + 34 + 16 * l, 2);
+        std::memcpy(&faceBytes, file + 36 + 16 * l, 4);
+        std::memcpy(&offset, file + 40 + 16 * l, 4);
+        return n >= 2 && stride == n + 2 && faceBytes == 4u * stride * stride && offset >= headerBytes &&
+               (offset & 3) == 0 && offset + 6ull * faceBytes <= total;
+    };
+    uint16_t n0, n;
+    uint32_t fb0, off0, faceBytes, offset;
+    if (!levelAt(0, n0, fb0, off0) || !levelAt(level, n, faceBytes, offset)) return false;
+    std::memcpy(&tp.warpC0, file + 12, 4);
+    std::memcpy(&tp.warpC1, file + 16, 4);
+    tp.level = file + offset;
+    tp.n = n;
+    tp.faceBytes = (int32_t)faceBytes;
+    tp.rowBytes = 4 * (n + 2);
+    tp.relief = reinterpret_cast<const float*>(file + 128);
+    // Level 0's texel at a face's centre (the warp makes it about 1.06 times the plain cube's).
+    if (texel0) *texel0 = 0.5f * 3.14159265f / n0 * 1.06f;
+    if (levelsOut) *levelsOut = levels;
+    return true;
+}
+
 void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b) {
+    if (p.tex.level) {
+        ShadeTexK T;
+        makeTexK(p, u0, du, T);
+        shadeTexK(T, 0.0f, n, r, g, b);
+        return;
+    }
     ShadeK K;
     makeK(p, u0, du, K);
     shadeK(K, 0.0f, n, r, g, b);
@@ -331,6 +570,7 @@ struct GlobeRows4K {
 void globe_rows4_pie(const GlobeRows4K* k);
 // globe_kernels_fpu.S
 void globe_shade_fpu(const globe::kernels::ShadeK* K, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0);
+void globe_shade_tex_fpu(const globe::kernels::ShadeTexK* T, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0);
 void globe_line_fpu(const globe::kernels::LineSpan* l);
 }
 namespace globe {
@@ -341,6 +581,22 @@ namespace kernels {
 // colour depends on its own index only, so this is the C's span exactly.
 void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b) {
     if (n <= 0) return;
+    if (p.tex.level) {
+        ShadeTexK T;
+        makeTexK(p, u0, du, T);
+        if (!usePie) {
+            shadeTexK(T, 0.0f, n, r, g, b);
+            return;
+        }
+        if (n >= 2) globe_shade_tex_fpu(&T, n >> 1, r, g, b, 0.0f);
+        if (n & 1) {
+            int16_t tr[2], tg[2], tb[2];
+            const int j = n >= 2 ? 1 : 0;
+            globe_shade_tex_fpu(&T, 1, tr, tg, tb, (float)(n - 1 - j));
+            r[n - 1] = tr[j], g[n - 1] = tg[j], b[n - 1] = tb[j];
+        }
+        return;
+    }
     ShadeK K;
     makeK(p, u0, du, K);
     if (!usePie) {

@@ -24,10 +24,37 @@ struct Steps {
     float r, g, b;
 };
 
+// The Earth texture as the shading reads it (docs/EARTH_TEXTURE.md): one level of earth.bin,
+// set up once a frame by globe.cpp from Style::earth. level null: the flat colours.
+enum : uint32_t { kTexRelief = 1, kTexLights = 2, kTexGlint = 4 };
+struct TexParams {
+    const uint8_t* level = nullptr;  // the level's face 0, its first stored texel (the border's corner)
+    int32_t faceBytes = 0;           // between faces
+    int32_t rowBytes = 0;            // between stored rows: 4 (N + 2)
+    int32_t n = 0;                   // texels along a face's edge (N)
+    float warpC0 = 1.2f, warpC1 = -0.2f;
+    const float* relief = nullptr;   // the relief table: 256 x (alpha, beta, land, 0)
+    uint32_t flags = 0;              // kTexRelief | kTexLights | kTexGlint
+    float reliefGain = 1.0f;         // G (EARTH_TEXTURE.md 6)
+    float darkest = 0.25f;           // the relief's floor on the brightness
+    Steps nightMul;                  // the day colour's share at night, per channel
+    Steps lightColour;               // the lights' colour, 0..1 (times the gain below)
+    float lightGain = 0.9f;
+    Steps glintColour;               // the glint's colour, 0..1
+    float glintMin = 0.6f;           // the reflected ray's cosine to the Sun below which no glint
+};
+
+// Level `level` (0 or 1) of earth.bin (the whole file, header first) into tp's place fields (level,
+// faceBytes, rowBytes, n, the warp, relief); the look's fields are left as they are. False for a
+// file this code doesn't read or a level it hasn't. texel0: level 0's texel at a face's centre, in
+// Earth radii; levels: how many the file has.
+bool texLevel(const uint8_t* file, int level, TexParams& tp, float* texel0 = nullptr, int* levels = nullptr);
+
 // What shading a ray needs. Frame constants first, then the current grid row's. The ray at
 // u (= (x - cx) / 2F) on the row is d = A + right2 u - fwd u^2 (stereographic, unnormalised,
 // |d| = 1 + u^2 + v^2), from the eye E; the Earth is the unit sphere.
 struct ShadeParams {
+    TexParams tex;     // the Earth texture, or none (tex.level null)
     Vec3f E, right2, fwd, sun, satDir;
     float K1;          // |E|^2 - 1
     float invGlow;     // 1 / (glow radius^2 - 1)
@@ -46,7 +73,9 @@ struct ShadeParams {
 // * 64, clamped to 31 * 64 and 63 * 64. The sums are written out operation by operation in
 // globe_kernels.cpp (fused multiply-adds where it says fma, and nowhere else: the file is built
 // with fp-contract off), so that the P4's assembly twin (globe_kernels_fpu.S) can repeat them
-// exactly; the host's results are the same bits too.
+// exactly; the host's results are the same bits too. With p.tex.level set, the surface is the
+// Earth texture's (its bilinear colour, relief lit by the Sun, lights at night, the Sun's glint);
+// without, the flat colours by the land mask, as before the texture.
 void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b);
 
 // out[i] = (top[i] << 8) + (bot[i] - top[i]) * fy, i in [0, n); fy 0..256. Grid colours
@@ -96,8 +125,8 @@ void lineSpan(const LineSpan& l);
 
 // The C versions of the six above, always: on the P4 with -DGLOBE_PIE the six above are
 // assembly - lerpColumns, expandRow565, fill565 and blockRow4 in PIE (globe_kernels_pie.S)
-// wherever the alignment allows, shadeSpan and lineSpan in scalar floating point
-// (globe_kernels_fpu.S) - and these are the reference it is checked against
+// wherever the alignment allows, shadeSpan (flat or textured) and lineSpan in scalar floating
+// point (globe_kernels_fpu.S) - and these are the reference it is checked against
 // (tools/globe_pie_check); elsewhere the six above are these.
 void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b);
 void lerpColumnsC(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out);

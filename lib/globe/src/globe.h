@@ -112,6 +112,24 @@ struct Style {
     uint32_t home = 0xffffff, homeDot = 0x27ae60;
     uint32_t subPoint = 0xf39c12;
     uint32_t satellite = 0xffffff;
+
+    // The Earth texture (docs/EARTH_TEXTURE.md): the whole of earth.bin where it can be read (the
+    // mapped flash partition, or a copy), header first. nullptr, or a header this code doesn't
+    // read: the flat colours above (oceanDay ... landNight, land), as before the texture. With it,
+    // the surface's colour, relief and lights are the texture's, the rest (terminator, limb, glow,
+    // footprint, lines) as without.
+    const uint8_t* earth = nullptr;
+    bool earthRelief = true;   // the ground's slopes lit by the Sun (by day; costs the most)
+    bool earthLights = true;   // the towns' lights on the night side
+    bool earthGlint = true;    // the Sun's reflection on water
+    float reliefGain = 1.0f;   // the slopes' strength
+    // The texture's coarser level once the rays are this many level-0 texels apart (or more) at
+    // the ground nearest the eye: past one texel, level 0 only costs cache misses.
+    float earthLevelTexels = 1.0f;
+    // With the texture, the coastlines and the graticule fade by day to this share of their alpha
+    // (the 1:110m lines are crude over the imagery), across the terminator as the day colours come
+    // in; at night they stay. 1: no fade.
+    float coastDayAlpha = 0.2f, gridDayAlpha = 0.5f;
 };
 
 // --- The camera ------------------------------------------------------------------------
@@ -189,6 +207,7 @@ struct RenderInfo {
     Marker home, subPoint, satellite;  // where the device can put labels
     float focalPx = 0, discRadiusPx = 0;
     int blockSize = 1;                 // the Earth's ray spacing this frame
+    int earthLevel = -1;               // the texture's level drawn (-1: the flat colours)
     uint32_t usEarth = 0, usStars = 0, usLines = 0, usTotal = 0;
     uint32_t earthSamples = 0, segments = 0;
 };

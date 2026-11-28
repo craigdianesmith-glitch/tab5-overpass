@@ -401,6 +401,34 @@ ScreenCircle sphereOutline(const Camera& cam, float rho) {
     return c;
 }
 
+// --- The Earth texture (docs/EARTH_TEXTURE.md) -----------------------------------------------
+// The level of earth.bin a frame is drawn from (the coarser once the rays are more than
+// Style::earthLevelTexels level-0 texels apart on the ground nearest the eye: spacing, in Earth
+// radii), and the shading's look. False (the flat colours) without a file, or for one this code
+// doesn't read.
+bool earthLevel(const uint8_t* file, float spacing, const Style& st, kernels::TexParams& tp, int& level) {
+    float texel0 = 0;
+    int levels = 0;
+    if (!kernels::texLevel(file, 0, tp, &texel0, &levels)) return false;
+    level = levels >= 2 && spacing > st.earthLevelTexels * texel0 ? 1 : 0;
+    if (level && !kernels::texLevel(file, 1, tp)) return false;
+    tp.flags = (st.earthRelief ? kernels::kTexRelief : 0u) | (st.earthLights ? kernels::kTexLights : 0u) |
+               (st.earthGlint ? kernels::kTexGlint : 0u);
+    tp.reliefGain = st.reliefGain;
+    // The look (tools/preview_earth.py's): the day colour's trace at night, sodium-warm lights,
+    // the glint a little warm.
+    tp.darkest = 0.25f;
+    tp.nightMul = {0.06f, 0.07f, 0.09f};
+    tp.lightColour = {1.00f, 0.82f, 0.55f};
+    tp.lightGain = 0.9f;
+    tp.glintColour = {0.42f, 0.40f, 0.35f};
+    tp.glintMin = 0.6f;
+    return true;
+}
+
+// The rays' spacing on the ground nearest the eye (Earth radii) for rays S pixels apart.
+float raySpacing(const Camera& cam, int S) { return (length(cam.eye) - 1.0f) * (float)S / cam.focal; }
+
 // --- Space and the shaded Earth -----------------------------------------------------------
 static_assert(EarthScratch::kWork4 == kernels::kWork4, "EarthScratch::work4 holds blockRow4's work");
 // The frame's shading constants, and each row's (kernels::ShadeParams), with the glow's
@@ -619,6 +647,8 @@ void drawSpaceAndEarth(const Scene& s, const Camera& cam, const Style& st, const
             for (int y = std::max(0, rowBegin); y < std::min(cv.h, rowEnd); ++y) mem->clean[y] = 0;
     }
     const int S = blockSize(cam, st);
+    int level;
+    if (!earthLevel(st.earth, raySpacing(cam, S), st, ep.p.tex, level)) ep.p.tex.level = nullptr;
     if (st.blend && (S == 2 || S == 4) && cv.w / S + 2 <= EarthScratch::kCols) {
         static EarthScratch shared;
         earthGrid(ep, cv, bg, clean, S, rowBegin, rowEnd, scratch ? *scratch : shared, samples);
@@ -684,8 +714,20 @@ struct SphereLiner {
     uint16_t color;
     float alpha, width;
     uint32_t* segments;
+    // Faded by day (the Earth texture's lines): over the terminator's band, as the shading's day
+    // colours come in, the alpha goes to dayShare of itself. sun null: no fade.
+    const Vec3f* sun = nullptr;
+    float dayShare = 1, invTw = 0;
 
     float height(Vec3f p) const { return dot(p, cam.eye) - 1.0f; }  // > 0: faces the eye
+
+    // The alpha of the piece from p to q: the shading's terminator (smooth(sd / 2 tw + 1/2)) at its
+    // middle.
+    float alphaOf(Vec3f p, Vec3f q) const {
+        if (!sun) return alpha;
+        const float t = clamp01(0.5f * dot(p + q, *sun) * invTw + 0.5f);
+        return alpha * (1.0f - t * t * (3.0f - 2.0f * t) * (1.0f - dayShare));
+    }
 
     // Projected and drawn, halved on the sphere while it is long on the screen (the lens
     // bends straight lines, most of all close to the eye).
@@ -700,7 +742,7 @@ struct SphereLiner {
                 return;
             }
         }
-        em.line(xp, yp, xq, yq, color, alpha, width);
+        em.line(xp, yp, xq, yq, color, alphaOf(p, q), width);
         ++*segments;
     }
 
@@ -1098,6 +1140,11 @@ void overlayInto(const Scene& s, const View& view, const Frame& f, Emitter& em, 
     out.focalPx = cam.focal;
     out.discRadiusPx = discRadiusPx(cam);
     out.blockSize = blockSize(cam, st);
+    kernels::TexParams tex;
+    int level = -1;
+    const bool textured = earthLevel(st.earth, raySpacing(cam, out.blockSize), st, tex, level);
+    out.earthLevel = textured ? level : -1;
+    const float invTw = 0.5f / std::max(std::sin(st.terminatorDeg * kDeg), 1e-4f);
     if (st.stars) drawStars(s, cam, st, em);
     const uint32_t t3 = nowUs();
     out.usStars = t3 - t0;
@@ -1106,6 +1153,7 @@ void overlayInto(const Scene& s, const View& view, const Frame& f, Emitter& em, 
     if (st.graticule) {
         const Graticule& g = graticule();
         SphereLiner L{cam, em, to565(st.grid), st.gridAlpha, 1.0f, &segs};
+        if (textured && st.gridDayAlpha < 1) L.sun = &s.sun, L.dayShare = st.gridDayAlpha, L.invTw = invTw;
         for (auto& m : g.meridians)
             for (int i = 1; i < Graticule::kMeridianPts; ++i) L.piece(m[i - 1], m[i]);
         for (auto& p : g.parallels)
@@ -1114,6 +1162,7 @@ void overlayInto(const Scene& s, const View& view, const Frame& f, Emitter& em, 
 
     {
         SphereLiner L{cam, em, to565(st.coast), st.coastAlpha, 1.1f, &segs};
+        if (textured && st.coastDayAlpha < 1) L.sun = &s.sun, L.dayShare = st.coastDayAlpha, L.invTw = invTw;
         constexpr float q = 1.0f / 32767.0f;
         for (int l = 0; l < kCoastLineCount; ++l) {
             const int a = kCoastLineStart[l], b = kCoastLineStart[l + 1];

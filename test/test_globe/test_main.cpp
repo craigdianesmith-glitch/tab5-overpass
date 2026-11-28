@@ -3,7 +3,9 @@
 // The camera's geometry (where the sub-point, the limb and the far side land, which way a
 // pan moves things, east not mirrored), the footprint, the scene built from lib/astro for an
 // invented orbit, the land mask, the pixel blend, the shading's bits against the P4's, a
-// line's pixels, and whole renders in both view modes.
+// line's pixels, and whole renders in both view modes; with the Earth texture (a small synthetic
+// one, synth_earth.h): its bits against the P4's, its level, its switches, the flat look when the
+// file can't be read.
 #include <unity.h>
 
 #include <algorithm>
@@ -18,6 +20,7 @@
 #include "globe_scene.h"
 #include "satellite.h"
 #include "shade_kat.h"
+#include "synth_earth.h"
 
 using namespace globe;
 
@@ -573,6 +576,150 @@ static void page_memory_keeps_the_picture() {
     }
 }
 
+// --- The Earth texture ----------------------------------------------------------------------------
+static const std::vector<uint8_t>& synthEarth() {
+    static const std::vector<uint8_t> t = synth_earth::make(1);
+    return t;
+}
+
+// The textured shading's C gives the P4's bits on this host too: shade_kat.h's spans with
+// synth_earth.h's texture at both levels; tools/globe_pie_check (check kat) gives the same hash
+// with the P4's C and with its assembly (globe_shade_tex_fpu) under qemu.
+static void textured_shading_gives_the_p4s_bits() {
+    static shade_kat::Span sp[shade_kat::kSpans];
+    shade_kat::spans(sp);
+    uint32_t h = 2166136261u;
+    for (int level = 0; level < 2; ++level)
+        for (const shade_kat::Span& s : sp) {
+            kernels::ShadeParams p = s.p;
+            TEST_ASSERT_TRUE(kernels::texLevel(synthEarth().data(), level, p.tex));
+            shade_kat::texLook(p.tex);
+            int16_t r[400], g[400], b[400];
+            kernels::shadeSpan(p, s.u0, s.du, s.n, r, g, b);
+            h = shade_kat::hash(r, g, b, s.n, h);
+        }
+    TEST_ASSERT_EQUAL_HEX32(shade_kat::kExpectedTex, h);
+}
+
+// With the texture every pixel is written, in both views and every ray spacing, and two bands
+// draw the same frame as one; a file this code doesn't read (another magic, version, texel size,
+// a level past its end) draws the flat look exactly.
+static void texture_renders_and_falls_back_to_flat() {
+    const Scene s = sceneOver(48.0f, 8.0f, 420);
+    for (int mode = 0; mode < 2; ++mode) {
+        for (int step : {0, 1, 2, 3, 4}) {
+            View v;
+            v.mode = mode ? ViewMode::Chase : ViewMode::Satellite;
+            Style st;
+            st.shadeStep = step;
+            st.earth = synthEarth().data();
+            std::vector<uint16_t> a(W * H, 0xDEAD), b(W * H, 0xDEAD), flat(W * H);
+            Frame fa{a.data(), W, H, W, false}, fb{b.data(), W, H, W, false};
+            renderEarth(s, v, fa, 0, H, &st);
+            static EarthScratch s0, s1;
+            renderEarth(s, v, fb, 0, 360, &st, &s0);
+            renderEarth(s, v, fb, 360, H, &st, &s1);
+            TEST_ASSERT_EQUAL_MEMORY(a.data(), b.data(), a.size() * 2);
+            int unwritten = 0;
+            for (uint16_t p : a) unwritten += p == 0xDEAD;
+            TEST_ASSERT_EQUAL_INT(0, unwritten);
+            Style plain = st;
+            plain.earth = nullptr;
+            Frame ff{flat.data(), W, H, W, false};
+            renderEarth(s, v, ff, 0, H, &plain);
+            TEST_ASSERT_TRUE(memcmp(a.data(), flat.data(), a.size() * 2) != 0);  // the texture shows
+        }
+    }
+    View v;
+    Style plain, bad;
+    std::vector<uint16_t> a(W * H), b(W * H);
+    Frame fa{a.data(), W, H, W, false}, fb{b.data(), W, H, W, false};
+    render(s, v, fa, nullptr, &plain);
+    for (int k = 0; k < 5; ++k) {
+        std::vector<uint8_t> t = synthEarth();
+        if (k == 0) t[0] = 'X';                    // magic
+        if (k == 1) t[4] = 2;                      // version
+        if (k == 2) t[8] = 3;                      // bytes a texel
+        if (k == 3) t[28] = t[29] = 0;             // the total shorter than the levels
+        if (k == 4) t[32] = 7;                     // N against the stride
+        bad.earth = t.data();
+        RenderInfo info;
+        render(s, v, fb, &info, &bad);
+        TEST_ASSERT_EQUAL_MEMORY(a.data(), b.data(), a.size() * 2);
+        TEST_ASSERT_EQUAL_INT(-1, info.earthLevel);
+    }
+}
+
+// The level: 0 while the rays are less than Style::earthLevelTexels level-0 texels apart at the
+// ground nearest the eye, 1 beyond; RenderInfo says which (-1 without a texture). The synthetic
+// texture's texels are 330 km, so a tenth of one: the ISS's view 7 km, zoom 3 39 km.
+static void texture_level_by_ray_spacing() {
+    const Scene s = sceneOver(48.0f, 8.0f, 420);
+    std::vector<uint16_t> px(W * H);
+    Frame f{px.data(), W, H, W, false};
+    Style st;
+    st.earth = synthEarth().data();
+    st.earthLevelTexels = 0.1f;
+    View v;
+    RenderInfo info;
+    render(s, v, f, &info, &st);
+    TEST_ASSERT_EQUAL_INT(0, info.earthLevel);
+    v.zoom = 3;
+    render(s, v, f, &info, &st);
+    TEST_ASSERT_EQUAL_INT(1, info.earthLevel);
+    v.mode = ViewMode::Chase;
+    v.zoom = 1;
+    render(s, v, f, &info, &st);
+    TEST_ASSERT_EQUAL_INT(0, info.earthLevel);
+    st.earth = nullptr;
+    render(s, v, f, &info, &st);
+    TEST_ASSERT_EQUAL_INT(-1, info.earthLevel);
+}
+
+// The switches do what they say, where they say: the lights only on the night side, the relief
+// only on the day side, the coastlines' and graticule's fade by day only. The Sun over 0N 0E, the
+// eye far out over 0N 90E: day on the left, night on the right.
+static void texture_switches() {
+    Scene s = sceneOver(0, 90, 30000);
+    s.hasHome = false;
+    std::vector<uint16_t> on(W * H), off(W * H);
+    Frame fon{on.data(), W, H, W, false}, foff{off.data(), W, H, W, false};
+    const Camera c = makeCamera(s, View{}, W, H);
+    const int r = (int)discRadiusPx(c);
+    // Pixels that differ in the disc's left (day) and right (night) thirds.
+    auto differ = [&](int& day, int& night) {
+        day = night = 0;
+        for (int y = H / 2 - r / 2; y < H / 2 + r / 2; ++y)
+            for (int x = W / 2 - r; x < W / 2 + r; ++x) {
+                const bool d = on[(size_t)y * W + x] != off[(size_t)y * W + x];
+                if (x < W / 2 - r / 3) day += d;
+                if (x > W / 2 + r / 3) night += d;
+            }
+    };
+    Style st;
+    st.earth = synthEarth().data();
+    st.stars = st.graticule = false;
+    st.coastDayAlpha = 1;
+    int day, night;
+    Style a = st, b = st;
+    b.earthLights = false;
+    render(s, View{}, fon, nullptr, &a);
+    render(s, View{}, foff, nullptr, &b);
+    differ(day, night);
+    TEST_ASSERT_EQUAL_INT(0, day);
+    TEST_ASSERT_TRUE(night > 1000);
+    b = st, b.earthRelief = false;
+    render(s, View{}, foff, nullptr, &b);
+    differ(day, night);
+    TEST_ASSERT_TRUE(day > 1000);
+    TEST_ASSERT_EQUAL_INT(0, night);
+    b = st, b.coastDayAlpha = 0.2f;
+    render(s, View{}, foff, nullptr, &b);
+    differ(day, night);
+    TEST_ASSERT_TRUE(day > 100);
+    TEST_ASSERT_EQUAL_INT(0, night);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(subpoint_at_screen_centre);
@@ -595,5 +742,9 @@ int main(int, char**) {
     RUN_TEST(turned_frames_hold_the_same_picture);
     RUN_TEST(overlay_drawn_in_bands_is_the_same_picture);
     RUN_TEST(page_memory_keeps_the_picture);
+    RUN_TEST(textured_shading_gives_the_p4s_bits);
+    RUN_TEST(texture_renders_and_falls_back_to_flat);
+    RUN_TEST(texture_level_by_ray_spacing);
+    RUN_TEST(texture_switches);
     return UNITY_END();
 }

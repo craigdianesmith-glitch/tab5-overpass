@@ -3,7 +3,9 @@
 // ShadeParams
 // written as exact hex floats so that every compiler starts from the same bits. test_globe
 // shades them with the host's C and tools/globe_pie_check (check kat) with the P4's C and its
-// assembly under qemu: all three must give kExpected, the hash of the four spans' colours.
+// assembly under qemu: all three must give kExpected, the hash of the four spans' colours; and
+// with synth_earth.h's texture (seed 1) at level 0 then level 1, the look texLook() gives,
+// kExpectedTex.
 #pragma once
 
 #include <cstdint>
@@ -20,6 +22,15 @@ struct Span {
 
 constexpr int kSpans = 4;
 constexpr uint32_t kExpected = 0x91282c44;
+constexpr uint32_t kExpectedTex = 0x72a936dd;
+
+// globe.cpp's look for the textured shading, every switch on.
+inline void texLook(globe::kernels::TexParams& tp) {
+    tp.flags = globe::kernels::kTexRelief | globe::kernels::kTexLights | globe::kernels::kTexGlint;
+    tp.reliefGain = 1, tp.darkest = 0.25f;
+    tp.nightMul = {0.06f, 0.07f, 0.09f}, tp.lightColour = {1.0f, 0.82f, 0.55f}, tp.lightGain = 0.9f;
+    tp.glintColour = {0.42f, 0.40f, 0.35f}, tp.glintMin = 0.6f;
+}
 
 inline void spans(Span out[kSpans]) {
     {  // grid row 10 (y = 40): 41 rays

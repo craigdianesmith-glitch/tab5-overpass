@@ -1,13 +1,15 @@
 /*
  * tools/globe_prof's qemu plugin (written for Overpass): where a globe frame's instructions go,
  * and its PSRAM traffic, under qemu-riscv32 (linux-user):
- *   -plugin p4prof.so,on=ADDR,off=ADDR,lo=ADDR,hi=ADDR,out=FILE
+ *   -plugin p4prof.so,on=ADDR,off=ADDR,lo=ADDR,hi=ADDR[,tlo=ADDR,thi=ADDR],out=FILE
  * Counting runs between the execution of the TB at `on` and the one at `off` (two noinline
  * marker functions in the harness). Out:
  *   B pc ninsns execs           every translated block's executions while counting
  *   M pc acc l1miss l2miss wb   for each memory instruction touching [lo, hi): accesses,
  *                               L1 misses, L2 misses (line fills from PSRAM) and the dirty
  *                               L2 lines its accesses evicted (writebacks to PSRAM)
+ *   T pc acc l1miss l2miss      the same for each memory instruction touching [tlo, thi), the
+ *                               Earth texture (in the same caches; read only)
  *   E dirty                     dirty L2 lines left at the end (the flip's write-back)
  * Cache model (the Tab5's sdkconfig): L1 64 KB 2-way, L2 128 KB 8-way, 64-byte lines, LRU,
  * write-allocate, write-back; only [lo, hi) (what is in PSRAM on the device: the pages, the
@@ -23,7 +25,7 @@
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
-static uint64_t on_pc, off_pc, lo, hi;
+static uint64_t on_pc, off_pc, lo, hi, tlo, thi;
 static const char *out_path = "p4prof.out";
 static int counting;
 
@@ -35,6 +37,7 @@ typedef struct {
 typedef struct {
     uint64_t pc;
     uint64_t acc, l1m, l2m, wb;
+    uint64_t tacc, tl1m, tl2m;  /* the same for the texture's range */
 } MemPc;
 
 static GHashTable *blocks, *mems;
@@ -94,26 +97,28 @@ static void mark_dirty(Cache *c, uint64_t line) {
         }
 }
 
-static void touch(MemPc *m, uint64_t line, int store) {
+static void touch(MemPc *m, uint64_t line, int store, int tex) {
     int ed;
     uint64_t ev;
     if (cache_access(&L1, line, store, &ed, &ev)) return;
-    m->l1m++;
+    if (tex) m->tl1m++; else m->l1m++;
     if (ed) mark_dirty(&L2, ev); /* L1's dirty victim written into L2 (inclusive) */
     int ed2;
     uint64_t ev2;
-    if (!cache_access(&L2, line, 0, &ed2, &ev2)) m->l2m++;
+    if (!cache_access(&L2, line, 0, &ed2, &ev2)) { if (tex) m->tl2m++; else m->l2m++; }
     if (ed2) m->wb++;
 }
 
 static void mem_cb(unsigned int vcpu, qemu_plugin_meminfo_t info, uint64_t vaddr, void *ud) {
-    if (!counting || vaddr < lo || vaddr >= hi) return;
+    if (!counting) return;
+    const int tex = vaddr >= tlo && vaddr < thi;
+    if (!tex && (vaddr < lo || vaddr >= hi)) return;
     MemPc *m = ud;
     const int store = qemu_plugin_mem_is_store(info);
     const unsigned size = 1u << qemu_plugin_mem_size_shift(info);
-    m->acc++;
+    if (tex) m->tacc++; else m->acc++;
     const uint64_t a = vaddr >> 6, b = (vaddr + size - 1) >> 6;
-    for (uint64_t l = a; l <= b; ++l) touch(m, l, store);
+    for (uint64_t l = a; l <= b; ++l) touch(m, l, store, tex);
 }
 
 static void tb_exec(unsigned int vcpu, void *ud) {
@@ -164,6 +169,8 @@ static void dump_mem(gpointer k, gpointer v, gpointer f) {
     if (m->acc)
         fprintf(f, "M %" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", m->pc, m->acc, m->l1m, m->l2m,
                 m->wb);
+    if (m->tacc)
+        fprintf(f, "T %" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64 "\n", m->pc, m->tacc, m->tl1m, m->tl2m);
 }
 
 static void at_exit(void *p) {
@@ -187,6 +194,8 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         else if (!strcmp(argv[i], "off")) off_pc = strtoull(v, NULL, 0);
         else if (!strcmp(argv[i], "lo")) lo = strtoull(v, NULL, 0);
         else if (!strcmp(argv[i], "hi")) hi = strtoull(v, NULL, 0);
+        else if (!strcmp(argv[i], "tlo")) tlo = strtoull(v, NULL, 0);
+        else if (!strcmp(argv[i], "thi")) thi = strtoull(v, NULL, 0);
         else if (!strcmp(argv[i], "out")) out_path = strdup(v);
     }
     blocks = g_hash_table_new(g_int64_hash, g_int64_equal);
