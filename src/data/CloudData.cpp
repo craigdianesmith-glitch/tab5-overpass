@@ -143,7 +143,12 @@ const char *get(const String &url, size_t maxBody, Answer &a) {
                     BufferSink sink(a.body, cap);
                     const int wrote = http.writeToStream(&sink);
                     a.n = sink.size();
-                    if (wrote < 0 || (len > 0 && a.n != (size_t)len)) why = "the download broke off";
+                    if (wrote < 0 || (len > 0 && a.n != (size_t)len)) {
+                        // How far it got, for telling a slow link from a refused one.
+                        snprintf(g_why, sizeof g_why, "the download broke off (%u of %d bytes; %d)",
+                                 (unsigned)a.n, len, wrote);
+                        why = g_why;
+                    }
                 }
             }
         }
