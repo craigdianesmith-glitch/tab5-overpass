@@ -218,7 +218,7 @@ then col = col keep + atm lit, the footprint, the clamp: unchanged
 ```
 `a`, `b` here are n's own components on the face's axes (the values the fetch divided by m).
 (With the texture the limb is thinner than this, the flat colours' formula: 6.1.)
-`relief` is sun . t: positive where the ground rises away from the Sun (that slope is darker).
+`relief` is sun . t, t the uphill gradient: positive where the ground rises towards the Sun, i.e. a slope facing away from it (that slope is darker).
 It is zero with the Sun overhead and largest near the terminator, as on the real Earth, so the
 mountains stand out at dawn and dusk. The night keeps today's two night colours by the land
 fraction, so land stays a shade lighter than the sea at night, with a trace of the day colour

@@ -120,8 +120,9 @@ Measured: section 10.
 
 ### 4.2 Land and height
 - **Land or sea** for each pixel, from the globe's own land mask (lib/globe's landmask.inc, 256
-  a face): made once at boot into a 2048 x 1024 bit mask (256 KB, PSRAM; the 4096 image reads
-  it at half resolution).
+  a face): made once at boot into a 2048 x 1024 bit mask (256 KB, PSRAM). The 4096 image would
+  need a mask of its own size (512 KB): cloudiness() reads one bit per pixel (words = w / 32);
+  the device only takes 2048 today.
 - **Ground height**: a static 720 x 360 byte grid (0.5 degree, 25 m steps, sea 0; 259,200 bytes,
   a const array in the app) made from ETOPO 2022 (`clouds_fetch.py --etopo`, from
   gen_earth.py's cache; CC0, already credited).

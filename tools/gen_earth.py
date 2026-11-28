@@ -60,6 +60,8 @@ MAGIC = b"OVPE"
 VERSION = 1
 HEADER_BYTES = 8192
 LEVELS = ((512, 4), (128, 16))  # (texels per face edge, supersamples per texel edge)
+FAR_LIGHTS_GAIN = 0.9 * 3.0  # lib/globe's light gain on level 1 (globe.cpp, Style::farLightsGain)
+FAR_LIGHTS_CAP = int(np.floor(255.0 * np.sqrt(1.0 / FAR_LIGHTS_GAIN)))  # 155
 WARP_C0, WARP_C1 = 1.2, -0.2    # s = x (C0 + C1 x^2): near-equal-area faces (area max/min 1.6)
 WATER = 255                      # the relief code of a water texel (flat)
 RELIEF_A, RELIEF_P = 5.67, 0.75   # shown slope = A * true^P (EARTH_TEXTURE.md 5): 0.05 -> 0.6
@@ -507,6 +509,11 @@ def build_face(face, N, k, bm, etopo, night, chunk=32):
     c565 = to565(srgb, dither(face, N, rows, rows))
     rcode = relief_encode(alpha, beta, water, rows, rows)
     lcode = np.clip(np.round(255.0 * np.sqrt(np.clip(lights[S, S], 0.0, 1.0))), 0, 255).astype(np.uint32)
+    if N != LEVELS[0][0]:
+        # The far level's lights are drawn at FAR_LIGHTS_GAIN (lib/globe: 0.9 x Style::farLightsGain)
+        # so a lone town doesn't fade at the level switch; the "screen" blend only stays below full
+        # while gain x light <= 1, so the brightest metro areas are capped to keep rolling off.
+        lcode = np.minimum(lcode, FAR_LIGHTS_CAP)
     texels = c565 | (rcode << 16) | (lcode << 24)
     info = {"elev": elev[S, S], "depth": depth[S, S], "water": wat[S, S], "slope": true_m,
             "alpha": alpha, "beta": beta,

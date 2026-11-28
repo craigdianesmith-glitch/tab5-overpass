@@ -616,8 +616,13 @@ bool texLevel(const uint8_t* file, int level, TexParams& tp, float* texel0, int*
     uint16_t n0, n;
     uint32_t fb0, off0, faceBytes, offset;
     if (!levelAt(0, n0, fb0, off0) || !levelAt(level, n, faceBytes, offset)) return false;
-    std::memcpy(&tp.warpC0, file + 12, 4);
-    std::memcpy(&tp.warpC1, file + 16, 4);
+    float c0, c1;
+    std::memcpy(&c0, file + 12, 4);
+    std::memcpy(&c1, file + 16, 4);
+    // The warp must take a face's edge (x = 1) to its edge (C0 + C1 = 1), or the fetch's indices
+    // leave the 1-texel border: a damaged or foreign file is refused, not read past its end.
+    if (!std::isfinite(c0) || !std::isfinite(c1) || std::fabs(c0 + c1 - 1.0f) > 1e-4f) return false;
+    tp.warpC0 = c0, tp.warpC1 = c1;
     tp.level = file + offset;
     tp.n = n;
     tp.faceBytes = (int32_t)faceBytes;

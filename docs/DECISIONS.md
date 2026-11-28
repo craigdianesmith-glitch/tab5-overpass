@@ -832,3 +832,19 @@ is modelled and checked under qemu.
 - **Next, not tried:** the cloud's light by sd from a per-frame table (about -1.5 ms at dusk from
   outside); the per-pixel detail's arithmetic in PIE (no 32 x 32 vector multiply: (g - y) m split
   into 16-bit halves; the gather stays scalar); 1024 a face (CLOUDS.md 4.5).
+
+## 28 Nov 2026: two independent reviews of e594a24^..0833021
+
+Device side (page mode, bands, PageMemory, EarthData, CloudData) and maths side (lib/globe,
+lib/clouds, gen_earth.py, the specs), each by a reviewer that hadn't seen the work. Neither
+found a crash, memory corruption, out-of-bounds write or race; the maths review ran ~3,500
+random frames under ASan/UBSan with bounds asserts on every texel fetch, qemu C-vs-assembly
+on new seeds, and 60,000 mutated PNGs. Fixed (eb5d46b and the commit after): the flip redraw,
+a 1.8 MB sprite made every frame by setColorDepth(), the rotation probe's stray dots, page
+mode after the PPA is given up, the Earth texture's SHA-256 checked on its copy, the cloud
+cache held for the dome and backing off after a failed write, ##D/E/F with no pass; the far
+level's 48 brightest light texels capped at code 155 so 0.9 x farLightsGain (2.7) can't clip
+them (earth.bin payload 5cb18ad2..., level 0 unchanged); texLevel refuses a warp whose
+C0 + C1 isn't 1 (or isn't finite); two doc errors (the relief's sign, the 4096 land mask).
+Left: the globe's non-page fallback can hold the PPA mutex across a flip (2 s time-out, then
+the CPU pushes for the rest of the boot) - only without page mode.
