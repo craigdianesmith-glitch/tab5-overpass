@@ -351,20 +351,74 @@ void drawOverlay(const OverlayList& list, const Frame& f, int rowBegin, int rowE
 // buffer may have been drawn into by anything that doesn't say so (another screen, a copy into
 // it), and when it is first taken up. A buffer's rows are each the business of one band (one
 // core) at a time, as renderEarth()'s are, so two cores can draw into it at once.
+//
+// Covers: boxes the owner paints opaque over every frame (a screen's buttons), declared with
+// setCovers() (below). The frame leaves a cover's pixels alone: the space and the Earth either side
+// of it only (the Earth's blocks wholly under it not drawn, those cut by its edges drawn and the
+// cover's pixels in them put back), the overlay's stars, circles and polygons drawn without them and
+// its lines with them put back. The owner then paints a cover again only over the rows where the page
+// doesn't hold it already: where the owner's own words went over it (markDrawn()), or its look
+// changed. A button over plain space costs no write at all; the picture is the same.
 struct PageMemory {
     static constexpr int kMaxRows = 1280, kMaxWidth = 960;  // a row's pieces in 32 bits
+    static constexpr int kMaxCovers = 8, kMaxRadius = 31;
     const uint16_t* pixels = nullptr;  // the frame described (its first pixel); nullptr: nothing known
     int width = 0, height = 0, stride = 0;
     uint16_t bg = 0;                   // the space colour, in the frame's byte order
     bool ready = false;                // prepareMemory() found it the frame's
-    uint32_t clean[kMaxRows] = {};     // per row: bit c set when piece c holds only bg
+    // Per row: bit c set when piece c holds only bg - but for the pixels of the row's cover, which
+    // are the owner's.
+    uint32_t clean[kMaxRows] = {};
+    // The covers in the frame's layout (setCovers()). Cover i takes frame rows [y0, y1) (y1 > y0; they
+    // may run off the frame) and in each the columns [x0 + in, x1 - in) (clipped to the frame), in =
+    // inset[d] for the row d rows from the nearer end (d < n; further in, 0): its rounded corners.
+    struct CoverRows {
+        int16_t x0, x1, y0, y1;
+        int16_t sx, sy, sw, sh;          // as the owner gave it, on the screen
+        uint8_t n;
+        uint8_t inset[kMaxRadius + 1];
+        uint16_t key;
+    };
+    int covers = 0;
+    CoverRows cover[kMaxCovers];
+    uint8_t coverAt[kMaxRows] = {};    // per row: 1 + the cover over it, 0 for none
+    uint16_t held[kMaxRows] = {};      // per row: the key of the owner's paint its cover holds (0: none)
     void forget() { pixels = nullptr, ready = false; }
 };
 // Takes the memory up for this frame: kept if it describes this buffer, frame and colour
-// (forget() not called since), else started afresh (nothing known to be space).
+// (forget() not called since), else started afresh (nothing known to be space, no covers).
 void prepareMemory(PageMemory& m, const Frame& f, const Style* style = nullptr);
-// The owner drew over frame pixels [x, x + w) x [y, y + h) (clipped to the frame).
+// The owner drew over frame pixels [x, x + w) x [y, y + h) (clipped to the frame). Over a cover's
+// rectangle: its rows there are to be painted again (coverToPaint()).
 void markDrawn(PageMemory& m, const Frame& f, int x, int y, int w, int h);
+
+// A cover: a rounded rectangle on the screen (the frame's turn applies), exactly the pixels M5GFX's
+// fillRoundRect(x, y, w, h, r) fills (r <= kMaxRadius and 2 r < w, h: at 2 r = w or h its corners
+// meet and overlap). The owner's paint over it must be opaque over every one of those pixels and
+// touch none outside them (a label inside it: coverHolds()); key (not 0) names that paint's look -
+// colours, words and all: equal keys, equal pixels. One cover a frame row: in a turned frame (a
+// page) a frame row is a screen column, so a bar of buttons side by side is fine; not turned, not.
+struct Cover {
+    int x = 0, y = 0, w = 0, h = 0, r = 0;
+    uint16_t key = 0;
+};
+// The frame's covers, after prepareMemory() and before the frame's first renderEarth(); they stay
+// until set again, so a frame that has none any more sets n = 0. A cover that moved, went or came
+// has its rows painted afresh (and the old one's pixels drawn over as the frame's). False - and no
+// covers - without a memory for the frame, for more than kMaxCovers or a cover the above rules out,
+// or two covers sharing a frame row: the owner then draws without (markDrawn(), painted whole).
+bool setCovers(PageMemory& m, const Frame& f, const Cover* covers, int n);
+// After the frame (its Earth, its overlay and the owner's markDrawn()s): the next part of cover i
+// (setCovers()' order) that the owner must paint again, as a screen rectangle - for the canvas's clip:
+// what the paint gives inside it is all that changes - from `next` (0 to begin; moved on); false
+// when there is no more. Then coverPainted().
+bool coverToPaint(const PageMemory& m, const Frame& f, int i, int& next, int& x, int& y, int& w, int& h);
+// Cover i painted (its parts coverToPaint() gave): the page holds its look now.
+void coverPainted(PageMemory& m, const Frame& f, int i);
+// Whether screen rectangle [x, x + w) x [y, y + h) is within cover c's pixels (a label inside a button).
+bool coverHolds(const Cover& c, int x, int y, int w, int h);
+// The rows [top, bottom) of screen column x that cover c fills; false for a column it doesn't.
+bool coverColumn(const Cover& c, int x, int& top, int& bottom);
 
 // The footprint's angular radius (Earth central angle, radians): acos(1 / |sat|).
 float footprintRadius(const Scene& s);
