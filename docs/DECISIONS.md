@@ -918,3 +918,50 @@ The Tab5 was away: everything here is modelled (tools/globe_prof) and checked un
   perhaps 0.5M cycles (~0.7 ms); earthDetail's block tests in C (1.2-1.5M cycles, ~25 instructions a
   block over every block on the Earth); the clouds' opacity gain folded into a per-look copy of their
   table (3 instructions a cloudy ray, the same bits).
+
+## 28 Nov 2026: the bar's buttons and Back as the page's covers (globe::setCovers)
+GlobeScreen marked its buttons in the page memory and painted them whole every frame, so the Earth
+pass refilled the space under them and the canvas drew them again: about 2,400 64-byte lines for the
+paint and 2,400 for the refill a frame in the satellite's view, which tools/globe_prof (marking
+generous boxes, drawing nothing) had never shown. Now (lib/globe PageMemory, GlobeScreen):
+- **Kept: covers.** The owner declares its opaque buttons before the bands - rounded rectangles
+  exactly as M5GFX's fillRoundRect fills them (test_globe's cover_columns_are_m5gfx_round_rects
+  checks every radius 0-31 against its loop, copied verbatim), each with a key for its look (index
+  and on/off). One cover a frame row: a turned page's row is a screen column, so a bar side by side
+  is fine; an unturned frame refuses the bar and the owner draws as before. The frame never changes a
+  cover's pixels: space is filled only either side of it (`clean` now means the pixels outside the
+  row's cover are space, so the pieces across a button's edge aren't refilled every frame); the
+  Earth's blocks wholly under it are not drawn, those cut by its edges drawn with its pixels saved
+  and put back (4- and 2-pixel block rows, the quick style, the texture's detail); the overlay's
+  stars, circles and polygons skip its pixels, its lines (the assembly kernel) have the pixels they
+  can reach saved and put back (2 pixels' margin; a save that overflows marks the row for a repaint).
+  The owner paints a cover again only over the screen columns the page doesn't hold (its own words
+  over it through markDrawn - the Home label across the bar -, a new key, a cover moved, come or gone,
+  a forget), through the canvas's clip: M5GFX's fillRoundRect and drawString (Font0) write exactly
+  their unclipped pixels inside a clip and nothing outside (read in the pinned source).
+- **The cost** (tools/globe_prof now paints Back and the bar into the page: BAR cover | repaint; the
+  same page hash both ways in all 12 frames): Earth and lines, the bar repainted -> covers, with the
+  day's other changes in both: the satellite's view 48.1 -> 43.2 (dusk), 49.8 -> 44.9 (noon), 43.0
+  -> 38.4 (night) ms without clouds, 49.8 -> 45.0, 50.3 -> 45.5, 45.8 -> 41.1 with them; from outside
+  67.2 -> 63.8, 67.5 -> 63.8, 63.8 -> 60.1 and 72.6 -> 69.2, 70.6 -> 66.9, 68.3 -> 64.6. In the
+  satellite's view the bar now costs no line at all; from outside the Earth's lines at the buttons'
+  edges are still written. Leaving out the blocks wholly under a button is about 1 ms of it from
+  outside (64.8 -> 63.9). Compute about flat (+0.35 ms from outside).
+- **Tried and dropped:** marking a whole box for repaint whenever a line touched a button (from
+  outside 250-550 of the 1,054 button columns were repainted every frame); the lines' save in double
+  precision (software on the P4: twice the compute); covers with 2r = w or h (M5GFX's corners overlap
+  there: refused).
+- **Bit for bit:** test_globe covers_keep_the_picture (60 frames over three pages against the same
+  frames drawn the old way: both views, the Earth under the bar and not, stars, quick and full styles,
+  steps 0/2/3/4, the texture's detail, random bands, the overlay banded and whole, keys toggling, the
+  Home label across the bar, a forget, turn 1 to 3 with the memory kept, covers gone and moved; frames
+  with the buttons unchanged repaint exactly the label's columns, a repeated frame nothing),
+  covers_keep_the_picture_unturned; 13 mutations of the library's cover code, all caught (the two
+  resets in setCovers back each other up: either alone is not caught, both are). globe_pie_check's
+  frames are drawn without page memory and hash as before.
+- **Memory:** each page memory +3.3 KB of PSRAM; on the P4 drawSpaceAndEarth's frame 2,544 bytes and
+  drawItem's 1,312 (the worker's and the loop task's stacks are 8 KB: the deepest path, the whole
+  overlay's fallback on the loop task, about 3.8 KB inside lib/globe).
+- **On the Tab5:** the buttons' corners and edges from outside with the Earth under the bar, the Home
+  label crossing the bar, a tap on a speed or a view, the Tab5 turned over; a `##S` screenshot against
+  a frame drawn the old way; the `[globe]` timings; the two tasks' stack high-water marks.
