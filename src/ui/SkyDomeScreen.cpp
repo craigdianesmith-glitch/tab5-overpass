@@ -1132,6 +1132,20 @@ void redraw() {
     if (!page) g_dc->setClipRect(DOME_X, DOME_Y, DOME_W, DOME_H);
     drawDome();
     if (!page) g_dc->clearClipRect();
+    // Zoomed, the margin round the square is plain background (the outer N/E/S/W go): painted so
+    // again, as M5GFX's circles, words and wide lines on the turned page sprite can land a few
+    // pixels past its clip, and nothing else repaints there - panning left rings, dots and bits of
+    // labels round the square (the Tab5, 28 Nov 2026).
+    if (g->view.zoom > 1.0f) {
+        auto &d = *g_dc;
+        d.clearClipRect();
+        constexpr int TOP = 60, RIGHT = PANEL_X - 10, BOTTOM = 720;
+        d.fillRect(0, TOP, DOME_X, BOTTOM - TOP, theme::BG);                                 // left
+        d.fillRect(DOME_X, TOP, RIGHT - DOME_X, DOME_Y - TOP, theme::BG);                    // above
+        d.fillRect(DOME_X + DOME_W, DOME_Y, RIGHT - DOME_X - DOME_W, BOTTOM - DOME_Y, theme::BG);  // right
+        d.fillRect(DOME_X, DOME_Y + DOME_H, DOME_W, BOTTOM - DOME_Y - DOME_H, theme::BG);    // below
+        if (page) d.setClipRect(DOME_X, DOME_Y, DOME_W, DOME_H);
+    }
     const uint32_t t2 = micros();
     if (page) {
         // The panel into the same page: the sprite's clip opened from the dome's square to it.
