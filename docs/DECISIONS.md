@@ -609,3 +609,20 @@ lines, labels, the track) instead of clearing the square - not to move them fast
 - **Next, not tried:** the bar's buttons refilled over space every frame (~3 ms in the satellite's
   view, 28 Nov's note) would pay for most of the texture there; the night side's colour from the
   nearest texel (its share is 6-9% of the day colour) would save about 18 instructions a night ray.
+
+## 28 Nov 2026: the Earth texture on the Tab5, measured
+
+The spare Tab5, ISS, "From outside" at 60x, the same session (##X cycles the source):
+
+| Earth from | Frame | Earth and lines |
+|---|---|---|
+| none (flat colours) | 52 ms | 44 ms |
+| the PSRAM copy | 56-57 ms | 48-49 ms |
+| the flash, in place | 62 ms | 54 ms |
+
+So the texture reads from its PSRAM copy (the default), +5 ms a frame against flat. ##Y's
+four switch settings (all, no glint, no glint or lights, colour only) all measured within
+about 1.5 ms of each other (55-57 ms), inside the run-to-run spread: relief, lights and
+glint all stay on. ##K with the texture: 0 of 921,600 pixels differ, both views, canvas and
+page layouts. Satellite view Earth and lines ~50 ms (##K). Screenshots checked: the ocean's
+fine pattern is the ordered dither over ETOPO's seabed shading, no seams.
