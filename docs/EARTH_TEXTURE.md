@@ -231,7 +231,14 @@ level 0, further out level 1 (59 km at zoom 12) (`tools/preview_earth.py`, `ray_
 the rays spread out on the ground: `edge` = sin^2 of the view angle, already computed, above
 about 0.9) would also be cheap: one compare and a second set of constants.
 
-## 9. Where it lives (to decide)
+## 9. Where it lives
+
+Decided 28 Nov 2026: its own `earth` data partition (subtype 0x40) at 0x720000, 0x6A0000
+bytes, app0 cut to 6 MB (partitions.csv). `tools/flash_earth.sh PORT earth.bin` writes it once;
+`src/data/EarthData.cpp` maps it at boot with `esp_partition_mmap` and checks the header (on the
+spare Tab5: mapped at 0x40250000). Reading in place against a PSRAM copy is still to be measured.
+The notes from before the decision:
+
 
 - 6.44 MiB does not fit the 4.9 MB left past `storage` (0xB20000). It fits the app partition
   (2.4 MB used of 10 MB), but then every firmware upload carries it.

@@ -16,6 +16,7 @@
 #include "passes.h"
 #include "fast_orbit.h"
 #include "data/Catalogue.h"
+#include "data/EarthData.h"
 #include "app/Settings.h"
 #include "geocode.h"
 #include "location_screen.h"
@@ -424,6 +425,7 @@ void setup() {
     // the WiFi screen is about to start.
     AppState::setUiOwnsWifi(!haveCredentials);
     net::start();
+    earthdata::begin();  // the globe's Earth texture, if its partition has been written
     predictor::start();
 
     if (haveCredentials) {
