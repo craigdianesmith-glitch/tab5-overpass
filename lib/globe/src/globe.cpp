@@ -660,7 +660,9 @@ static_assert(EarthScratch::kWork4 == kernels::kWork4, "EarthScratch::work4 hold
 // outline for the spans.
 struct EarthPass {
     kernels::ShadeParams p;
-    kernels::ShadePrep prep;  // p's shading set-up (prepare() once the texture's look is in p.tex)
+    // p's shading set-up (kernels::prepareShade() once the texture's look is in p.tex): the band's, on
+    // drawSpaceAndEarth()'s stack (prepareEarth() makes an EarthPass without one).
+    kernels::ShadePrep* prep = nullptr;
     ScreenCircle glow;
     float inv2F, cx, cy;
     Vec3f up;
@@ -758,7 +760,7 @@ void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, PageMemory* mem, 
         const uint8_t* th = kBayer[(y0 / S) & 3];
         for (int c0 = bxa; c0 < bxb; c0 += kChunk) {
             const int n = std::min(kChunk, bxb - c0);
-            kernels::shadeRow(ep.prep, ep.p, ep.u(c0 * S + halfS), S * ep.inv2F, n, cr, cg, cb);
+            kernels::shadeRow(*ep.prep, ep.p, ep.u(c0 * S + halfS), S * ep.inv2F, n, cr, cg, cb);
             for (int i = 0; i < n; ++i) {
                 if (c0 + i >= s0 && c0 + i < s1) continue;
                 const int t = th[(c0 + i) & 3] << 2;  // sixteenths into the 64ths of the samples
@@ -883,7 +885,7 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, PageMemory* mem, in
         }
         const int n = gr.hi - gr.lo;
         if (n > 0)
-            kernels::shadeRow(ep.prep, ep.p, ep.u((float)(gr.lo * S)), S * ep.inv2F, n, gr.r + gr.lo, gr.g + gr.lo, gr.b + gr.lo,
+            kernels::shadeRow(*ep.prep, ep.p, ep.u((float)(gr.lo * S)), S * ep.inv2F, n, gr.r + gr.lo, gr.g + gr.lo, gr.b + gr.lo,
                                detail ? reinterpret_cast<kernels::TexRay*>(gr.tex) + gr.lo : nullptr);
         samples += (uint32_t)n;
     };
@@ -995,7 +997,9 @@ void drawSpaceAndEarth(const Scene& s, const Camera& cam, const Style& st, const
     int level;
     if (!earthLevel(st.earth, raySpacing(cam, S), (float)S / cam.focal, st, ep.p.tex, level)) ep.p.tex.level = nullptr;
     if (ep.p.tex.level && ep.p.tex.cloud) cloudLightFor(ep.p);
-    kernels::prepareShade(ep.p, ep.prep);  // the band's shading set-up, once (the rows' own fields per span)
+    kernels::ShadePrep prep;  // the band's shading set-up, once (the rows' own fields per span)
+    kernels::prepareShade(ep.p, prep);
+    ep.prep = &prep;
     if (st.blend && (S == 2 || S == 4) && cv.w / S + 2 <= EarthScratch::kCols) {
         static EarthScratch shared;
         earthGrid(ep, cv, bg, m, S, rowBegin, rowEnd, scratch ? *scratch : shared, samples, st.earthDetailPx);
