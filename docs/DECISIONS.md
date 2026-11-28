@@ -455,3 +455,24 @@ lines, labels, the track) instead of clearing the square - not to move them fast
   2.22 s where the Tab5 measured 1.97 s, so about 0.54 s on the Tab5. (The old full prediction
   measured 2.15 cycles an instruction where the model said 1.32: if that was the soft double's
   own cost, 0.54 s stands; if the predictor task lost the core to others, up to about 1 s.)
+
+## 2026-11-28: The globe's Earth texture: a warped cube map, 4 bytes a texel, 6.4 MB
+- **What:** real colour (NASA Blue Marble NG, August 2004), relief lit by the real Sun (NOAA
+  ETOPO 2022) and city lights on the night side (NASA Black Marble 2016), all public domain or
+  CC0 (LICENSES.md). Format in docs/EARTH_TEXTURE.md; made by tools/gen_earth.py, looked at with
+  tools/preview_earth.py beside today's flat colours.
+- **Shape:** the land mask's cube faces and axes, each warped by s = x (1.2 - 0.2 x^2) (texel
+  area within 1.6 times across a face instead of 5.2, no division), 512 texels a face plus a
+  1-texel border sampled from the sphere (seamless bilinear without leaving the face), and a
+  128 level for views from afar. One aligned uint32 a texel: RGB565 colour (ocean baked from the
+  flat style's blue by depth), an 8-bit relief code into a 256-entry table of (slope along a,
+  slope along b, land), 8-bit lights. 6,754,496 bytes.
+- **Relief as a slope, not a height:** the device lights it with sun . t in 4 flops using the
+  face's axes; a height would need the warped grid's metric per ray. Slopes shown as 5.67 m^0.75
+  (m the true slope at texel scale) so that both the Highlands and the Himalaya read and flat
+  land stays flat.
+- **August, one month:** June and July carry the monsoon's haze over India, September the first
+  Arctic snow.
+- **Not decided here:** where it lives (it needs its own partition, or the app partition;
+  EARTH_TEXTURE.md 9) and the device's fetch and shading (estimated at ~150 operations a ray
+  for the full bilinear version, ~110 lean; to be measured).

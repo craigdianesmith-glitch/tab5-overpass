@@ -228,3 +228,50 @@ The candidates checked first, none of them clear for a commercial app:
 - The rocket-body names in tools/gen_facts.py's STAGE_NAMES (SL-16 = Zenit-2 and so on) are
   general knowledge (the US designations of the rockets), used only when Wikidata gives the
   payload no launch vehicle.
+
+## Earth texture (docs/EARTH_TEXTURE.md; tools/gen_earth.py)
+Checked 28 Nov 2026. A generated file (earth.bin), not yet in the firmware; the downloads are
+never committed (tools/gen_earth.py pins each by URL and SHA-256).
+
+- **Colour: NASA Blue Marble: Next Generation**, base map, August 2004, 5400 x 2700
+  (science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/, page last updated
+  19 Dec 2025): "Blue Marble: Next Generation was produced by Reto Stöckli, NASA Earth
+  Observatory (NASA Goddard Space Flight Center) ... Anyone using or republishing Blue Marble:
+  Next Generation please credit “NASA Earth Observatory.”" No other restriction is stated there.
+- **Night lights: NASA Black Marble 2016**, grayscale, 3 km (science.nasa.gov/earth/
+  earth-observatory/earth-at-night/maps/, last updated 11 Dec 2025; the maps page states no terms
+  of its own). The story it comes from (science.nasa.gov/earth/earth-observatory/
+  night-light-maps-open-up-new-applications-90008/, last updated 31 Jan 2026) credits: "NASA
+  Earth Observatory images by Joshua Stevens, using Suomi NPP VIIRS data from Miguel Román,
+  NASA GSFC."
+- Both NASA images fall under **NASA's Images and Media Usage Guidelines**
+  (nasa.gov/nasa-brand-center/images-and-media/, last updated 27 Oct 2026): "NASA content –
+  images, audio, video, and media files used in the rendition of 3-dimensional models, such as
+  texture maps and polygon data in any format – generally are not subject to copyright in the
+  United States." "NASA should be acknowledged as the source of the material." Commercial use:
+  "If the NASA material is to be used for commercial purposes, including advertisements, it
+  must not explicitly or implicitly convey NASA’s endorsement of commercial goods or services."
+  So: commercial use allowed, with credit, without NASA's name or logo used to suggest
+  endorsement (no NASA logo is used; the images show no people). Third-party material would be
+  marked as such; neither image is. "Generally not subject to copyright in the United States":
+  outside the US NASA claims no rights either; the residual risk is small and usual for these
+  images (they ship in many commercial products).
+- **Relief, sea depths and the water mask's below-sea-level test: NOAA ETOPO 2022**, 60
+  arc-second surface elevation (ncei.noaa.gov/products/etopo-global-relief-model; the metadata
+  record gov.noaa.ngdc.mgg.dem:etopo_2022 at ncei.noaa.gov/access/metadata/landing-page/bin/iso):
+  "These data were produced by NOAA and are not subject to copyright protection in the United
+  States. NOAA waives any potential copyright and related rights in these data worldwide through
+  the Creative Commons Zero 1.0 Universal Public Domain Dedication (CC0-1.0)." "SPDX License:
+  Creative Commons Zero v1.0 Universal (CC0-1.0)". Its liability notes ("NOAA and NCEI make no
+  warranty ...") are disclaimers, not conditions. Requested citation: "NOAA National Centers for
+  Environmental Information. 2022: ETOPO 2022 15 Arc-Second Global Relief Model. NOAA National
+  Centers for Environmental Information. https://doi.org/10.25921/fd45-gt74".
+- **Credits screen** (src/ui/CreditsScreen.cpp, under "#THE SKY AND THE SATELLITES" or a new
+  "#THE EARTH" heading; ASCII, as the screen's fonts have no accents):
+
+      "Earth's colour: Blue Marble: Next Generation, NASA Earth Observatory (Reto Stoeckli).",
+      "Night lights: Black Marble 2016, NASA Earth Observatory images by Joshua Stevens, using "
+      "Suomi NPP VIIRS data from Miguel Roman, NASA GSFC.",
+      "Relief and sea depths: ETOPO 2022, NOAA National Centers for Environmental Information "
+      "(doi:10.25921/fd45-gt74), CC0.",
+      "NASA and NOAA do not endorse Overpass.",
