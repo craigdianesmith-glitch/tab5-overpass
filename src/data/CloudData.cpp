@@ -315,6 +315,9 @@ void service() {
     if (!g_began || !g_enabled.load()) return;
     const time_t now = time(nullptr);
     if (now < 1700000000) return;  // the clock isn't set yet
+    // Not before the first pass table: the start's fetch broke off three times in four alongside the
+    // first prediction (and the sounds being made), both on core 0 (28 Nov 2026).
+    if (AppState::passesVersion() == 0) return;
     const clouds::Ask ask = g_sched.next(now, g_onScreen.load());
     if (ask != clouds::Ask::Nothing) {
         check(ask);

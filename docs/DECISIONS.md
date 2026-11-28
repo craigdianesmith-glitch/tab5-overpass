@@ -1188,3 +1188,16 @@ and dropped is in REUSE.md's row.
 - **Dev:** `##J` (a synthetic pass 70 s off: 1-minute alert in 10 s, rise in 70 s) and `##U` (the
   schedule) in development builds.
 
+
+## 28 Nov 2026: alerts on the Tab5; the defaults and three fixes
+
+- **Run on a real pass** (ISS, 16:49 GMT, mag -1.9): the 5-minute chime and banner at 16:44:51, the
+  sky dome opened by itself (home, untouched for 2 minutes); the rise sound at 16:49:51 and the dome
+  to Live.
+- **The default brightness limit is 1.0, not 3.0** (the user's choice): at 3.0 the schedule held 147
+  alerts for 48 hours, about three an hour, mostly rocket bodies and Starlinks. Favourites (ISS,
+  Tiangong, Hubble) alert whatever their brightness. Changeable on the Alerts page.
+- **The sounds are made from a sine table** with a decay factor a sample: made with sinf and expf a
+  sample they held the boot up 4.5 s. The samples differ from before by at most 13 in 32,767.
+- **The start's cloud fetch waits for the first pass table:** alongside the first prediction it broke
+  off three times in four (a read timeout at about 30 KB).

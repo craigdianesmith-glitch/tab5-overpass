@@ -17,7 +17,9 @@ constexpr const char *DEFAULT_LABEL = "Glasgow";
 // Pass filters (DESIGN.md 6.4, 6.5), stored from M0, used from M1.
 constexpr float DEFAULT_MIN_ELEVATION_DEG = 10.0f;
 constexpr float DEFAULT_TWILIGHT_DEG = -6.0f;
-constexpr float DEFAULT_MAX_MAGNITUDE = 3.0f;
+// 1.0 (as bright as the brightest stars), not DESIGN's first 3.0: at 3.0 Glasgow had 147 alerts in
+// 48 hours, mostly rocket bodies and Starlinks; the favourites alert whatever their brightness.
+constexpr float DEFAULT_MAX_MAGNITUDE = 1.0f;
 
 constexpr uint8_t DEFAULT_BRIGHTNESS_PCT = 80;
 

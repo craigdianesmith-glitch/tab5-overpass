@@ -38,23 +38,66 @@ constexpr float kIndex0 = 1.6f, kIndexTau = 0.08f;
 
 float attack(float t) { return t >= kAttack ? 1.0f : 0.5f - 0.5f * cosf(kPi * t / kAttack); }
 
+// The oscillators read a sine table (linear between its points: under 1e-6 off, far below 16-bit
+// sound) and decay by a factor a sample, so the sounds take no sinf or expf a sample: made at boot,
+// they took 4.5 s on the P4 that way (28 Nov 2026), now a few tens of ms.
+constexpr int kTable = 4096;
+const float *sineTable() {
+    static float table[kTable + 1];
+    static bool made = false;
+    if (!made) {
+        for (int i = 0; i <= kTable; ++i) table[i] = sinf(kTwoPi * (float)i / kTable);
+        made = true;
+    }
+    return table;
+}
+
+// sin(2 pi x), x in cycles (any value).
+inline float sine(const float *table, float x) {
+    x -= floorf(x);
+    const float f = x * kTable;
+    const int i = std::min((int)f, kTable - 1);
+    return table[i] + (f - (float)i) * (table[i + 1] - table[i]);
+}
+
 void addBell(std::vector<float> &buf, int rate, const Note &n) {
+    const float *table = sineTable();
     const size_t first = (size_t)lroundf(n.start * rate);
+    constexpr int kParts = sizeof kBell / sizeof kBell[0];
+    float env[kParts], decay[kParts], phase[kParts], step[kParts];
+    for (int k = 0; k < kParts; ++k) {
+        env[k] = kBell[k].amp;
+        decay[k] = expf(-1.0f / (rate * n.tau * kBell[k].tauScale));
+        phase[k] = 0;
+        step[k] = n.freq * kBell[k].ratio / rate;
+    }
     for (size_t i = first; i < buf.size(); ++i) {
         const float t = (float)(i - first) / rate;
         float v = 0;
-        for (const Partial &p : kBell) v += p.amp * expf(-t / (n.tau * p.tauScale)) * sinf(kTwoPi * n.freq * p.ratio * t);
+        for (int k = 0; k < kParts; ++k) {
+            v += env[k] * sine(table, phase[k]);
+            env[k] *= decay[k];
+            phase[k] += step[k];
+            if (phase[k] >= 1.0f) phase[k] -= 1.0f;
+        }
         buf[i] += n.amp * attack(t) * v;
     }
 }
 
 void addFm(std::vector<float> &buf, int rate, const Note &n) {
+    const float *table = sineTable();
     const size_t first = (size_t)lroundf(n.start * rate);
+    const float step = n.freq / rate, indexDecay = expf(-1.0f / (rate * kIndexTau)),
+                envDecay = expf(-1.0f / (rate * n.tau));
+    float phase = 0, index = kIndex0, env = 1.0f;
     for (size_t i = first; i < buf.size(); ++i) {
         const float t = (float)(i - first) / rate;
-        const float index = kIndex0 * expf(-t / kIndexTau);
-        const float w = kTwoPi * n.freq * t;
-        buf[i] += n.amp * attack(t) * expf(-t / n.tau) * sinf(w + index * sinf(w));
+        // sin(w + index sin w), w = 2 pi phase: the inner sine's swing in cycles is index / 2 pi.
+        buf[i] += n.amp * attack(t) * env * sine(table, phase + index * sine(table, phase) / kTwoPi);
+        index *= indexDecay;
+        env *= envDecay;
+        phase += step;
+        if (phase >= 1.0f) phase -= 1.0f;
     }
 }
 
