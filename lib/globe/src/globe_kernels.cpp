@@ -231,7 +231,7 @@ void lineSpanC(const LineSpan& l) {
             const uint32_t a = (uint32_t)fma_(cov, l.alpha32, 0.5f);
             if (a == 0) continue;
             const int x = l.steep ? j : i, y = l.steep ? i : j;
-            if ((unsigned)x >= (unsigned)l.w || (unsigned)y >= (unsigned)l.h) continue;
+            if ((unsigned)x >= (unsigned)l.w || y < l.ylo || y >= l.yhi) continue;
             uint16_t& p = l.px[(size_t)y * l.stride + x];
             p = a >= 32 ? enc(l.colour) : enc(blend565(enc(p), l.colour, a));
         }
@@ -284,6 +284,24 @@ void expandRow565C(const int32_t* r, const int32_t* g, const int32_t* b, int S, 
         swap ? expand<4, true>(r, g, b, bxa, bxb, width, th, row) : expand<4, false>(r, g, b, bxa, bxb, width, th, row);
 }
 
+// lerpColumnsC then expandRow565C, row by row. The columns of row r are kept from work[0] as
+// column bxa, and the blocks counted from bxa: with S = 4 the dither of a pixel depends on its
+// x only through x & 3, which a whole number of blocks leaves as it is.
+void blockRow4C(const int16_t* top, const int16_t* bot, int chan, int bxa, int bxb, int width, int rows,
+                const int32_t th[4][8], bool swap, uint16_t* out, int stride, int32_t* work) {
+    const int n = bxb + 1 - bxa;
+    if (n <= 1) return;
+    for (int r = 0; r < rows; ++r) {
+        const int fy = 32 + 64 * r;
+        int32_t* w[3];
+        for (int c = 0; c < 3; ++c) {
+            w[c] = work + c * kWorkCols4;
+            lerpColumnsC(top + c * chan + bxa, bot + c * chan + bxa, fy, n, w[c]);
+        }
+        expandRow565C(w[0], w[1], w[2], 4, 0, bxb - bxa, width - 4 * bxa, th[r], swap, out + (size_t)r * stride + 4 * bxa);
+    }
+}
+
 bool usePie = true;
 
 #if defined(GLOBE_PIE)
@@ -297,6 +315,20 @@ void globe_expand2_pie(const int32_t* r, const int32_t* g, const int32_t* b, int
                        uint16_t* out, int swap);
 void globe_lerp8_pie(const int16_t* top, const int16_t* bot, int fy, int octs, int32_t* out);
 void globe_fill8_pie(uint16_t* dst, int octs, uint32_t vv);
+struct GlobeRows4K {
+    const int16_t* top;  // column bxa of the top grid row's r
+    const int16_t* bot;
+    int chanBytes;       // between a grid row's r, g and b
+    int32_t* work;       // 16-byte aligned: [3][4][kWorkCols4] columns from bxa, then the tabs
+    int octs;            // the columns, eight at a time
+    uint16_t* out;       // row 0's pixel at block b0, 16-byte aligned
+    int strideBytes;     // a multiple of 16
+    int rows;            // 1..4
+    int quads;           // > 0
+    int q0;              // block b0's column in work, in bytes
+    int swap;
+};
+void globe_rows4_pie(const GlobeRows4K* k);
 // globe_kernels_fpu.S
 void globe_shade_fpu(const globe::kernels::ShadeK* K, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0);
 void globe_line_fpu(const globe::kernels::LineSpan* l);
@@ -325,10 +357,10 @@ void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int1
 }
 
 // LineSpan as globe_line_fpu reads it.
-static_assert(sizeof(void*) != 4 || (offsetof(LineSpan, stride) == 4 && offsetof(LineSpan, i0) == 16 &&
-                                     offsetof(LineSpan, y0) == 24 && offsetof(LineSpan, alpha32) == 40 &&
-                                     offsetof(LineSpan, colour) == 44 && offsetof(LineSpan, swap) == 46 &&
-                                     offsetof(LineSpan, steep) == 47),
+static_assert(sizeof(void*) != 4 || (offsetof(LineSpan, stride) == 4 && offsetof(LineSpan, ylo) == 12 &&
+                                     offsetof(LineSpan, i0) == 20 && offsetof(LineSpan, y0) == 28 &&
+                                     offsetof(LineSpan, alpha32) == 44 && offsetof(LineSpan, colour) == 48 &&
+                                     offsetof(LineSpan, swap) == 50 && offsetof(LineSpan, steep) == 51),
               "LineSpan as globe_kernels_fpu.S reads it");
 
 void lineSpan(const LineSpan& l) {
@@ -350,6 +382,53 @@ void fill565(uint16_t* p, int n, uint16_t v) {
         return;
     }
     fill565C(p, n, v);
+}
+
+static_assert(sizeof(void*) != 4 || (offsetof(GlobeRows4K, octs) == 16 && offsetof(GlobeRows4K, q0) == 36 &&
+                                     offsetof(GlobeRows4K, swap) == 40),
+              "GlobeRows4K as globe_kernels_pie.S reads it");
+
+// The assembly works out the columns of all the rows (every column from bxa, eight at a time)
+// and does four whole blocks a turn from the first block whose pixels start 16-byte aligned (in
+// every row: the stride a multiple of 16 bytes); the C the blocks before it, after the last
+// four, and the one cut by the frame's edge, from the same columns. Blocks are independent, so
+// this is blockRow4C's rows exactly.
+void blockRow4(const int16_t* top, const int16_t* bot, int chan, int bxa, int bxb, int width, int rows,
+               const int32_t th[4][8], bool swap, uint16_t* out, int stride, int32_t* work) {
+    const int n = bxb + 1 - bxa;
+    if (n <= 1 || rows <= 0) return;
+    uint16_t* first = out + 4 * bxa;
+    const unsigned mis = (unsigned)((uintptr_t)first & 15);
+    const int b0 = bxa + (mis == 8 ? 1 : 0);
+    const int whole = std::min(bxb, width / 4);
+    const int quads = (whole - b0) >> 2;
+    if (!usePie || width > kMaxWidth4 || rows > 4 || ((stride * 2) & 15) != 0 || (mis != 0 && mis != 8) ||
+        quads <= 0) {
+        blockRow4C(top, bot, chan, bxa, bxb, width, rows, th, swap, out, stride, work);
+        return;
+    }
+    int32_t* w = reinterpret_cast<int32_t*>(((uintptr_t)work + 15) & ~(uintptr_t)15);
+    // Each row's dither and the masks, as globe_kernels_pie.S lays them out (QUAD4's tab).
+    int32_t* tab = w + 3 * 4 * kWorkCols4;
+    for (int r = 0; r < rows; ++r) {
+        int32_t* t = tab + 28 * r;
+        for (int k = 0; k < 4; ++k) t[4 * k] = t[4 * k + 1] = t[4 * k + 2] = t[4 * k + 3] = th[r][k];
+        for (int j = 0; j < 4; ++j) t[16 + j] = 0xF800, t[20 + j] = 0x07E0, t[24 + j] = 0x00030003;
+    }
+    GlobeRows4K k;
+    k.top = top + bxa, k.bot = bot + bxa, k.chanBytes = 2 * chan, k.work = w, k.octs = (n + 7) >> 3;
+    k.out = out + 4 * b0, k.strideBytes = 2 * stride, k.rows = rows, k.quads = quads, k.q0 = 4 * (b0 - bxa);
+    k.swap = swap ? 1 : 0;
+    globe_rows4_pie(&k);
+    const int b1 = b0 + 4 * quads;
+    for (int r = 0; r < rows; ++r) {
+        // The rows' columns as the assembly left them: channel c of row r at work + (4c + r) cols.
+        const int32_t* wr = w + r * kWorkCols4;
+        const int32_t *cr = wr, *cg = wr + 4 * kWorkCols4, *cb = wr + 8 * kWorkCols4;
+        uint16_t* row = out + (size_t)r * stride + 4 * bxa;
+        expandRow565C(cr, cg, cb, 4, 0, b0 - bxa, width - 4 * bxa, th[r], swap, row);
+        expandRow565C(cr, cg, cb, 4, b1 - bxa, bxb - bxa, width - 4 * bxa, th[r], swap, row);
+    }
 }
 
 // The assembly takes the columns from 16-byte aligned stores onward, eight at a time; the C
@@ -414,6 +493,10 @@ void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int1
 }
 void fill565(uint16_t* p, int n, uint16_t v) { fill565C(p, n, v); }
 void lineSpan(const LineSpan& l) { lineSpanC(l); }
+void blockRow4(const int16_t* top, const int16_t* bot, int chan, int bxa, int bxb, int width, int rows,
+               const int32_t th[4][8], bool swap, uint16_t* out, int stride, int32_t* work) {
+    blockRow4C(top, bot, chan, bxa, bxb, width, rows, th, swap, out, stride, work);
+}
 void lerpColumns(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out) {
     lerpColumnsC(top, bot, fy, n, out);
 }

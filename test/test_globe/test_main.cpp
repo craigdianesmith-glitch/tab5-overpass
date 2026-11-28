@@ -349,13 +349,13 @@ static void shading_gives_the_p4s_bits() {
 
 // A line's pixels: a horizontal line 1 wide through the pixel centres of row 10 is that row
 // alone, at full strength; 2 wide on the boundary between rows 9 and 10, both rows; half
-// strength, half way. Columns [i0, i1) only, and nothing off the frame.
+// strength, half way. Columns [i0, i1) only, and nothing off the frame or the band of rows.
 static void line_pixels_cover_their_width() {
     constexpr int w = 40, h = 30;
     for (bool swap : {false, true}) {
         std::vector<uint16_t> px(w * h, 0);
         kernels::LineSpan l;
-        l.px = px.data(), l.stride = w, l.w = w, l.h = h;
+        l.px = px.data(), l.stride = w, l.w = w, l.ylo = 0, l.yhi = h;
         l.i0 = -5, l.i1 = 20;
         l.y0 = 10.5f, l.xoff = 0.0f, l.slope = 0.0f, l.hw = 0.5f, l.alpha32 = 32.0f;
         l.colour = 0xFFFF, l.swap = swap, l.steep = false;
@@ -368,6 +368,13 @@ static void line_pixels_cover_their_width() {
         const uint16_t half = swap ? 0x0078 : 0x7800;  // red 15 of 31
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x) TEST_ASSERT_EQUAL_HEX16((y == 9 || y == 10) && x >= 30 ? half : 0, px[y * w + x]);
+        // A band of rows (drawOverlay's): only row 10 of the two.
+        std::fill(px.begin(), px.end(), 0);
+        l.ylo = 10, l.yhi = 20;
+        kernels::lineSpan(l);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) TEST_ASSERT_EQUAL_HEX16(y == 10 && x >= 30 ? half : 0, px[y * w + x]);
+        l.ylo = 0, l.yhi = h;
     }
 }
 
@@ -480,6 +487,92 @@ static void turned_frames_hold_the_same_picture() {
     }
 }
 
+// The overlay as a list drawn band by band (buildOverlay, drawOverlay), each band right after
+// its Earth and the bands in any order, as the Tab5's two cores draw it: the same pixels as
+// render(), the same markers, in both views, a page's layout and the canvas's, bands of 12 to 96
+// rows; and a list too short for the frame says so and draws nothing.
+static void overlay_drawn_in_bands_is_the_same_picture() {
+    static OverlayList list;
+    static EarthScratch s0, s1;
+    for (int mode = 0; mode < 2; ++mode) {
+        Scene s = sceneOver(53.0f, -6.0f, 420);
+        s.trackCount = 0;
+        View v;
+        v.mode = mode ? ViewMode::Chase : ViewMode::Satellite;
+        for (int turn : {0, 1}) {
+            const int fw = turn ? H : W, fh = turn ? W : H;
+            std::vector<uint16_t> a((size_t)fw * fh), b((size_t)fw * fh, 0x1234);
+            const Frame fa{a.data(), fw, fh, fw, false, turn}, fb{b.data(), fw, fh, fw, false, turn};
+            RenderInfo ia, ib;
+            render(s, v, fa, &ia);
+            for (int band : {12, 48, 96}) {
+                TEST_ASSERT_TRUE(buildOverlay(s, v, fb, list, &ib));
+                // The bands from the bottom up: any order gives the same picture.
+                for (int k = (fh + band - 1) / band - 1; k >= 0; --k) {
+                    renderEarth(s, v, fb, k * band, std::min(fh, (k + 1) * band), nullptr, (k & 1) ? &s1 : &s0);
+                    drawOverlay(list, fb, k * band, std::min(fh, (k + 1) * band));
+                }
+                TEST_ASSERT_EQUAL_MEMORY(a.data(), b.data(), a.size() * 2);
+                TEST_ASSERT_EQUAL(ia.home.visible, ib.home.visible);
+                TEST_ASSERT_EQUAL_FLOAT(ia.subPoint.x, ib.subPoint.x);
+                TEST_ASSERT_EQUAL_FLOAT(ia.subPoint.y, ib.subPoint.y);
+                TEST_ASSERT_EQUAL_UINT32(ia.segments, ib.segments);
+                TEST_ASSERT_TRUE(list.items > 50);
+            }
+        }
+    }
+}
+
+// A page drawn into again and again with its memory (PageMemory): its plain space is written
+// only where it wasn't space already - and each time the page holds the very frame a fresh
+// buffer would, with the owner's words (marked) drawn over it, as the scene moves, the words move
+// and someone else draws into a page behind its back (forgotten).
+static void page_memory_keeps_the_picture() {
+    static PageMemory mems[3];
+    static OverlayList list;
+    for (int mode = 0; mode < 2; ++mode) {
+        const int fw = H, fh = W;  // a page: portrait, turned
+        std::vector<uint16_t> pages[3];
+        for (int p = 0; p < 3; ++p) pages[p].assign((size_t)fw * fh, (uint16_t)(0x2222 * (p + 1))), mems[p].forget();
+        for (int fr = 0; fr < 8; ++fr) {
+            Scene s = sceneOver(52.0f + fr * 0.4f, -2.0f + fr * 0.9f, 420);
+            View v;
+            v.mode = mode ? ViewMode::Chase : ViewMode::Satellite;
+            const int p = fr % 3;
+            if (fr == 6) {  // drawn over behind the memory's back: forgotten
+                std::fill(pages[1].begin(), pages[1].end(), 0x0F0F);
+                mems[1].forget();
+            }
+            Frame f{pages[p].data(), fw, fh, fw, false, 1};
+            f.memory = &mems[p];
+            prepareMemory(mems[p], f);
+            TEST_ASSERT_TRUE(buildOverlay(s, v, f, list));
+            for (int y = 0; y < fh; y += 48) {
+                renderEarth(s, v, f, y, std::min(fh, y + 48));
+                drawOverlay(list, f, y, std::min(fh, y + 48));
+            }
+            // The words: boxes that move from frame to frame, marked.
+            const int bx = 10 + 37 * fr, by = 40 + 101 * fr, bw = 60, bh = 30;
+            for (int y = by; y < by + bh; ++y)
+                for (int x = bx; x < bx + bw; ++x) pages[p][(size_t)y * fw + x] = 0xFFE0;
+            markDrawn(mems[p], f, bx, by, bw, bh);
+            std::vector<uint16_t> ref((size_t)fw * fh);
+            const Frame fr2{ref.data(), fw, fh, fw, false, 1};
+            render(s, v, fr2);
+            for (int y = by; y < by + bh; ++y)
+                for (int x = bx; x < bx + bw; ++x) ref[(size_t)y * fw + x] = 0xFFE0;
+            TEST_ASSERT_EQUAL_MEMORY(ref.data(), pages[p].data(), ref.size() * 2);
+        }
+        // Once the pages are in use, most of a row's plain space is known: the satellite's view's
+        // rows above and below the disc wholly.
+        if (!mode) {
+            int known = 0;
+            for (int y = 0; y < fh; ++y) known += mems[0].clean[y] != 0;
+            TEST_ASSERT_TRUE(known > fh / 2);
+        }
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(subpoint_at_screen_centre);
@@ -500,5 +593,7 @@ int main(int, char**) {
     RUN_TEST(renders_every_pixel_in_both_modes_and_bands_agree);
     RUN_TEST(day_side_brighter_than_night_side);
     RUN_TEST(turned_frames_hold_the_same_picture);
+    RUN_TEST(overlay_drawn_in_bands_is_the_same_picture);
+    RUN_TEST(page_memory_keeps_the_picture);
     return UNITY_END();
 }

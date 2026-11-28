@@ -164,11 +164,16 @@ void zoomByPinch(View& v, float scale);
 // (y, Ws - 1 - x) or (Hs - 1 - y, x). width and height are the frame's own. The picture is the
 // one a frame of the screen's size would hold, turned, but for the order of the Earth's 2x2 or
 // 4x4 blocks and its dither, which follow the frame's rows.
+struct PageMemory;
 struct Frame {
     uint16_t* pixels = nullptr;
     int width = 0, height = 0, stride = 0;
     bool swapBytes = false;
     int turn = 0;
+    // A frame buffer drawn into frame after frame (a panel page): what it is known to hold
+    // already, so that its plain space is not written again (PageMemory, below). nullptr: every
+    // pixel written, as for any buffer.
+    PageMemory* memory = nullptr;
 };
 // The camera a frame is drawn with: makeCamera() for the screen, turned with the frame.
 Camera frameCamera(const Scene& s, const View& v, const Frame& f);
@@ -201,18 +206,112 @@ void render(const Scene& s, const View& v, const Frame& f, RenderInfo* info = nu
 // the samples shaded.
 struct EarthScratch {
     static constexpr int kCols = 1280 / 2 + 2;  // frames up to 1280 wide use the grid
+    static constexpr int kWork4 = 2420;         // kernels::kWork4
     struct Row {
         int16_t r[kCols], g[kCols], b[kCols];
         int lo, hi;
     } rows[2];
-    int32_t r[kCols], g[kCols], b[kCols];  // the current pixel row's columns
+    union {
+        struct {
+            int32_t r[kCols], g[kCols], b[kCols];  // the current pixel row's columns
+        };
+        int32_t work4[kWork4];  // or a whole block row's (kernels::blockRow4)
+    };
 };
-// scratch: 15.4 KB of working rows, one per band drawn at once (null: a shared one, so one
+// scratch: 17.4 KB of working rows, one per band drawn at once (null: a shared one, so one
 // call at a time).
 uint32_t renderEarth(const Scene& s, const View& v, const Frame& f, int rowBegin, int rowEnd,
                      const Style* style = nullptr, EarthScratch* scratch = nullptr);
 void renderOverlay(const Scene& s, const View& v, const Frame& f, RenderInfo* info = nullptr,
                    const Style* style = nullptr);
+
+// --- The overlay band by band --------------------------------------------------------------
+// renderOverlay() split in two: buildOverlay() works out everything it draws (stars, lines,
+// markers, the satellite's model) as a list, once a frame; drawOverlay() draws the list's
+// pixels in rows [rowBegin, rowEnd) only. Drawn over every row, in bands of any size and in
+// any order, after the Earth's own rows, it is renderOverlay()'s picture exactly: each pixel
+// gets the same blends in the same order. Each core can then draw the overlay into its band
+// right after that band's Earth, while the band is still in the cache, instead of one core
+// reading the whole frame back from the PSRAM afterwards; and the bands of two cores never
+// touch the same pixel. buildOverlay() returns false (and drawOverlay() draws nothing) when
+// the list is too short for the frame - a view pulled far back can have 3,600 lines - for the
+// caller to draw that frame with renderOverlay() after the Earth instead.
+struct OverlayItem {
+    uint8_t kind;      // kLine, kCircle, kConvex
+    uint8_t flag;      // a line's steep; a circle's ring
+    uint16_t colour;   // RGB565, not swapped
+    int16_t x0, y0, x1, y1;  // the pixels it may touch, inclusive (a line's exactly along it)
+    union {
+        struct {
+            float y0, xoff, slope, hw, alpha32;
+        } line;  // as LineSpan; i0, i1 from the box
+        struct {
+            float cx, cy, r, alpha;
+            float width;
+        } circle;
+        int32_t poly;  // a convex fill: its index in OverlayList::poly
+    };
+    enum : uint8_t { kLine, kCircle, kConvex };
+};
+struct OverlayList {
+    static constexpr int kMaxDots = 1400, kMaxItems = 4096, kMaxPolys = 16;
+    // The list sorted into bins of binRows rows (buildOverlay's bandRows): drawOverlay() of a band
+    // that is one bin (from a multiple of binRows, binRows tall or to the frame's foot) walks
+    // only what touches it, in the list's order; any other band, the whole list.
+    static constexpr int kMaxBins = 64, kMaxBinned = 8192;
+    struct Dot {
+        int16_t x, y;
+        float a;  // a star's alpha (a cross of four more at 0.3 a if over 0.5)
+    };
+    struct Poly {
+        float xs[4], ys[4];
+        int n;
+    };
+    int dots = 0, items = 0, polys = 0;
+    bool full = false;
+    uint16_t dotColour = 0;
+    RenderInfo info;
+    Dot dot[kMaxDots];
+    OverlayItem item[kMaxItems];
+    Poly poly[kMaxPolys];
+    int binRows = 0, bins = 0;  // 0: not binned
+    uint16_t binStart[kMaxBins + 1], dotStart[kMaxBins + 1];  // into binned / binnedDots
+    uint16_t binned[kMaxBinned], binnedDots[2 * kMaxDots];
+};
+// info: as renderOverlay()'s (the markers, the counts; its times are the list's making).
+bool buildOverlay(const Scene& s, const View& v, const Frame& f, OverlayList& list, RenderInfo* info = nullptr,
+                  const Style* style = nullptr, int bandRows = 48);
+void drawOverlay(const OverlayList& list, const Frame& f, int rowBegin, int rowEnd);
+
+// --- A frame buffer drawn again and again: its plain space left alone ------------------------
+// Every pixel of a frame is written each frame, and on the Tab5 each 64-byte line of a panel
+// page so written is first read in from the PSRAM and then written back: some 28,800 lines, the
+// frame's largest cost, though most of the satellite's view (and the sky in the view from
+// outside) is the same plain space colour frame after frame. PageMemory remembers, for one
+// buffer, which of each row's 64-byte pieces (32 pixels from a 64-byte boundary) held only the
+// space colour when it was last drawn: renderEarth() then writes only the space that wasn't
+// there already, and notes what is space now; drawOverlay() and renderOverlay() note what they
+// draw over; and the buffer's owner notes, with markDrawn(), whatever else it draws over the
+// frame (words, buttons). The picture is the same as without it.
+//
+// Use: prepareMemory() once a frame, before its first renderEarth(); forget() whenever the
+// buffer may have been drawn into by anything that doesn't say so (another screen, a copy into
+// it), and when it is first taken up. A buffer's rows are each the business of one band (one
+// core) at a time, as renderEarth()'s are, so two cores can draw into it at once.
+struct PageMemory {
+    static constexpr int kMaxRows = 1280, kMaxWidth = 960;  // a row's pieces in 32 bits
+    const uint16_t* pixels = nullptr;  // the frame described (its first pixel); nullptr: nothing known
+    int width = 0, height = 0, stride = 0;
+    uint16_t bg = 0;                   // the space colour, in the frame's byte order
+    bool ready = false;                // prepareMemory() found it the frame's
+    uint32_t clean[kMaxRows] = {};     // per row: bit c set when piece c holds only bg
+    void forget() { pixels = nullptr, ready = false; }
+};
+// Takes the memory up for this frame: kept if it describes this buffer, frame and colour
+// (forget() not called since), else started afresh (nothing known to be space).
+void prepareMemory(PageMemory& m, const Frame& f, const Style* style = nullptr);
+// The owner drew over frame pixels [x, x + w) x [y, y + h) (clipped to the frame).
+void markDrawn(PageMemory& m, const Frame& f, int x, int y, int w, int h);
 
 // The footprint's angular radius (Earth central angle, radians): acos(1 / |sat|).
 float footprintRadius(const Scene& s);

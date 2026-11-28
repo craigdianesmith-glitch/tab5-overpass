@@ -42,11 +42,11 @@ if [ "${COUNT:-0}" = 1 ]; then
         a=$(n "$what" "$reps" "$pie"); b=$(n "$what" $((2 * reps)) "$pie")
         echo $(((b - a) / reps))
     }
-    for w in expand4:200 expand2:200 lerp:200 sat:1 chase:1 sat2:1 sat+:1 chase+:1; do
+    for w in expand4:200 expand2:200 lerp:200 sat:1 chase:1 sat2:1 sat+:1 chase+:1 page-sat:3 page-chase:3; do
         what=${w%:*} reps=${w#*:}
         c=$(per "$what" "$reps" 0); p=$(per "$what" "$reps" 1)
         printf '%-8s C %10d  PIE %10d  instructions per %s\n' "$what" "$c" "$p" \
-            "$(case $what in expand*) echo '1280-pixel row';; lerp) echo 'row (3 x 322 columns)';; *+) echo 'whole frame';; *) echo "frame's Earth";; esac)"
+            "$(case $what in expand*) echo '1280-pixel row';; lerp) echo 'row (3 x 322 columns)';; *+) echo 'whole frame';; page-*) echo 'whole page frame, pages in use';; *) echo "frame's Earth";; esac)"
     done
     exit 0
 fi
@@ -63,6 +63,8 @@ for readings in "" "sat,add-wrap,usub-wrap,vsrd-logical,st-old"; do
     "$QEMU" "$OUT/check.elf" rows 1 96
     "$QEMU" "$OUT/check.elf" rows 0x9e3779b9 96
     "$QEMU" "$OUT/check.elf" lerp 7
+    "$QEMU" "$OUT/check.elf" rows4 1 20000
+    "$QEMU" "$OUT/check.elf" rows4 0x51ed27 20000
     "$QEMU" "$OUT/check.elf" fill 3
     "$QEMU" "$OUT/check.elf" line 5 50000
     "$QEMU" "$OUT/check.elf" shade 1 20000

@@ -43,16 +43,90 @@ struct Canvas {
     uint16_t* px;
     int w, h, stride;
     bool swap;
+    int ylo, yhi;  // the rows drawn into: [ylo, yhi), within [0, h)
     uint16_t enc(uint16_t c) const { return swap ? swap16(c) : c; }
     uint16_t* row(int y) const { return px + (size_t)y * stride; }
     void blend(int x, int y, uint16_t c, float alpha) const {
-        if ((unsigned)x >= (unsigned)w || (unsigned)y >= (unsigned)h) return;
+        if ((unsigned)x >= (unsigned)w || y < ylo || y >= yhi) return;
         const uint32_t a = (uint32_t)(alpha * 32.0f + 0.5f);
         if (a == 0) return;
         uint16_t& p = px[(size_t)y * stride + x];
         p = a >= 32 ? enc(c) : enc(blend565(enc(p), c, a));
     }
 };
+
+// --- What a page is known to hold (PageMemory) --------------------------------------------
+// Row y's piece c: its pixels [32c - ph, 32c + 32 - ph) clipped to the row, ph the row's first
+// pixel's place in its 64 bytes.
+inline int rowPhase(const uint16_t* row) { return (int)(((uintptr_t)row >> 1) & 31); }
+inline uint32_t lowBits(int n) { return n >= 32 ? ~0u : n <= 0 ? 0 : (1u << n) - 1; }
+// The lowest set bit's place (x != 0), without the P4's library call for it.
+inline int lowestBit(uint32_t x) {
+    static const uint8_t kDeBruijn[32] = {0,  1,  28, 2,  29, 14, 24, 3, 30, 22, 20, 15, 25, 17, 4,  8,
+                                          31, 27, 13, 23, 21, 19, 16, 7, 26, 12, 18, 6,  11, 5,  10, 9};
+    return kDeBruijn[((x & (0u - x)) * 0x077CB531u) >> 27];
+}
+
+bool memoryReady(const PageMemory* m, const Canvas& cv) {
+    return m && m->ready && m->pixels == cv.px && m->width == cv.w && m->height == cv.h && m->stride == cv.stride;
+}
+
+// Clears the pieces of rows [ya, yb] holding any of columns [xa, xb] (inclusive; clipped to
+// the frame and to the canvas's rows).
+void memoryDrawn(PageMemory& m, const Canvas& cv, int xa, int ya, int xb, int yb) {
+    xa = std::max(xa, 0), xb = std::min(xb, cv.w - 1);
+    ya = std::max(ya, cv.ylo), yb = std::min(yb, cv.yhi - 1);
+    if (xa > xb || ya > yb) return;
+    auto keep = [&](int ph) { return ~(lowBits(((xb + ph) >> 5) + 1) & ~lowBits((xa + ph) >> 5)); };
+    if ((cv.stride & 15) == 0) {
+        // Every other row has the same phase (a page's 1440-byte rows: 0, 16, 0, ...): two masks.
+        for (int k = 0; k < 2 && ya + k <= yb; ++k) {
+            const uint32_t kp = keep(rowPhase(cv.row(ya + k)));
+            for (int y = ya + k; y <= yb; y += 2) m.clean[y] &= kp;
+        }
+        return;
+    }
+    for (int y = ya; y <= yb; ++y) m.clean[y] &= keep(rowPhase(cv.row(y)));
+}
+
+// [x0, x1) of a row filled with v but for the pieces set in `clean`.
+void fillSkipping(uint16_t* row, int x0, int x1, uint16_t v, int ph, uint32_t clean) {
+    if (x0 >= x1) return;
+    const uint32_t span = lowBits(((x1 - 1 + ph) >> 5) + 1) & ~lowBits((x0 + ph) >> 5);
+    uint32_t dirty = span & ~clean;  // the pieces to fill
+    if (dirty == span) {
+        kernels::fill565(row + x0, x1 - x0, v);
+        return;
+    }
+    while (dirty) {  // each run of them
+        const int c = lowestBit(dirty);
+        const uint32_t from = dirty >> c;
+        const int c2 = ~from ? c + lowestBit(~from) : 32;
+        const int a = std::max(x0, 32 * c - ph), b = std::min(x1, 32 * c2 - ph);
+        kernels::fill565(row + a, b - a, v);
+        dirty &= ~lowBits(c2);
+    }
+}
+
+// A row of the Earth's pass: space in [0, pa) and [pb, W) (the Earth's own pixels in between
+// are the caller's). With a memory, only the space that wasn't there already, and the row's
+// pieces now wholly space noted.
+void fillSides(const Canvas& cv, uint32_t* clean, int y, int pa, int pb, uint16_t bg) {
+    uint16_t* row = cv.row(y);
+    const int W = cv.w;
+    if (!clean) {
+        kernels::fill565(row, pa, bg);
+        kernels::fill565(row + pb, W - pb, bg);
+        return;
+    }
+    const int ph = rowPhase(row);
+    const uint32_t old = clean[y];
+    fillSkipping(row, 0, pa, bg, ph, old);
+    fillSkipping(row, pb, W, bg, ph, old);
+    const int n = (W + ph + 31) >> 5;
+    const int left = pa >= W ? n : (pa + ph) >> 5, right = pb <= 0 ? 0 : (pb + ph + 31) >> 5;
+    clean[y] = lowBits(left) | (lowBits(n) & ~lowBits(right));
+}
 
 // --- Antialiased primitives -----------------------------------------------------------------
 // Liang-Barsky against a box; false when nothing is left.
@@ -83,12 +157,22 @@ bool clipLine(float& x0, float& y0, float& x1, float& y1, float xmin, float ymin
     return true;
 }
 
+// --- What the overlay draws --------------------------------------------------------------
+// Each line, circle and polygon is worked out as an OverlayItem, then drawn: at once
+// (renderOverlay), or kept in a list and drawn band by band (buildOverlay, drawOverlay). Either
+// way the same item gives the same pixels.
+inline int16_t box16(float v) { return (int16_t)(int)std::fmax(std::fmin(v, 32000.0f), -32000.0f); }
+// A box edge a pixel or more beyond v either way (no floor call: truncation is within one of it).
+inline int16_t boxLo(float v) { return (int16_t)((int)std::fmax(std::fmin(v, 32000.0f), -32000.0f) - 2); }
+inline int16_t boxHi(float v) { return (int16_t)((int)std::fmax(std::fmin(v, 32000.0f), -32000.0f) + 2); }
+
 // A line of the given width with exact area coverage across it. Each pixel column (or row,
 // for steep lines) whose centre lies in [start, end) is drawn, so a polyline's segments
-// meet without doubling up at the joints.
-void drawLine(const Canvas& cv, float x0, float y0, float x1, float y1, uint16_t c, float alpha, float width) {
+// meet without doubling up at the joints. False when nothing of it is on the frame.
+bool lineItem(int w, int h, float x0, float y0, float x1, float y1, uint16_t c, float alpha, float width,
+              OverlayItem& it) {
     const float m = width + 2;
-    if (!clipLine(x0, y0, x1, y1, -m, -m, cv.w + m, cv.h + m)) return;
+    if (!clipLine(x0, y0, x1, y1, -m, -m, w + m, h + m)) return false;
     float dx = x1 - x0, dy = y1 - y0;
     const bool steep = std::fabs(dy) > std::fabs(dx);
     if (steep) {
@@ -96,7 +180,7 @@ void drawLine(const Canvas& cv, float x0, float y0, float x1, float y1, uint16_t
         std::swap(x1, y1);
         std::swap(dx, dy);
     }
-    if (dx == 0) return;
+    if (dx == 0) return false;
     if (x1 < x0) {
         std::swap(x0, x1);
         std::swap(y0, y1);
@@ -104,22 +188,54 @@ void drawLine(const Canvas& cv, float x0, float y0, float x1, float y1, uint16_t
         dy = -dy;
     }
     const float slope = dy / dx;
+    const int i0 = (int)std::ceil(x0 - 0.5f), i1 = (int)std::ceil(x1 - 0.5f);
+    if (i1 <= i0) return false;
+    it.kind = OverlayItem::kLine;
+    it.flag = steep;
+    it.colour = c;
+    it.line.y0 = y0, it.line.xoff = 0.5f - x0, it.line.slope = slope;
+    it.line.hw = 0.5f * width * std::sqrt(1 + slope * slope);
+    it.line.alpha32 = alpha * 32.0f;
+    // Across the line, a pixel or two more than it can reach (the box only says where to look).
+    const float ya = it.line.y0 + it.line.slope * ((float)i0 + it.line.xoff),
+                yb = it.line.y0 + it.line.slope * ((float)(i1 - 1) + it.line.xoff);
+    const int16_t jlo = boxLo(std::fmin(ya, yb) - it.line.hw - 1), jhi = boxHi(std::fmax(ya, yb) + it.line.hw + 1);
+    const int16_t ilo = box16((float)i0), ihi = box16((float)(i1 - 1));
+    if (steep)
+        it.x0 = jlo, it.x1 = jhi, it.y0 = ilo, it.y1 = ihi;
+    else
+        it.x0 = ilo, it.x1 = ihi, it.y0 = jlo, it.y1 = jhi;
+    return true;
+}
+
+void drawLineItem(const Canvas& cv, const OverlayItem& it) {
     kernels::LineSpan l;
-    l.px = cv.px, l.stride = cv.stride, l.w = cv.w, l.h = cv.h;
-    l.i0 = (int)std::ceil(x0 - 0.5f), l.i1 = (int)std::ceil(x1 - 0.5f);
-    l.y0 = y0, l.xoff = 0.5f - x0, l.slope = slope;
-    l.hw = 0.5f * width * std::sqrt(1 + slope * slope);
-    l.alpha32 = alpha * 32.0f;
-    l.colour = c, l.swap = cv.swap, l.steep = steep;
+    l.px = cv.px, l.stride = cv.stride, l.w = cv.w, l.ylo = cv.ylo, l.yhi = cv.yhi;
+    l.i0 = it.flag ? it.y0 : it.x0, l.i1 = (it.flag ? it.y1 : it.x1) + 1;
+    l.y0 = it.line.y0, l.xoff = it.line.xoff, l.slope = it.line.slope;
+    l.hw = it.line.hw, l.alpha32 = it.line.alpha32;
+    l.colour = it.colour, l.swap = cv.swap, l.steep = it.flag != 0;
     kernels::lineSpan(l);  // the pixels (in assembly on the P4)
 }
 
 // A filled circle (ring = false) or a ring of the given width, antialiased.
-void drawCircle(const Canvas& cv, float cx, float cy, float r, uint16_t c, float alpha, bool ring = false,
-                float width = 1) {
+void circleItem(float cx, float cy, float r, uint16_t c, float alpha, bool ring, float width, OverlayItem& it) {
     const float outer = ring ? r + width * 0.5f : r;
-    const int x0 = (int)std::floor(cx - outer - 1), x1 = (int)std::ceil(cx + outer + 1);
-    const int y0 = (int)std::floor(cy - outer - 1), y1 = (int)std::ceil(cy + outer + 1);
+    it.kind = OverlayItem::kCircle;
+    it.flag = ring;
+    it.colour = c;
+    it.circle.cx = cx, it.circle.cy = cy, it.circle.r = r, it.circle.alpha = alpha, it.circle.width = width;
+    it.x0 = box16(std::floor(cx - outer - 1)), it.x1 = box16(std::ceil(cx + outer + 1));
+    it.y0 = box16(std::floor(cy - outer - 1)), it.y1 = box16(std::ceil(cy + outer + 1));
+}
+
+void drawCircleItem(const Canvas& cv, const OverlayItem& it) {
+    const float cx = it.circle.cx, cy = it.circle.cy, r = it.circle.r, alpha = it.circle.alpha,
+                width = it.circle.width;
+    const bool ring = it.flag != 0;
+    const uint16_t c = it.colour;
+    const int x0 = std::max<int>(it.x0, 0), x1 = std::min<int>(it.x1, cv.w - 1);
+    const int y0 = std::max<int>(it.y0, cv.ylo), y1 = std::min<int>(it.y1, cv.yhi - 1);
     for (int y = y0; y <= y1; ++y) {
         for (int x = x0; x <= x1; ++x) {
             const float ddx = x + 0.5f - cx, ddy = y + 0.5f - cy;
@@ -130,11 +246,15 @@ void drawCircle(const Canvas& cv, float cx, float cy, float r, uint16_t c, float
     }
 }
 
-// A convex polygon filled at pixel centres, then its edges antialiased.
-void fillConvex(const Canvas& cv, const float* xs, const float* ys, int n, uint16_t c) {
+// A convex polygon filled at pixel centres (its edges antialiased are lines of their own).
+void drawConvexItem(const Canvas& cv, const OverlayList::Poly& pg, uint16_t c) {
+    const float* xs = pg.xs;
+    const float* ys = pg.ys;
+    const int n = pg.n;
     float ymin = ys[0], ymax = ys[0];
     for (int i = 1; i < n; ++i) ymin = std::min(ymin, ys[i]), ymax = std::max(ymax, ys[i]);
-    const int y0 = std::max(0, (int)std::ceil(ymin - 0.5f)), y1 = std::min(cv.h - 1, (int)std::floor(ymax - 0.5f));
+    const int y0 = std::max(cv.ylo, (int)std::ceil(ymin - 0.5f)),
+              y1 = std::min(cv.yhi - 1, (int)std::floor(ymax - 0.5f));
     const uint16_t v = cv.enc(c);
     for (int y = y0; y <= y1; ++y) {
         const float yc = y + 0.5f;
@@ -150,11 +270,105 @@ void fillConvex(const Canvas& cv, const float* xs, const float* ys, int n, uint1
         uint16_t* row = cv.row(y);
         for (int x = a; x <= b; ++x) row[x] = v;
     }
-    for (int i = 0; i < n; ++i) {
-        const int j = (i + 1) % n;
-        drawLine(cv, xs[i], ys[i], xs[j], ys[j], c, 0.85f, 1.0f);
-    }
 }
+
+void drawItem(const Canvas& cv, const OverlayItem& it, const OverlayList::Poly* polys, PageMemory* mem) {
+    if (it.y1 < cv.ylo || it.y0 >= cv.yhi) return;
+    if (it.kind == OverlayItem::kLine)
+        drawLineItem(cv, it);
+    else if (it.kind == OverlayItem::kCircle)
+        drawCircleItem(cv, it);
+    else
+        drawConvexItem(cv, polys[it.poly], it.colour);
+    if (mem) memoryDrawn(*mem, cv, it.x0, it.y0, it.x1, it.y1);
+}
+
+// A star: a pixel, and a faint cross round the bright ones.
+void drawDot(const Canvas& cv, const OverlayList::Dot& d, uint16_t c, PageMemory* mem) {
+    if (d.y + 1 < cv.ylo || d.y - 1 >= cv.yhi) return;
+    const int x = d.x, y = d.y;
+    const float a = d.a;
+    cv.blend(x, y, c, a);
+    if (a > 0.5f) {
+        cv.blend(x + 1, y, c, a * 0.3f);
+        cv.blend(x - 1, y, c, a * 0.3f);
+        cv.blend(x, y + 1, c, a * 0.3f);
+        cv.blend(x, y - 1, c, a * 0.3f);
+    }
+    if (mem) memoryDrawn(*mem, cv, x - 1, y - 1, x + 1, y + 1);
+}
+
+// Where the overlay's pieces go: drawn at once onto the canvas (list null), or kept in the list.
+struct Emitter {
+    const Canvas& cv;      // the whole frame (for the set-up's clipping, and drawing at once)
+    OverlayList* list;
+    PageMemory* mem;       // drawing at once: the memory to note it in, if any
+    uint16_t dotColour;
+
+    void item(const OverlayItem& it) {
+        if (!list) {
+            drawItem(cv, it, nullptr, mem);
+            return;
+        }
+        if (list->items >= OverlayList::kMaxItems) {
+            list->full = true;
+            return;
+        }
+        list->item[list->items++] = it;
+    }
+    void dot(int x, int y, float a) {
+        const OverlayList::Dot d = {(int16_t)x, (int16_t)y, a};
+        if (!list) {
+            drawDot(cv, d, dotColour, mem);
+            return;
+        }
+        if (list->dots >= OverlayList::kMaxDots) {
+            list->full = true;
+            return;
+        }
+        list->dot[list->dots++] = d;
+    }
+    void line(float x0, float y0, float x1, float y1, uint16_t c, float alpha, float width) {
+        OverlayItem it;
+        if (lineItem(cv.w, cv.h, x0, y0, x1, y1, c, alpha, width, it)) item(it);
+    }
+    void circle(float cx, float cy, float r, uint16_t c, float alpha, bool ring = false, float width = 1) {
+        OverlayItem it;
+        circleItem(cx, cy, r, c, alpha, ring, width, it);
+        item(it);
+    }
+    // A convex polygon filled at pixel centres, then its edges antialiased.
+    void convex(const float* xs, const float* ys, int n, uint16_t c) {
+        OverlayList::Poly pg;
+        pg.n = n;
+        float xmin = xs[0], xmax = xs[0], ymin = ys[0], ymax = ys[0];
+        for (int i = 0; i < n; ++i) {
+            pg.xs[i] = xs[i], pg.ys[i] = ys[i];
+            xmin = std::min(xmin, xs[i]), xmax = std::max(xmax, xs[i]);
+            ymin = std::min(ymin, ys[i]), ymax = std::max(ymax, ys[i]);
+        }
+        OverlayItem it;
+        it.kind = OverlayItem::kConvex;
+        it.flag = 0;
+        it.colour = c;
+        it.x0 = boxLo(xmin), it.x1 = boxHi(xmax);
+        it.y0 = boxLo(ymin), it.y1 = boxHi(ymax);
+        if (!list) {
+            drawConvexItem(cv, pg, c);
+            if (mem) memoryDrawn(*mem, cv, it.x0, it.y0, it.x1, it.y1);
+        } else if (list->polys >= OverlayList::kMaxPolys) {
+            list->full = true;
+        } else {
+            it.poly = list->polys;
+            list->poly[list->polys++] = pg;
+            item(it);
+        }
+        for (int i = 0; i < n; ++i) {
+            const int j = (i + 1) % n;
+            line(xs[i], ys[i], xs[j], ys[j], c, 0.85f, 1.0f);
+        }
+    }
+};
 
 // --- The Earth's outline on the screen ------------------------------------------------------
 // The stereographic lens keeps a sphere's outline a circle wherever the view is turned.
@@ -188,6 +402,7 @@ ScreenCircle sphereOutline(const Camera& cam, float rho) {
 }
 
 // --- Space and the shaded Earth -----------------------------------------------------------
+static_assert(EarthScratch::kWork4 == kernels::kWork4, "EarthScratch::work4 holds blockRow4's work");
 // The frame's shading constants, and each row's (kernels::ShadeParams), with the glow's
 // outline for the spans.
 struct EarthPass {
@@ -263,7 +478,8 @@ int blockSize(const Camera& cam, const Style& st) {
 
 // Every pixel shaded on its own, or one colour per S x S block (the style's blend off,
 // shadeStep 3, or a frame too wide for the grid), dithered block by block.
-void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, int S, int rowBegin, int rowEnd, uint32_t& samples) {
+void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, int S, int rowBegin, int rowEnd,
+                 uint32_t& samples) {
     const int W = cv.w, H = std::min(cv.h, rowEnd);
     const float halfS = 0.5f * S;
     const int blocks = (W + S - 1) / S;
@@ -281,11 +497,7 @@ void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, int S, int rowBeg
             if (bxb < bxa) bxb = bxa;
         }
         const int pa = std::min(W, bxa * S), pb = std::min(W, bxb * S);
-        for (int r = 0; r < rows; ++r) {
-            uint16_t* row = cv.row(y0 + r);
-            kernels::fill565(row, pa, bg);
-            kernels::fill565(row + pb, W - pb, bg);
-        }
+        for (int r = 0; r < rows; ++r) fillSides(cv, clean, y0 + r, pa, pb, bg);
         const uint8_t* th = kBayer[(y0 / S) & 3];
         for (int c0 = bxa; c0 < bxb; c0 += kChunk) {
             const int n = std::min(kChunk, bxb - c0);
@@ -308,8 +520,8 @@ void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, int S, int rowBeg
 // The grid: rays every S pixels (S = 2 or 4) at the corners of S x S blocks, each pixel then
 // the bilinear blend of its block's corners, dithered. Corners off the Earth and its glow
 // are space, so the limb and the glow's edge come out antialiased.
-void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, int S, int rowBegin, int rowEnd, EarthScratch& scratch,
-               uint32_t& samples) {
+void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, int S, int rowBegin, int rowEnd,
+               EarthScratch& scratch, uint32_t& samples) {
     const int W = cv.w, H = std::min(cv.h, rowEnd);
     const int shift = S == 2 ? 1 : 2;
     const int cols = W / S + 2;  // corners 0 .. ceil(W / S)
@@ -331,10 +543,23 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, int S, int rowBegin
         samples += (uint32_t)n;
     };
     auto pad = [&](Row& gr, int lo, int hi) {  // space at [lo, hi) outside the row's own rays
-        for (int gx = lo; gx < hi; ++gx)
-            if (gx < gr.lo || gx >= gr.hi) gr.r[gx] = spR, gr.g[gx] = spG, gr.b[gx] = spB;
+        auto put = [&](int a, int b) {
+            for (int gx = a; gx < b; ++gx) gr.r[gx] = spR, gr.g[gx] = spG, gr.b[gx] = spB;
+        };
+        if (gr.lo >= gr.hi) {
+            put(lo, hi);
+        } else {
+            put(lo, std::min(hi, gr.lo));
+            put(std::max(lo, gr.hi), hi);
+        }
     };
 
+    // S = 4: each block row in one call (kernels::blockRow4); the dither rows are kBayer's 0-3,
+    // the block rows starting at multiples of 4. Else row by row.
+    const bool rows4 = S == 4 && W <= kernels::kMaxWidth4;
+    int32_t th4[4][8];
+    for (int r = 0; r < 4; ++r)
+        for (int k = 0; k < 8; ++k) th4[r][k] = (kBayer[r][k & 3] << 10) + 8;
     int by = (std::max(0, rowBegin) + S - 1) / S;  // block rows belong to the band holding their first row
     Row* top = &scratch.rows[0];
     Row* bot = &scratch.rows[1];
@@ -353,10 +578,17 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, int S, int rowBegin
         }
         const int pa = std::min(W, bxa * S), pb = std::min(W, bxb * S);
         const int y0 = by * S, rows = std::min(S, cv.h - y0);
+        if (rows4) {
+            for (int r = 0; r < rows; ++r) fillSides(cv, clean, y0 + r, pa, pb, bg);
+            if (bxb > bxa)
+                kernels::blockRow4(top->r, bot->r, EarthScratch::kCols, bxa, bxb, W, rows, th4, cv.swap, cv.row(y0),
+                                   cv.stride, scratch.work4);
+            std::swap(top, bot);
+            continue;
+        }
         for (int r = 0; r < rows; ++r) {
             uint16_t* row = cv.row(y0 + r);
-            kernels::fill565(row, pa, bg);
-            kernels::fill565(row + pb, W - pb, bg);
+            fillSides(cv, clean, y0 + r, pa, pb, bg);
             if (bxb <= bxa) continue;
             const int fy = ((2 * r + 1) << 7) >> shift;  // the row's centre, 0..256
             const int n = bxb + 1 - bxa;
@@ -375,16 +607,23 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, int S, int rowBegin
     }
 }
 
-void drawSpaceAndEarth(const Scene& s, const Camera& cam, const Style& st, const Canvas& cv, int rowBegin, int rowEnd,
-                       EarthScratch* scratch, uint32_t& samples) {
+void drawSpaceAndEarth(const Scene& s, const Camera& cam, const Style& st, const Canvas& cv, PageMemory* mem,
+                       int rowBegin, int rowEnd, EarthScratch* scratch, uint32_t& samples) {
     EarthPass ep(s, cam, st);
     const uint16_t bg = cv.enc(to565(st.space));
+    uint32_t* clean = nullptr;
+    if (memoryReady(mem, cv)) {
+        if (mem->bg == bg)
+            clean = mem->clean;
+        else  // drawn in another colour than prepareMemory() was told: these rows known for nothing
+            for (int y = std::max(0, rowBegin); y < std::min(cv.h, rowEnd); ++y) mem->clean[y] = 0;
+    }
     const int S = blockSize(cam, st);
     if (st.blend && (S == 2 || S == 4) && cv.w / S + 2 <= EarthScratch::kCols) {
         static EarthScratch shared;
-        earthGrid(ep, cv, bg, S, rowBegin, rowEnd, scratch ? *scratch : shared, samples);
+        earthGrid(ep, cv, bg, clean, S, rowBegin, rowEnd, scratch ? *scratch : shared, samples);
     } else {
-        earthBlocks(ep, cv, bg, S, rowBegin, rowEnd, samples);
+        earthBlocks(ep, cv, bg, clean, S, rowBegin, rowEnd, samples);
     }
 }
 
@@ -416,13 +655,13 @@ const Star* starField() {
     return stars;
 }
 
-void drawStars(const Scene& s, const Camera& cam, const Style& st, const Canvas& cv) {
+void drawStars(const Scene& s, const Camera& cam, const Style& st, Emitter& em) {
+    const Canvas& cv = em.cv;
     const Star* stars = starField();
     const float cg = std::cos(s.gmstRad), sg = std::sin(s.gmstRad);
     const Vec3f E = cam.eye;
     const float rg = glowRadius(cam, st);
     const float Kg = dot(E, E) - rg * rg;
-    const uint16_t c = to565(0xdfe8f2);
     const float f2 = 2 * cam.focal;
     for (int i = 0; i < kStars; ++i) {
         const Vec3f t = stars[i].dir;
@@ -434,22 +673,14 @@ void drawStars(const Scene& s, const Camera& cam, const Style& st, const Canvas&
         const float sx = cam.cx + f2 * dot(d, cam.right) / den;
         const float sy = cam.cy - f2 * dot(d, cam.up) / den;
         if (sx < 0 || sy < 0 || sx >= cv.w || sy >= cv.h) continue;
-        const int x = (int)sx, y = (int)sy;
-        const float a = stars[i].level * 0.8f;
-        cv.blend(x, y, c, a);
-        if (a > 0.5f) {
-            cv.blend(x + 1, y, c, a * 0.3f);
-            cv.blend(x - 1, y, c, a * 0.3f);
-            cv.blend(x, y + 1, c, a * 0.3f);
-            cv.blend(x, y - 1, c, a * 0.3f);
-        }
+        em.dot((int)sx, (int)sy, stars[i].level * 0.8f);
     }
 }
 
 // --- Lines on the sphere --------------------------------------------------------------------
 struct SphereLiner {
     const Camera& cam;
-    const Canvas& cv;
+    Emitter& em;
     uint16_t color;
     float alpha, width;
     uint32_t* segments;
@@ -469,7 +700,7 @@ struct SphereLiner {
                 return;
             }
         }
-        drawLine(cv, xp, yp, xq, yq, color, alpha, width);
+        em.line(xp, yp, xq, yq, color, alpha, width);
         ++*segments;
     }
 
@@ -483,6 +714,7 @@ struct SphereLiner {
         if (!project(cam, p, xp, yp) || !project(cam, q, xq, yq)) return;
         // Both off the same side of the screen: nothing to draw.
         const float m = 4 * width + 64;
+        const Canvas& cv = em.cv;
         if ((xp < -m && xq < -m) || (yp < -m && yq < -m) || (xp > cv.w + m && xq > cv.w + m) ||
             (yp > cv.h + m && yq > cv.h + m))
             return;
@@ -558,7 +790,7 @@ void satAxes(const Scene& s, Vec3f& along, Vec3f& across, Vec3f& up) {
 // A small flat-shaded model: a body box and two solar wings on a truss across the track,
 // the wings turned to face the Sun. Drawn far side first. Its size is a symbol's (a fixed
 // share of the distance from the eye), not the satellite's own.
-void drawSatelliteModel(const Scene& s, const Camera& cam, const Canvas& cv) {
+void drawSatelliteModel(const Scene& s, const Camera& cam, Emitter& em) {
     Vec3f al, ac, up;
     satAxes(s, al, ac, up);
     const Vec3f C = s.sat;
@@ -613,7 +845,7 @@ void drawSatelliteModel(const Scene& s, const Camera& cam, const Canvas& cv) {
     // The truss first, under everything.
     float x0, y0, x1, y1;
     if (project(cam, C - ac * (5.6f * b), x0, y0) && project(cam, C + ac * (5.6f * b), x1, y1))
-        drawLine(cv, x0, y0, x1, y1, to565(0x8a96a3), 1.0f, 2.0f);
+        em.line(x0, y0, x1, y1, to565(0x8a96a3), 1.0f, 2.0f);
     for (int i = 0; i < nf; ++i) {
         const Face& f = faces[i];
         float xs[4], ys[4];
@@ -622,19 +854,19 @@ void drawSatelliteModel(const Scene& s, const Camera& cam, const Canvas& cv) {
         if (!ok) continue;
         const float l = shade(f.n);
         const Rgb c = {f.colour.r * l, f.colour.g * l, f.colour.b * l};
-        fillConvex(cv, xs, ys, 4, to565(c));
+        em.convex(xs, ys, 4, to565(c));
         if (f.panel) {
             // A frame and a centre line, lighter, as the cells' edges catch the light.
             const uint16_t edge = to565(Rgb{c.r * 1.5f + 30, c.g * 1.5f + 30, c.b * 1.5f + 30});
-            for (int k = 0; k < 4; ++k) drawLine(cv, xs[k], ys[k], xs[(k + 1) % 4], ys[(k + 1) % 4], edge, 0.9f, 1.0f);
-            drawLine(cv, (xs[0] + xs[3]) * 0.5f, (ys[0] + ys[3]) * 0.5f, (xs[1] + xs[2]) * 0.5f, (ys[1] + ys[2]) * 0.5f,
-                     edge, 0.6f, 1.0f);
+            for (int k = 0; k < 4; ++k) em.line(xs[k], ys[k], xs[(k + 1) % 4], ys[(k + 1) % 4], edge, 0.9f, 1.0f);
+            em.line((xs[0] + xs[3]) * 0.5f, (ys[0] + ys[3]) * 0.5f, (xs[1] + xs[2]) * 0.5f, (ys[1] + ys[2]) * 0.5f, edge,
+                    0.6f, 1.0f);
         }
     }
 }
 
 // The pulled-back marker in the satellite's view: a dot with wings across its track.
-void drawSatelliteIcon(const Scene& s, const Camera& cam, const Canvas& cv, uint32_t colour, float x, float y) {
+void drawSatelliteIcon(const Scene& s, const Camera& cam, Emitter& em, uint32_t colour, float x, float y) {
     float tx = 1, ty = 0, ax, ay;
     if (project(cam, s.sat + s.satVel * 0.02f, ax, ay)) {
         const float l = std::sqrt((ax - x) * (ax - x) + (ay - y) * (ay - y));
@@ -642,10 +874,10 @@ void drawSatelliteIcon(const Scene& s, const Camera& cam, const Canvas& cv, uint
     }
     const float px = -ty, py = tx;  // the panels lie across the track
     const uint16_t panel = to565(0x9ecbff);
-    drawLine(cv, x - px * 12, y - py * 12, x + px * 12, y + py * 12, to565(0x101418), 0.6f, 6.0f);
-    drawLine(cv, x - px * 11, y - py * 11, x - px * 4, y - py * 4, panel, 1.0f, 3.5f);
-    drawLine(cv, x + px * 4, y + py * 4, x + px * 11, y + py * 11, panel, 1.0f, 3.5f);
-    drawCircle(cv, x, y, 3.2f, to565(colour), 1.0f);
+    em.line(x - px * 12, y - py * 12, x + px * 12, y + py * 12, to565(0x101418), 0.6f, 6.0f);
+    em.line(x - px * 11, y - py * 11, x - px * 4, y - py * 4, panel, 1.0f, 3.5f);
+    em.line(x + px * 4, y + py * 4, x + px * 11, y + py * 11, panel, 1.0f, 3.5f);
+    em.circle(x, y, 3.2f, to565(colour), 1.0f);
 }
 
 const Style& styleOr(const Style* style) {
@@ -653,7 +885,7 @@ const Style& styleOr(const Style* style) {
     return style ? *style : kDefault;
 }
 Canvas canvasOf(const Frame& f) {
-    return Canvas{f.pixels, f.width, f.height, f.stride > 0 ? f.stride : f.width, f.swapBytes};
+    return Canvas{f.pixels, f.width, f.height, f.stride > 0 ? f.stride : f.width, f.swapBytes, 0, f.height};
 }
 
 }  // namespace
@@ -837,7 +1069,7 @@ uint32_t renderEarth(const Scene& s, const View& view, const Frame& f, int rowBe
     if (!f.pixels || f.width <= 0 || f.height <= 0) return 0;
     const Camera cam = frameCamera(s, view, f);
     uint32_t samples = 0;
-    drawSpaceAndEarth(s, cam, styleOr(style), canvasOf(f), rowBegin, rowEnd, scratch, samples);
+    drawSpaceAndEarth(s, cam, styleOr(style), canvasOf(f), f.memory, rowBegin, rowEnd, scratch, samples);
     return samples;
 }
 
@@ -853,29 +1085,27 @@ void render(const Scene& s, const View& view, const Frame& f, RenderInfo* info, 
     out.earthSamples = samples;
 }
 
-void renderOverlay(const Scene& s, const View& view, const Frame& f, RenderInfo* info, const Style* style) {
-    const Style& st = styleOr(style);
-    RenderInfo local;
-    RenderInfo& out = info ? *info : local;
+namespace {
+// The overlay's pieces, in the order they are drawn, into the emitter: drawn at once or listed.
+void overlayInto(const Scene& s, const View& view, const Frame& f, Emitter& em, RenderInfo& out, const Style& st) {
     out = RenderInfo();
-    if (!f.pixels || f.width <= 0 || f.height <= 0) return;
     const uint32_t t0 = nowUs();
     View v = view;
     clampView(v);
     const Camera cam = frameCamera(s, v, f);
     const bool chase = v.mode == ViewMode::Chase && s.satValid;
-    const Canvas cv = canvasOf(f);
+    const Canvas& cv = em.cv;
     out.focalPx = cam.focal;
     out.discRadiusPx = discRadiusPx(cam);
     out.blockSize = blockSize(cam, st);
-    if (st.stars) drawStars(s, cam, st, cv);
+    if (st.stars) drawStars(s, cam, st, em);
     const uint32_t t3 = nowUs();
     out.usStars = t3 - t0;
 
     uint32_t segs = 0;
     if (st.graticule) {
         const Graticule& g = graticule();
-        SphereLiner L{cam, cv, to565(st.grid), st.gridAlpha, 1.0f, &segs};
+        SphereLiner L{cam, em, to565(st.grid), st.gridAlpha, 1.0f, &segs};
         for (auto& m : g.meridians)
             for (int i = 1; i < Graticule::kMeridianPts; ++i) L.piece(m[i - 1], m[i]);
         for (auto& p : g.parallels)
@@ -883,7 +1113,7 @@ void renderOverlay(const Scene& s, const View& view, const Frame& f, RenderInfo*
     }
 
     {
-        SphereLiner L{cam, cv, to565(st.coast), st.coastAlpha, 1.1f, &segs};
+        SphereLiner L{cam, em, to565(st.coast), st.coastAlpha, 1.1f, &segs};
         constexpr float q = 1.0f / 32767.0f;
         for (int l = 0; l < kCoastLineCount; ++l) {
             const int a = kCoastLineStart[l], b = kCoastLineStart[l + 1];
@@ -912,7 +1142,7 @@ void renderOverlay(const Scene& s, const View& view, const Frame& f, RenderInfo*
         Vec3f e1 = cross(c, std::fabs(c.z) < 0.9f ? Vec3f{0, 0, 1} : Vec3f{1, 0, 0});
         e1 = normalize(e1);
         const Vec3f e2 = cross(c, e1);
-        SphereLiner L{cam, cv, to565(st.footprint), st.footprintAlpha, 1.6f, &segs};
+        SphereLiner L{cam, em, to565(st.footprint), st.footprintAlpha, 1.6f, &segs};
         Vec3f prev = c * cl + e1 * sl;
         for (int i = 1; i <= kFootprintPts; ++i) {
             const Vec3f p = c * cl + (e1 * cs[i] + e2 * sn[i]) * sl;
@@ -922,8 +1152,8 @@ void renderOverlay(const Scene& s, const View& view, const Frame& f, RenderInfo*
 
         // The ground track: the past dim, the future bright, joined at the sub-point now.
         const uint16_t tc = to565(st.track);
-        SphereLiner past{cam, cv, tc, st.trackPastAlpha, 1.6f, &segs};
-        SphereLiner future{cam, cv, tc, st.trackFutureAlpha, 2.4f, &segs};
+        SphereLiner past{cam, em, tc, st.trackPastAlpha, 1.6f, &segs};
+        SphereLiner future{cam, em, tc, st.trackFutureAlpha, 2.4f, &segs};
         const int now = std::max(0, std::min(s.trackNow, s.trackCount));
         for (int i = 1; i < now; ++i)
             if (s.track[i - 1].valid && s.track[i].valid) past.segment(s.track[i - 1].dir, s.track[i].dir);
@@ -939,9 +1169,9 @@ void renderOverlay(const Scene& s, const View& view, const Frame& f, RenderInfo*
     float x, y;
     if (s.hasHome && facesEye(cam, s.home) && project(cam, s.home, x, y) && onScreen(x, y)) {
         out.home = {x, y, true};
-        drawCircle(cv, x, y, 7.5f, to565(0x101418), 0.55f, true, 4.0f);
-        drawCircle(cv, x, y, 7.5f, to565(st.home), 0.95f, true, 2.0f);
-        drawCircle(cv, x, y, 2.8f, to565(st.homeDot), 1.0f);
+        em.circle(x, y, 7.5f, to565(0x101418), 0.55f, true, 4.0f);
+        em.circle(x, y, 7.5f, to565(st.home), 0.95f, true, 2.0f);
+        em.circle(x, y, 2.8f, to565(st.homeDot), 1.0f);
     }
     if (s.satValid) {
         const Vec3f c = normalize(s.sat);
@@ -950,22 +1180,137 @@ void renderOverlay(const Scene& s, const View& view, const Frame& f, RenderInfo*
         const bool satShown = !behindEarth(cam, s.sat) && project(cam, s.sat, x, y) && onScreen(x, y);
         if (subShown) {
             out.subPoint = {sx, sy, true};
-            drawCircle(cv, sx, sy, 5.5f, to565(0x101418), 0.6f, true, 2.0f);
-            drawCircle(cv, sx, sy, 4.5f, to565(st.subPoint), 1.0f);
+            em.circle(sx, sy, 5.5f, to565(0x101418), 0.6f, true, 2.0f);
+            em.circle(sx, sy, 4.5f, to565(st.subPoint), 1.0f);
         }
         // The satellite itself: its model in the chase view; in the satellite's view, a
         // marker once the eye has pulled back off it.
         if (satShown && (chase || v.zoom > 1.02f)) {
             out.satellite = {x, y, true};
             if (chase)
-                drawSatelliteModel(s, cam, cv);
+                drawSatelliteModel(s, cam, em);
             else
-                drawSatelliteIcon(s, cam, cv, st.satellite, x, y);
+                drawSatelliteIcon(s, cam, em, st.satellite, x, y);
         }
     }
+    (void)cv;
     const uint32_t t4 = nowUs();
     out.usLines = t4 - t3;
     out.usTotal = t4 - t0;  // render() adds the Earth's
+}
+}  // namespace
+
+void renderOverlay(const Scene& s, const View& view, const Frame& f, RenderInfo* info, const Style* style) {
+    RenderInfo local;
+    RenderInfo& out = info ? *info : local;
+    if (!f.pixels || f.width <= 0 || f.height <= 0) {
+        out = RenderInfo();
+        return;
+    }
+    const Canvas cv = canvasOf(f);
+    Emitter em{cv, nullptr, memoryReady(f.memory, cv) ? f.memory : nullptr, to565(0xdfe8f2)};
+    overlayInto(s, view, f, em, out, styleOr(style));
+}
+
+namespace {
+// The list's bins: each item's (and star's) index under every bin of rows it may touch, in order
+// (a count, then a place for each). Too many: no bins.
+void binOverlay(OverlayList& L, int height, int bandRows) {
+    L.binRows = L.bins = 0;
+    if (bandRows <= 0) return;
+    const int bins = (height + bandRows - 1) / bandRows;
+    if (bins > OverlayList::kMaxBins) return;
+    auto range = [&](int y0, int y1, int& b0, int& b1) {
+        b0 = std::max(0, y0) / bandRows, b1 = std::min(height - 1, y1) / bandRows;
+        return y1 >= 0 && y0 < height && b0 <= b1;
+    };
+    uint16_t* starts[2] = {L.binStart, L.dotStart};
+    uint16_t* outs[2] = {L.binned, L.binnedDots};
+    const int caps[2] = {OverlayList::kMaxBinned, 2 * OverlayList::kMaxDots};
+    for (int k = 0; k < 2; ++k) {
+        const int n = k ? L.dots : L.items;
+        uint16_t* st = starts[k];
+        int count[OverlayList::kMaxBins + 1] = {};
+        for (int i = 0; i < n; ++i) {
+            int b0, b1;
+            const int y0 = k ? L.dot[i].y - 1 : L.item[i].y0, y1 = k ? L.dot[i].y + 1 : L.item[i].y1;
+            if (range(y0, y1, b0, b1))
+                for (int b = b0; b <= b1; ++b) ++count[b];
+        }
+        int total = 0;
+        for (int b = 0; b < bins; ++b) st[b] = (uint16_t)total, total += count[b];
+        if (total > caps[k]) return;
+        st[bins] = (uint16_t)total;
+        int at[OverlayList::kMaxBins];
+        for (int b = 0; b < bins; ++b) at[b] = st[b];
+        for (int i = 0; i < n; ++i) {
+            int b0, b1;
+            const int y0 = k ? L.dot[i].y - 1 : L.item[i].y0, y1 = k ? L.dot[i].y + 1 : L.item[i].y1;
+            if (range(y0, y1, b0, b1))
+                for (int b = b0; b <= b1; ++b) outs[k][at[b]++] = (uint16_t)i;
+        }
+    }
+    L.binRows = bandRows, L.bins = bins;
+}
+}  // namespace
+
+bool buildOverlay(const Scene& s, const View& view, const Frame& f, OverlayList& list, RenderInfo* info,
+                  const Style* style, int bandRows) {
+    list.dots = list.items = list.polys = 0;
+    list.binRows = list.bins = 0;
+    list.full = false;
+    list.dotColour = to565(0xdfe8f2);
+    if (!f.pixels || f.width <= 0 || f.height <= 0) {
+        list.info = RenderInfo();
+        if (info) *info = list.info;
+        return true;
+    }
+    const Canvas cv = canvasOf(f);
+    Emitter em{cv, &list, nullptr, list.dotColour};
+    overlayInto(s, view, f, em, list.info, styleOr(style));
+    if (info) *info = list.info;
+    if (!list.full) binOverlay(list, f.height, bandRows);
+    return !list.full;
+}
+
+void drawOverlay(const OverlayList& list, const Frame& f, int rowBegin, int rowEnd) {
+    if (list.full || !f.pixels || f.width <= 0 || f.height <= 0) return;
+    Canvas cv = canvasOf(f);
+    cv.ylo = std::max(0, rowBegin), cv.yhi = std::min(f.height, rowEnd);
+    if (cv.ylo >= cv.yhi) return;
+    PageMemory* mem = memoryReady(f.memory, cv) ? f.memory : nullptr;
+    const int B = list.binRows, bin = B > 0 ? cv.ylo / B : -1;
+    if (B > 0 && cv.ylo % B == 0 && bin < list.bins && (cv.yhi == cv.ylo + B || (cv.yhi == f.height && cv.yhi < cv.ylo + B))) {
+        for (int k = list.dotStart[bin]; k < list.dotStart[bin + 1]; ++k)
+            drawDot(cv, list.dot[list.binnedDots[k]], list.dotColour, mem);
+        for (int k = list.binStart[bin]; k < list.binStart[bin + 1]; ++k)
+            drawItem(cv, list.item[list.binned[k]], list.poly, mem);
+        return;
+    }
+    for (int i = 0; i < list.dots; ++i) drawDot(cv, list.dot[i], list.dotColour, mem);
+    for (int i = 0; i < list.items; ++i) drawItem(cv, list.item[i], list.poly, mem);
+}
+
+void prepareMemory(PageMemory& m, const Frame& f, const Style* style) {
+    const Canvas cv = canvasOf(f);
+    const uint16_t bg = cv.enc(to565(styleOr(style).space));
+    const bool fits = f.pixels && f.width > 0 && f.width <= PageMemory::kMaxWidth && f.height > 0 &&
+                      f.height <= PageMemory::kMaxRows;
+    if (!fits) {
+        m.forget();
+        return;
+    }
+    if (!(m.pixels == f.pixels && m.width == cv.w && m.height == cv.h && m.stride == cv.stride && m.bg == bg)) {
+        m.pixels = f.pixels, m.width = cv.w, m.height = cv.h, m.stride = cv.stride, m.bg = bg;
+        for (int y = 0; y < f.height; ++y) m.clean[y] = 0;
+    }
+    m.ready = true;
+}
+
+void markDrawn(PageMemory& m, const Frame& f, int x, int y, int w, int h) {
+    const Canvas cv = canvasOf(f);
+    if (!memoryReady(&m, cv) || w <= 0 || h <= 0) return;
+    memoryDrawn(m, cv, x, y, x + w - 1, y + h - 1);
 }
 
 }  // namespace globe

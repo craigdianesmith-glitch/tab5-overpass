@@ -6,16 +6,19 @@
 //   check rows [seed [reps]]  random rows (reps per width, 24 by default): every width 0..1280, both S, both byte orders, odd
 //                           starts and alignments, values from real to extreme
 //   check lerp [seed]       lerpColumns likewise
+//   check rows4 [seed [n]]  blockRow4 (a block row's columns and blocks in one) against blockRow4C
 //   check shade [seed [spans]]  shadeSpan (globe_kernels_fpu.S) against shadeSpanC: random
 //                           cameras, rows, colours and light, spans of 0..322 rays at any
 //                           alignment, outputs and their guards compared
 //   check fill [seed]       fill565 against fill565C: every length to 1292, every alignment
-//   check line [seed [n]]   lineSpan against lineSpanC: random frames and lines, edges and all
+//   check line [seed [n]]   lineSpan against lineSpanC: random frames and lines, edges and all, the
+//                           whole frame's rows or a band of them
 //   check kat               test/test_globe/shade_kat.h's rays: C and assembly give its hash
 //   check frames            whole frames of both views, PIE on and off
 //   check bench WHAT REPS PIE   for instruction counts (run.sh COUNT=1): WHAT is expand4,
 //                           expand2, lerp (a row), or sat, chase, sat2 (S = 2): the Earth of a
-//                           1280x720 frame; sat+, chase+, sat2+ the whole frame
+//                           1280x720 frame; sat+, chase+, sat2+ the whole frame; page-sat,
+//                           page-chase: whole frames as the Tab5's page mode draws them
 //
 // Exits 0 only if nothing differs.
 #include <algorithm>
@@ -196,6 +199,69 @@ int checkLerp() {
     return bad == 0 ? 0 : 1;
 }
 
+// Block rows (blockRow4: the columns of four pixel rows and their blocks in one): random grid
+// rows - the renderer's values or any int16, extremes too - at any column, frames to 736 wide at
+// any 2-byte alignment and stride (16-byte rows or not), 1-4 rows, both byte orders, random
+// dither; the whole buffer and its guards compared with blockRow4C's.
+int checkRows4(int reps) {
+    using kernels::kWork4;
+    constexpr int kW = kernels::kMaxWidth4, kRowsMax = 4, kStr = kW + 24, G = 64;
+    static EarthScratch::Row top, bot;
+    static std::vector<uint16_t> ref((size_t)kStr * kRowsMax + 2 * G), got(ref.size());
+    static int32_t workA[kWork4 + 8], workB[kWork4 + 8];
+    long calls = 0, viaAsm = 0, bad = 0, px = 0;
+    for (int rep = 0; rep < reps; ++rep) {
+        const int W = rep < 40 ? 720 : range(4, kW);
+        // Mostly rows of whole 16 bytes (where the assembly can go), now and then not.
+        const int stride = (rnd() & 3) ? ((W + 7) & ~7) + 8 * range(0, 2) : W + range(0, 23);
+        const int rows = (rnd() & 3) ? 4 : range(1, 4);
+        const int blocks = (W + 3) / 4;
+        int bxa = (rnd() & 1) ? 0 : range(0, blocks), bxb = (rnd() & 1) ? blocks : range(bxa, blocks);
+        if (rep < 40) bxa = rep & 1, bxb = blocks - (rep & 2);
+        const int mode = rnd() % 3;
+        for (int i = 0; i < EarthScratch::kCols; ++i) {
+            int16_t* t[6] = {top.r, top.g, top.b, bot.r, bot.g, bot.b};
+            for (int c = 0; c < 6; ++c)
+                t[c][i] = mode == 0 ? (int16_t)range(0, (c % 3 == 1 ? 63 : 31) * 64)
+                          : mode == 1 ? (int16_t)rnd()
+                                      : (int16_t)((rnd() & 1) ? 32767 - (int)(rnd() & 3) : -32768 + (int)(rnd() & 3));
+        }
+        int32_t th[4][8];
+        for (int r = 0; r < 4; ++r)
+            for (int k = 0; k < 4; ++k) {
+                static const uint8_t bay[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+                th[r][k] = th[r][k + 4] = (rnd() & 3) ? (bay[r][k] << 10) + 8 : range(-(1 << 29), 1 << 29);
+            }
+        const bool swap = (rnd() & 1) != 0;
+        const int off = (rnd() & 3) ? 4 * range(0, 1) : range(0, 7);
+        for (size_t i = 0; i < ref.size(); ++i) ref[i] = got[i] = (uint16_t)rnd();
+        for (int i = 0; i < kWork4 + 8; ++i) workA[i] = workB[i] = (int32_t)rnd();
+        uint16_t* r0 = reinterpret_cast<uint16_t*>(((uintptr_t)(ref.data() + G) + 15) & ~(uintptr_t)15) + off;
+        uint16_t* g0 = got.data() + (r0 - ref.data());
+        const int wo = range(0, 3);  // the work at any 4-byte alignment
+        kernels::blockRow4C(top.r, bot.r, EarthScratch::kCols, bxa, bxb, W, rows, th, swap, r0, stride, workA + wo);
+        kernels::usePie = true;
+        kernels::blockRow4(top.r, bot.r, EarthScratch::kCols, bxa, bxb, W, rows, th, swap, g0, stride, workB + wo);
+        // The dispatch's own test, repeated: did the assembly take part?
+        const unsigned mis = (unsigned)((uintptr_t)(g0 + 4 * bxa) & 15);
+        const int b0 = bxa + (mis == 8 ? 1 : 0), quads = (std::min(bxb, W / 4) - b0) >> 2;
+        viaAsm += bxb + 1 - bxa > 1 && ((stride * 2) & 15) == 0 && (mis == 0 || mis == 8) && quads > 0;
+        ++calls;
+        px += (long)rows * std::max(0, std::min(W, 4 * bxb) - 4 * bxa);
+        if (ref != got) {
+            if (bad < 10) {
+                size_t i = 0;
+                while (ref[i] == got[i]) ++i;
+                printf("MISMATCH rows4 W=%d stride %d rows %d bx %d..%d mode %d swap %d off %d: first at %ld (C %04x asm %04x)\n",
+                       W, stride, rows, bxa, bxb, mode, swap, off, (long)(i - (r0 - ref.data())), ref[i], got[i]);
+            }
+            ++bad;
+        }
+    }
+    printf("rows4: %ld block rows (%ld through the assembly), %ld pixels: %ld differ\n", calls, viaAsm, px, bad);
+    return bad == 0 && viaAsm > calls / 4 ? 0 : 1;
+}
+
 // --- Spans of rays ----------------------------------------------------------------------------
 float frand(float lo, float hi) { return lo + (hi - lo) * (float)(rnd() >> 8) * (1.0f / 16777216.0f); }
 Vec3f unitRand() {
@@ -328,7 +394,13 @@ int checkLine(int lines) {
         const int w = big ? 1280 : range(1, 300), h = big ? 720 : range(1, 200), stride = w + ((rnd() & 1) ? 0 : range(1, 9));
         const size_t total = (size_t)stride * h + 2 * G;
         kernels::LineSpan l;
-        l.px = nullptr, l.stride = stride, l.w = w, l.h = h;
+        l.px = nullptr, l.stride = stride, l.w = w;
+        // The whole frame's rows, or a band of them (as drawOverlay() draws), empty now and then.
+        l.ylo = 0, l.yhi = h;
+        if (rnd() & 1) {
+            l.ylo = range(0, h), l.yhi = range(l.ylo, h);
+            if ((rnd() & 7) == 0) l.yhi = l.ylo;
+        }
         l.steep = (rnd() & 1) != 0;
         const int limI = l.steep ? h : w, limJ = l.steep ? w : h;
         const float x0 = frand(-20, limI + 20), x1 = x0 + frand(0, limI + 20);
@@ -393,25 +465,31 @@ struct FrameCase {
     double dtHours;  // from the base time
     int w, h, stride, pixOff;
     bool swap, bands;
+    int turn = 0;  // Frame::turn: 1 the Tab5's pages (720 x 1280, the screen turned)
 };
 
 std::vector<uint16_t> renderOnce(const Scene& sc, const FrameCase& fc, bool pie, uint32_t* hashOut) {
     std::vector<uint16_t> buf((size_t)fc.stride * fc.h + 24, 0x5a5a);
     uint16_t* base = reinterpret_cast<uint16_t*>(((uintptr_t)buf.data() + 2 + 15) / 16 * 16);  // as the Tab5's
-    Frame f{base + fc.pixOff, fc.w, fc.h, fc.stride, fc.swap};
+    Frame f{base + fc.pixOff, fc.w, fc.h, fc.stride, fc.swap, fc.turn};
     View v;
     v.mode = fc.mode, v.zoom = fc.zoom, v.yawDeg = fc.yaw, v.pitchDeg = fc.pitch;
     Style st;
     st.shadeStep = fc.step;
     kernels::usePie = pie;
     if (fc.bands) {
-        // As the Tab5 draws it: alternate 48-row bands, each core its own scratch (from a heap
-        // that gives 4-byte alignment).
+        // As the Tab5 draws it: 48-row bands, each core its own scratch (from a heap that gives
+        // 4-byte alignment), each band's overlay from the list right after its Earth.
         static std::vector<uint8_t> mem(2 * sizeof(EarthScratch) + 64);
+        static OverlayList list;
         EarthScratch* s0 = reinterpret_cast<EarthScratch*>(((uintptr_t)mem.data() + 15) / 16 * 16 + 4);
         EarthScratch* s1 = reinterpret_cast<EarthScratch*>((uintptr_t)s0 + sizeof(EarthScratch) + 8);
-        for (int y = 0, i = 0; y < fc.h; y += 48, ++i) renderEarth(sc, v, f, y, std::min(fc.h, y + 48), &st, i & 1 ? s1 : s0);
-        renderOverlay(sc, v, f, nullptr, &st);
+        const bool ok = buildOverlay(sc, v, f, list, nullptr, &st);
+        for (int y = 0, i = 0; y < fc.h; y += 48, ++i) {
+            renderEarth(sc, v, f, y, std::min(fc.h, y + 48), &st, i & 1 ? s1 : s0);
+            if (ok) drawOverlay(list, f, y, std::min(fc.h, y + 48));
+        }
+        if (!ok) renderOverlay(sc, v, f, nullptr, &st);
     } else {
         render(sc, v, f, nullptr, &st);
     }
@@ -450,6 +528,15 @@ int checkFrames() {
         {"frame at +8 bytes", ViewMode::Chase, 1, 0, 0, 0, 0, 1280, 720, 1280, 4, true, true},
         {"frame at +4 bytes S=2", ViewMode::Satellite, 1, 0, 0, 2, 0, 1280, 720, 1280, 2, true, true},
         {"small 320x240", ViewMode::Satellite, 1, 0, 0, 0, 0, 320, 240, 320, 0, true, false},
+        // The Tab5's pages: portrait, the screen turned, native byte order.
+        {"page satellite", ViewMode::Satellite, 1, 0, 0, 0, 0, 720, 1280, 720, 0, false, true, 1},
+        {"page satellite +9h", ViewMode::Satellite, 1, 20, -10, 0, 9, 720, 1280, 720, 0, false, true, 1},
+        {"page chase", ViewMode::Chase, 1, 0, 0, 0, 0, 720, 1280, 720, 0, false, true, 1},
+        {"page chase +6h", ViewMode::Chase, 1, 60, 10, 0, 6, 720, 1280, 720, 0, false, true, 3},
+        {"page chase whole", ViewMode::Chase, 2, -30, 20, 0, 15, 720, 1280, 720, 0, false, false, 1},
+        {"page zoom 3 (S=2)", ViewMode::Satellite, 3, 0, 0, 0, 3, 720, 1280, 720, 0, false, true, 1},
+        {"page swapped +8 bytes", ViewMode::Chase, 1, 0, 0, 0, 0, 720, 1280, 720, 4, true, true, 1},
+        {"page 704 wide", ViewMode::Satellite, 1, 0, 0, 4, 2, 704, 1240, 712, 2, false, true, 1},
     };
     int bad = 0, frames = 0;
     long pixels = 0;
@@ -504,14 +591,36 @@ int bench(const char* what, int reps, bool pie) {
     Scene sc;
     buildScene(*sat, astro::Observer{55.8642, -4.2518, 40}, jd0, sc);
     // The Earth alone (as the Tab5's two cores draw it: 48-row bands), or with the overlay
-    // (stars, lines, the satellite) as well: WHAT ends in "+".
-    alignas(16) static uint16_t px[1280 * 720];  // as the Tab5's frame
-    const Frame f{px, 1280, 720, 1280, true};
+    // (stars, lines, the satellite) as well: WHAT ends in "+". page-sat, page-chase: the Tab5's
+    // page mode as GlobeScreen draws it - three 720 x 1280 pages in turn with their memory, the
+    // overlay's list drawn into each band after its Earth, a frame 4 s of 60x on from the last.
     View v;
-    if (!strncmp(what, "chase", 5)) v.mode = ViewMode::Chase;
+    if (!strncmp(what, "chase", 5) || !strcmp(what, "page-chase")) v.mode = ViewMode::Chase;
     Style st;
     if (!strncmp(what, "sat2", 4)) st.shadeStep = 2;
     static EarthScratch s0, s1;
+    if (!strncmp(what, "page-", 5)) {
+        static std::vector<uint16_t> pages(3 * 720 * 1280 + 32);
+        uint16_t* p0 = reinterpret_cast<uint16_t*>(((uintptr_t)pages.data() + 63) & ~(uintptr_t)63);
+        static PageMemory mems[3];
+        static OverlayList list;
+        for (int i = 0; i < reps; ++i) {
+            buildScene(*sat, astro::Observer{55.8642, -4.2518, 40}, jd0 + i * 4.0 / 86400.0, sc);
+            Frame f{p0 + (size_t)(i % 3) * 720 * 1280, 720, 1280, 720, false, 1};
+            f.memory = &mems[i % 3];
+            prepareMemory(mems[i % 3], f, &st);
+            const bool ok = buildOverlay(sc, v, f, list, nullptr, &st);
+            for (int y = 0, b = 0; y < 1280; y += 48, ++b) {
+                renderEarth(sc, v, f, y, std::min(1280, y + 48), &st, b & 1 ? &s1 : &s0);
+                if (ok) drawOverlay(list, f, y, std::min(1280, y + 48));
+            }
+            if (!ok) renderOverlay(sc, v, f, nullptr, &st);
+        }
+        printf("%s x%d pie %d\n", what, reps, pie);
+        return 0;
+    }
+    alignas(16) static uint16_t px[1280 * 720];  // as the Tab5's frame
+    const Frame f{px, 1280, 720, 1280, true};
     for (int i = 0; i < reps; ++i) {
         for (int y = 0, b = 0; y < 720; y += 48, ++b) renderEarth(sc, v, f, y, y + 48, &st, b & 1 ? &s1 : &s0);
         if (what[strlen(what) - 1] == '+') renderOverlay(sc, v, f, nullptr, &st);
@@ -527,6 +636,7 @@ int main(int argc, char** argv) {
     if (argc > 2 && strcmp(what, "bench")) g_seed = (uint32_t)strtoul(argv[2], nullptr, 0) | 1;
     if (!strcmp(what, "rows")) return checkRows(argc > 3 ? std::max(4, atoi(argv[3])) : 24);
     if (!strcmp(what, "lerp")) return checkLerp();
+    if (!strcmp(what, "rows4")) return checkRows4(argc > 3 ? atoi(argv[3]) : 20000);
     if (!strcmp(what, "shade")) return checkShade(argc > 3 ? atoi(argv[3]) : 20000);
     if (!strcmp(what, "fill")) return checkFill();
     if (!strcmp(what, "kat")) return checkKat();

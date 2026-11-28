@@ -180,6 +180,172 @@ globe_expand4_pie:
     .size   globe_expand4_pie, .-globe_expand4_pie
 
 // ---------------------------------------------------------------------------------------------
+// void globe_rows4_pie(const GlobeRows4K* k);
+//
+// blockRow4 (globe_kernels.cpp): a block row of the grid with S = 4, its pixel rows' columns and
+// then their blocks. First the columns, eight at a time for each channel, all four rows at once:
+// lerpColumns' (top << 8) + (bot - top) fy with fy = 32 + 64 r is c0 = 256 top + E for row 0,
+// E = 32 bot - 32 top, and each next row's is the last plus 2E - the same whole numbers, made
+// with 16 x 16 -> 32-bit multiplies (SAR 0: unshifted) and adds that never come near 2^31 (|c| <
+// 2^24 for any int16 input), stored at work + (4c + r) kWorkCols4. Then each row's four whole
+// blocks a turn as globe_expand4_pie, from those columns, with row r's dither from tab + 28 r.
+// Reads up to 16 bytes past top's and bot's last column of each channel (8 octs on), and the
+// work up to 16 bytes past the last block's column.
+// ---------------------------------------------------------------------------------------------
+.equ R4_top, 0
+.equ R4_bot, 4
+.equ R4_chan, 8
+.equ R4_work, 12
+.equ R4_octs, 16
+.equ R4_out, 20
+.equ R4_stride, 24
+.equ R4_rows, 28
+.equ R4_quads, 32
+.equ R4_q0, 36
+.equ R4_swap, 40
+.equ R4_COLS, 192 * 4                 // a row of one channel in work (kWorkCols4 int32), bytes
+.equ R4_CHAN, 4 * R4_COLS             // a channel's four rows
+
+    .align  2
+    .global globe_rows4_pie
+    .type   globe_rows4_pie, @function
+globe_rows4_pie:
+    addi    sp, sp, -64
+    sw      s0, 60(sp)
+    sw      s1, 56(sp)
+    sw      s2, 52(sp)
+    sw      s3, 48(sp)
+    sw      s4, 44(sp)
+    sw      s5, 40(sp)
+    sw      s6, 36(sp)
+    sw      s7, 32(sp)
+    sw      s8, 28(sp)
+    sw      s9, 24(sp)
+    sw      s10, 20(sp)
+    mv      s2, a0
+    li      t0, 32
+    sh      t0, 0(sp)
+    li      t0, 256
+    sh      t0, 2(sp)
+    mv      t3, sp
+    esp.vldbc.16.ip     q6, t3, 2       // 32 in every lane
+    esp.vldbc.16.ip     q7, t3, 0       // 256
+    li      a2, 0
+    esp.movx.w.sar      a2              // the products unshifted
+    lw      a0, R4_top(s2)
+    lw      a1, R4_bot(s2)
+    lw      s5, R4_chan(s2)
+    lw      s3, R4_work(s2)
+    lw      s4, R4_octs(s2)
+    li      s6, 3                       // channels
+    li      s7, R4_COLS
+.Lr4chan:
+    mv      a2, s3                      // row 0 of this channel's columns
+    add     a3, a2, s7
+    add     a4, a3, s7
+    add     a5, a4, s7
+    mv      t4, a0
+    mv      t5, a1
+    mv      t0, s4
+.Lr4oct:
+    esp.ld.128.usar.ip  q0, t4, 16
+    esp.vld.128.ip      q2, t4, 0
+    esp.src.q           q0, q0, q2      // top, 8 columns
+    esp.ld.128.usar.ip  q1, t5, 16
+    esp.vld.128.ip      q3, t5, 0
+    esp.src.q           q1, q1, q3      // bot
+    esp.vmul.s32.s16xs16 q2, q3, q1, q6 // 32 bot: q2 columns 0-3, q3 4-7
+    esp.vmul.s32.s16xs16 q4, q5, q0, q6 // 32 top
+    esp.vsub.s32        q2, q2, q4
+    esp.vsub.s32        q3, q3, q5      // E
+    esp.vmul.s32.s16xs16 q4, q5, q0, q7 // 256 top
+    esp.vadd.s32        q4, q4, q2
+    esp.vadd.s32        q5, q5, q3      // row 0 (fy 32)
+    esp.vst.128.ip      q4, a2, 16
+    esp.vst.128.ip      q5, a2, 16
+    esp.vadd.s32        q2, q2, q2
+    esp.vadd.s32        q3, q3, q3      // 2E
+    esp.vadd.s32        q4, q4, q2
+    esp.vadd.s32        q5, q5, q3      // row 1 (fy 96)
+    esp.vst.128.ip      q4, a3, 16
+    esp.vst.128.ip      q5, a3, 16
+    esp.vadd.s32        q4, q4, q2
+    esp.vadd.s32        q5, q5, q3      // row 2 (fy 160)
+    esp.vst.128.ip      q4, a4, 16
+    esp.vst.128.ip      q5, a4, 16
+    esp.vadd.s32        q4, q4, q2
+    esp.vadd.s32        q5, q5, q3      // row 3 (fy 224)
+    esp.vst.128.ip      q4, a5, 16
+    esp.vst.128.ip      q5, a5, 16
+    addi    t0, t0, -1
+    bnez    t0, .Lr4oct
+    add     a0, a0, s5                  // the next channel
+    add     a1, a1, s5
+    li      t1, R4_CHAN
+    add     s3, s3, t1
+    addi    s6, s6, -1
+    bnez    s6, .Lr4chan
+
+    // The blocks, row by row.
+    lw      s3, R4_work(s2)
+    lw      t1, R4_q0(s2)
+    add     s3, s3, t1                  // row 0's r column of block b0
+    lw      s4, R4_quads(s2)
+    lw      s6, R4_rows(s2)
+    lw      s7, R4_out(s2)
+    lw      s8, R4_stride(s2)
+    lw      s10, R4_swap(s2)
+    lw      s9, R4_work(s2)
+    li      t1, 3 * R4_CHAN
+    add     s9, s9, t1                  // row 0's tab
+    li      a3, 2                       // the shifts, for esp.movx.w.sar
+    li      t6, 3
+    li      s0, 9
+    li      s1, 14
+.Lr4row:
+    mv      a0, s3
+    li      t1, R4_CHAN
+    add     a1, a0, t1
+    add     a2, a1, t1
+    addi    t3, a0, 4
+    addi    t4, a1, 4
+    addi    t5, a2, 4
+    addi    a4, s9, 64                  // at red's mask
+    mv      a5, s7
+    mv      a7, s4
+    beqz    s10, 2f
+1:
+    QUAD4   1
+    addi    a7, a7, -1
+    bnez    a7, 1b
+    j       3f
+2:
+    QUAD4   0
+    addi    a7, a7, -1
+    bnez    a7, 2b
+3:
+    addi    s3, s3, R4_COLS
+    addi    s9, s9, 112
+    add     s7, s7, s8
+    addi    s6, s6, -1
+    bnez    s6, .Lr4row
+
+    lw      s0, 60(sp)
+    lw      s1, 56(sp)
+    lw      s2, 52(sp)
+    lw      s3, 48(sp)
+    lw      s4, 44(sp)
+    lw      s5, 40(sp)
+    lw      s6, 36(sp)
+    lw      s7, 32(sp)
+    lw      s8, 28(sp)
+    lw      s9, 24(sp)
+    lw      s10, 20(sp)
+    addi    sp, sp, 64
+    ret
+    .size   globe_rows4_pie, .-globe_rows4_pie
+
+// ---------------------------------------------------------------------------------------------
 // void globe_expand2_pie(const int32_t* r, const int32_t* g, const int32_t* b, int quads,
 //                        const int32_t* tab, uint16_t* out, int swap);
 //

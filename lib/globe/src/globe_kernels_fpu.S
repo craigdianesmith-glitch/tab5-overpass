@@ -667,27 +667,28 @@ globe_shade_fpu:
 // ---------------------------------------------------------------------------------------------
 // void globe_line_fpu(const LineSpan* l);
 //
-// lineSpanC: a line's pixels, column by column (row by row when steep). The columns off the
-// frame are cut from [i0, i1) first (the C tests each pixel; those pixels are never drawn
-// either way), and the pixels j off it are skipped. floor is fcvt.w.s rounding down, the same
-// integer as the C's (int)std::floor for any value in int's range; j + 1 and i are kept as
-// exact floats. The blend is blend565 in 32-bit registers, with the frame's byte order undone
-// before and redone after as the C's enc() does.
+// lineSpanC: a line's pixels, column by column (row by row when steep). The columns outside
+// the frame's columns or the band's rows are cut from [i0, i1) first, and each column's pixels
+// j to those inside (the C tests each pixel; the others are never drawn either way). floor is
+// fcvt.w.s rounding down, the same integer as the C's (int)std::floor for any value in int's
+// range; j + 1 and i are kept as exact floats. The blend is blend565 in 32-bit registers, with
+// the frame's byte order undone before and redone after as the C's enc() does.
 // ---------------------------------------------------------------------------------------------
 .equ L_px, 0
 .equ L_stride, 4
 .equ L_w, 8
-.equ L_h, 12
-.equ L_i0, 16
-.equ L_i1, 20
-.equ L_y0, 24
-.equ L_xoff, 28
-.equ L_slope, 32
-.equ L_hw, 36
-.equ L_alpha32, 40
-.equ L_colour, 44
-.equ L_swap, 46
-.equ L_steep, 47
+.equ L_ylo, 12
+.equ L_yhi, 16
+.equ L_i0, 20
+.equ L_i1, 24
+.equ L_y0, 28
+.equ L_xoff, 32
+.equ L_slope, 36
+.equ L_hw, 40
+.equ L_alpha32, 44
+.equ L_colour, 48
+.equ L_swap, 50
+.equ L_steep, 51
 
     .align  2
     .global globe_line_fpu
@@ -696,7 +697,8 @@ globe_line_fpu:
     lw      a1, L_i0(a0)
     lw      a2, L_i1(a0)
     lbu     t0, L_steep(a0)
-    lw      t1, L_h(a0)
+    lw      t1, L_ylo(a0)
+    lw      t3, L_yhi(a0)
     lw      t2, L_w(a0)
     lw      a3, L_px(a0)
     lw      a5, L_stride(a0)
@@ -704,24 +706,32 @@ globe_line_fpu:
     beqz    t0, 1f
     mv      a4, a5                      // steep: i the row, j the column
     li      a5, 2
-    mv      a6, t2                      // j < w
-    mv      t0, t1                      // i < h
+    li      a6, 0                       // j in [0, w)
+    mv      a7, t2
+    mv      t4, t1                      // i in [ylo, yhi)
+    mv      t0, t3
     j       2f
 1:
     li      a4, 2                       // i the column, j the row
-    mv      a6, t1                      // j < h
-    mv      t0, t2                      // i < w
+    mv      a6, t1                      // j in [ylo, yhi)
+    mv      a7, t3
+    li      t4, 0                       // i in [0, w)
+    mv      t0, t2
 2:
-    bgez    a1, 3f
-    li      a1, 0
+    bge     a1, t4, 3f
+    mv      a1, t4
 3:
     ble     a2, t0, 4f
     mv      a2, t0
 4:
     bge     a1, a2, .Lline_ret
+    addi    a7, a7, -1                  // the last j drawn
+    blt     a7, a6, .Lline_ret
     addi    sp, sp, -16
     sw      s0, 12(sp)
     sw      s1, 8(sp)
+    sw      s2, 4(sp)
+    mv      s2, a7
     mul     t1, a1, a4
     add     a3, a3, t1                  // the first column's pixel j = 0
     fcvt.s.w ft0, a1                    // i
@@ -754,13 +764,18 @@ globe_line_fpu:
     fadd.s  ft10, fa0, ft4              // bot
     fcvt.w.s t0, ft9, rdn               // j0 = floor(top)
     fcvt.w.s t6, ft10, rdn              // j1
+    bge     t0, a6, 5f
+    mv      t0, a6                      // from the first j drawn
+5:
+    ble     t6, s2, 6f
+    mv      t6, s2                      // to the last
+6:
     blt     t6, t0, .Lcolnext
     mul     t1, t0, a5
     add     t1, t1, a3                  // pixel j0
     fcvt.s.w ft11, t0                   // j
 .Lpix:
     fadd.s  fa0, ft11, ft7              // j + 1
-    bgeu    t0, a6, .Lpnext             // off the frame
     fmin.s  fa1, ft10, fa0
     fmax.s  fa2, ft9, ft11
     fsub.s  fa1, fa1, fa2               // cov
@@ -772,12 +787,12 @@ globe_line_fpu:
     sltiu   s1, t2, 32
     beqz    s1, .Lfull
     lhu     s0, 0(t1)
-    beqz    a7, 5f
+    beqz    a7, 7f
     andi    s1, s0, 255                 // to RGB565
     srli    s0, s0, 8
     slli    s1, s1, 8
     or      s0, s0, s1
-5:
+7:
     slli    s1, s0, 16
     or      s0, s0, s1
     and     s0, s0, t4                  // d
@@ -788,12 +803,12 @@ globe_line_fpu:
     and     s0, s0, t4
     srli    s1, s0, 16
     or      s0, s0, s1                  // blend565 (bits 0-15)
-    beqz    a7, 6f
+    beqz    a7, 8f
     andi    s1, s0, 255                 // back to the frame's order: of what lands in
     srli    s0, s0, 8                   // bits 8-15, bits 13-15 are green's low three both
     slli    s1, s1, 8                   // ways (bit 21 of the spread and bit 5), so no mask
     or      s0, s0, s1
-6:
+8:
     sh      s0, 0(t1)
 .Lpnext:
     fmv.s   ft11, fa0
@@ -807,6 +822,7 @@ globe_line_fpu:
     blt     a1, a2, .Lcol
     lw      s0, 12(sp)
     lw      s1, 8(sp)
+    lw      s2, 4(sp)
     addi    sp, sp, 16
 .Lline_ret:
     ret
