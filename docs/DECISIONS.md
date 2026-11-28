@@ -965,3 +965,45 @@ generous boxes, drawing nothing) had never shown. Now (lib/globe PageMemory, Glo
 - **On the Tab5:** the buttons' corners and edges from outside with the Earth under the bar, the Home
   label crossing the bar, a tap on a speed or a view, the Tab5 turned over; a `##S` screenshot against
   a frame drawn the old way; the `[globe]` timings; the two tasks' stack high-water marks.
+
+## 28 Nov 2026: the lines' pixels pipelined (globe_line_fpu)
+The line kernel (the overlay's coastlines, graticule, footprint and track) ran at CPI 1.70 in the
+model: each pixel's float chain (j + 1, fmin, fmax, fsub, the cov > 0 test; fmadd, fcvt) waited about
+18 cycles with nothing to fill it, columns of two or three pixels each.
+- **Kept: a column's two or three pixels at once, the next column's set-up under their blends**
+  (.Lb2, .Lb3; the general columns - an end pixel at a = 0, one pixel, more than three, the line's end
+  - hand theirs to the same body, an end at a = 0 swapped for an inside pixel or a dummy on the stack,
+  so no pixel the C leaves alone is written); the empty columns before the first with pixels walked by
+  a light loop, the line ended at the first empty one after them (yc is monotonic in i: the columns
+  with pixels are one run); two copies, with min(a, 32) for lines whose inside pixels reach 32 (the
+  satellite's marker at alpha 1) and without. The old pixel-by-pixel loop stays for frames kept high
+  byte first and for non-finite or negative inputs. Every other road to lineSpanC's values is argued
+  in the routine's header (the clamps before the floor, the end pixels' cov, inside pixels at cov 1,
+  blend565 at 32 = the colour over all 2^32 pairs, the cov > 0 test implied by alpha >= 0).
+- **The cost** (tools/globe_prof, globe_line_fpu): from outside 1.66M -> 0.79M cycles at dusk, 0.89M
+  -> 0.43M at noon; the satellite's view 1.35M -> 0.68M and 1.00M -> 0.53M; CPI 1.70 -> 1.05-1.08: the
+  Earth and lines -0.7 to -1.2 ms. A two-pixel column is 52 cycles (51 instructions), three 64.
+- **Bit for bit:** globe_pie_check's line check gained odd inputs (alpha32 and hw at and past their
+  bounds, NaN and infinities in y0, xoff and slope, slopes past 2^31 a column) and a wrapper that
+  watches the callee-saved registers (a forgotten fs0 restore once showed only as the check's random
+  stream going wrong); seeds 5, 1, 0x9e3779b9, 77 and 12345 at 200,000 lines each, both readings of
+  the PIE manual, the frames with the real texture and map: 0 differ, the profile's frame hashes
+  unchanged. Mutations: 59, 58 caught (53 by pixels, 4 of those only by the register watch, 5 by a
+  crash); the survivor blends inside pixels at a = 0, which blend565 leaves as they were.
+- **Left:** frames kept high byte first (the canvas layout without page mode) still take the old loop;
+  the check compares memory, so a write of an unchanged pixel would not show - the "never write what
+  the C leaves" rule rests on the code's argument.
+
+## 28 Nov 2026: the day's frame, all four together (tools/globe_prof, page frames, the bar painted)
+Earth and lines on the Tab5 by the model, ms. Before: b59f8db with Back and the bar painted as
+GlobeScreen painted them (the old harness drew no bar; its cost added from the repaint run). After:
+the night, the clouds' light table, the shading's set-up once a band, the covers and the line kernel.
+
+| | satellite's view, no clouds / clouds | from outside, no clouds / clouds |
+|---|---|---|
+| dusk | 48.2 -> 42.3 / 50.7 -> 44.0 | 67.3 -> 62.6 / 74.5 -> 68.0 |
+| noon | 49.9 -> 44.3 / 50.3 -> 44.9 | 67.7 -> 63.2 / 70.9 -> 66.3 |
+| night | 43.0 -> 37.6 / 46.0 -> 40.4 | 63.9 -> 59.3 / 68.8 -> 63.8 |
+
+globe_pie_check on the merged tree: PASS, both readings (kat 0x91282c44 / 0x04eaf4b5 / 0xef6a268c, 164
+frames 0 differ); test_globe 96 of 97 (1 skipped); pio run -e tab5: firmware.bin 2,844,784 bytes.
