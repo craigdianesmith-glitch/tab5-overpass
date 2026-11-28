@@ -1,4 +1,4 @@
-// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) src/screen.cpp; changes: includes overhead_shared_config.h for the serial timeouts in place of overhead's config.h; page mode (the panel's two or three framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin() and the rest, at the end; pageWrites() 28 Nov).
+// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) src/screen.cpp; changes: includes overhead_shared_config.h for the serial timeouts in place of overhead's config.h; page mode (the panel's two or three framebuffer pages flipped at vsync, Overpass 27 Nov 2026: pagesBegin() and the rest, at the end; pageWrites() 28 Nov); the overlay painted into the canvas for its push only, the screen's pixels under it put back after (Overpass's alert banner, 28 Nov), and paintOverlay().
 #include "screen.h"
 
 #include "overhead_shared_config.h"
@@ -94,6 +94,9 @@ bool g_apart = false;
 
 OverlayFn g_overlay = nullptr;
 Rect g_overlayRect = {0, 0, 0, 0};
+// The screen's own pixels under the overlay while a flush pushes it (PSRAM, grown as needed).
+uint16_t *g_under = nullptr;
+size_t g_underCap = 0;
 
 // clear()'s count, for clears().
 uint32_t g_clears = 0;
@@ -871,13 +874,63 @@ void setOverlay(OverlayFn draw, int x, int y, int w, int h) {
     g_overlayRect = {(int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h};
 }
 
+bool paintOverlay(M5Canvas &target, int &x, int &y, int &w, int &h) {
+    if (g_overlay == nullptr) return false;
+    const lgfx::IFont *font = target.getFont();
+    lgfx::TextStyle style = target.getTextStyle();
+    const bool drawn = g_overlay(target);
+    target.setFont(font);
+    target.setTextStyle(style);
+    x = g_overlayRect.x, y = g_overlayRect.y, w = g_overlayRect.w, h = g_overlayRect.h;
+    return drawn;
+}
+
+namespace {
+// The overlay's rect, clipped to the canvas (w 0: off it).
+Rect overlayClipped() {
+    int x = std::max<int>(0, g_overlayRect.x), y = std::max<int>(0, g_overlayRect.y);
+    int r = std::min<int>(CANVAS_W, g_overlayRect.x + g_overlayRect.w);
+    int b = std::min<int>(CANVAS_H, g_overlayRect.y + g_overlayRect.h);
+    if (r <= x || b <= y) return {0, 0, 0, 0};
+    return {(int16_t)x, (int16_t)y, (int16_t)(r - x), (int16_t)(b - y)};
+}
+// The canvas's pixels under `r` kept (false: no room), and put back.
+bool keepUnder(const Rect &r) {
+    const size_t n = (size_t)r.w * r.h;
+    if (n == 0) return false;
+    if (n > g_underCap) {
+        heap_caps_free(g_under);
+        g_under = (uint16_t *)heap_caps_malloc(n * 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        g_underCap = g_under ? n : 0;
+        if (!g_under) {
+            Serial.println("[screen] no room to keep the pixels under the overlay: it stays in the canvas");
+            return false;
+        }
+    }
+    for (int row = 0; row < r.h; ++row)
+        memcpy(g_under + (size_t)row * r.w, g_buffer + (size_t)(r.y + row) * CANVAS_W + r.x, (size_t)r.w * 2);
+    return true;
+}
+void putBackUnder(const Rect &r) {
+    for (int row = 0; row < r.h; ++row)
+        memcpy(g_buffer + (size_t)(r.y + row) * CANVAS_W + r.x, g_under + (size_t)row * r.w, (size_t)r.w * 2);
+}
+}  // namespace
+
+static void flushRects();
+
 void flush() {
     if (g_rectCount == 0 || g_buffer == nullptr) {
         g_apart = false;
         return;
     }
     // Repainted only when something underneath has been drawn over it, so a
-    // flush elsewhere on the screen doesn't pay for pushing it again.
+    // flush elsewhere on the screen doesn't pay for pushing it again. Painted
+    // into the canvas for this push only: the screen's pixels under it are
+    // kept first and put back once the push is done (each transfer is waited
+    // for), so the canvas always holds the screen alone, and taking the
+    // overlay down is setOverlay(nullptr) and that rect marked and flushed.
+    Rect kept = {0, 0, 0, 0};
     if (g_overlay != nullptr) {
         bool touched = false;
         for (int i = 0; i < g_rectCount && !touched; i++) {
@@ -890,14 +943,23 @@ void flush() {
             // would draw in the banner's. Put back as they were.
             const lgfx::IFont *font = g_canvas.getFont();
             lgfx::TextStyle style = g_canvas.getTextStyle();
+            const Rect r = overlayClipped();
+            const bool keep = keepUnder(r);
             bool drawn = g_overlay(g_canvas);
             g_canvas.setFont(font);
             g_canvas.setTextStyle(style);
             if (drawn) {
                 markDirty(g_overlayRect.x, g_overlayRect.y, g_overlayRect.w, g_overlayRect.h);
+                if (keep) kept = r;
             }
         }
     }
+    flushRects();
+    if (kept.w > 0) putBackUnder(kept);
+}
+
+// flush()'s pushes, the overlay painted.
+static void flushRects() {
     bool apart = g_apart;
     g_apart = false;
 #ifdef RENDER_PROFILE

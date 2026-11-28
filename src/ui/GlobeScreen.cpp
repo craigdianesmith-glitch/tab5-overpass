@@ -567,6 +567,12 @@ void drawFrame(bool quick) {
         text(ct, 20, ctY);
     }
     drawButtons();
+    // An alert's banner (screen::setOverlay; src/app/Alerts.cpp), over the frame and told to the
+    // page's memory, so the space under it is drawn again once it has gone.
+    {
+        int ox, oy, ow, oh;
+        if (screen::paintOverlay(c, ox, oy, ow, oh)) drawn(ox, oy, ow, oh);
+    }
     // The previous frame's push done, this one's started; the next is drawn while it goes.
     const uint32_t t3 = micros();
     if (paged) {

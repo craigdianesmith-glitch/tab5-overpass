@@ -95,6 +95,26 @@ void setNames(bool on) {
     g_settings.names = on;
 }
 
+AlertPrefs alertPrefs() {
+    Lock l;
+    return g_settings.alerts;
+}
+
+void setAlertPrefs(const AlertPrefs &a) {
+    Lock l;
+    g_settings.alerts = a;
+}
+
+float maxMagnitude() {
+    Lock l;
+    return g_settings.maxMagnitude;
+}
+
+void setMaxMagnitude(float mag) {
+    Lock l;
+    g_settings.maxMagnitude = mag;
+}
+
 uint32_t filtersVersion() {
     Lock l;
     return g_filtersVersion;
