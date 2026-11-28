@@ -6,7 +6,7 @@
 #include <WiFiClientSecure.h>
 
 #include "overpass_config.h"
-#include "wifi_link.h"
+#include "wifi_watch.h"
 
 namespace catalogue {
 namespace {
@@ -147,6 +147,7 @@ bool fetchIfDue() {
         if (http.begin(tls, kUrl)) {
             const uint32_t t0 = millis();
             const int code = http.GET();
+            wifiwatch::noteFetch(code, "CelesTrak");  // for the WiFi watchdog's count of fetches
             if (code == HTTP_CODE_OK) {
                 const String csv = http.getString();
                 if (looksRight(csv) && save(csv, now)) {

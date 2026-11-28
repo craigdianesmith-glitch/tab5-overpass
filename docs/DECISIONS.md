@@ -1077,3 +1077,45 @@ rules and its look, adapted to a globe that moves under the names every frame.
 - **To check on the Tab5:** the Settings column's spacing; the names' legibility at arm's length (size
   2 is 12 x 16 pixels a letter); their dimness at night; no flicker at Live, 10x and 60x and while a
   finger pans; the log's "country names N us" (the placing; the drawing is in the Earth's time).
+
+## 28 Nov 2026: Overhead's WiFi watchdog ported, slimmed, on the net task (user-approved)
+The Tab5's WiFi can die silently (esp-hosted-mcu #243: WiFi.status() stays WL_CONNECTED, every
+lookup fails with DNS -54, until a restart). hosted_rx_rescue.c is the fix; this is the net, for
+whatever else leaves the link stuck. Ported from overhead-cpp's src/wifi_watch.cpp (MIT, release-1.6.0
+@ bf5b201) as lib/overhead_shared/src/wifi_watch.{h,cpp}, replacing the wifi_link shim; what was kept
+and dropped is in REUSE.md's row.
+- **Its health signal is Overpass's own fetches.** Overhead's is its ADS-B feed's every-30s polls;
+  Overpass fetches hours apart, so every request counts (`wifiwatch::noteFetch(code, who)`): CelesTrak,
+  the clouds, the place search, and NTP's answers (an answer is the internet reached). Classified as
+  overhead's adsb_client.cpp does: any HTTP status is an answer; HTTPClient's refused (DNS, TCP or TLS),
+  read timeout and lost are network failures; out of memory counts for nothing. **Two in a row over a
+  minute**, not three, then the router's TCP test before anything is done: if the router answers, the
+  trouble is beyond it and the WiFi is left alone, said once. The 10 s link check by the C6's RSSI is
+  unchanged and is what finds the #243 stall itself (its request goes unanswered).
+- **The decisions lifted out, pure**, into lib/wifi_ladder (overhead's decide(), takeStep()'s timing,
+  actionWaitUntil(), restartAfterMs(), verifyRestartWifiMs(), noteOutcome()), so test/test_wifi_ladder
+  can check the ladder's escalation, spacing, ends and millis()' wrap on the host. Same logic and
+  numbers; the device file keeps the requests, steps and log lines.
+- **One owner of rejoining.** NetTask's keepWifi() (backoff 10 s to 5 min) is for a link the Tab5 knows
+  is down; the watchdog for one it believes is up. While the watchdog has an episode, keepWifi() waits
+  without starting its backoff (`mending()`). Overhead lets both run; here a step that leaves the link
+  plainly down (not stopped, not taken back without an address) is handed back to keepWifi() 20 s after
+  the step (`HANDOVER_MS`), rather than at the step's judging, which can be up to 15 minutes off. Both
+  run on the net task, so their requests never overlap.
+- **Never blocks the UI or the globe.** It runs on the net task (core 0, priority 1) after the fetches,
+  every pass (1 s); every wait in it is a vTaskDelay or a select() with a timeout, never a spin. The
+  AppState lock is taken only for the copies (uiOwnsWifi, credentials). The UI loop does a volatile
+  read a pass for the restart, which it makes itself (the C6's power cut through the IO expander, on the
+  same core and task as M5.update()'s I2C): not while the WiFi screen is open or within a minute of a
+  touch; one at a quiet moment also waits for ten minutes untouched and no globe or sky dome up. The
+  globe and dome are closed first, then "Restarting to bring the WiFi back" for 1.5 s.
+- **Overhead's card lock dropped:** Overpass's flash writes are LittleFS's (power-safe), the clouds'
+  cache (CRC-checked on read) and NVS on the UI loop itself.
+- **The WiFi screen:** stands everything down (uiOwnsWifi), and `radioFree()` stays the shim's counter of
+  RadioTurns (only the net task takes them). Opening it from Settings with a request to the C6 gone
+  unanswered restarts first and reopens it after the boot, as overhead.
+- **The bench** ("##!" and one character, not RELEASE_BUILD; main.cpp's list): overhead's s x X d D r z Z
+  m M 1 2 3 4 0, plus f, a test connection (a name lookup and TCP to nowcoast.noaa.gov:443, closed
+  without a request) for the fetches' count, as Overpass's real fetches are too rare to wait for.
+  CelesTrak is never used for it.
+- **Not yet run on the Tab5.**

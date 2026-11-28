@@ -1,10 +1,12 @@
-// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) src/geocode.cpp; changes: reads "elevation" into altM; the User-Agent is set by the app (geocodeSetUserAgent) rather than overhead's config.h.
+// Copied from overhead (github.com/craigdianesmith-glitch/overhead-desktop, desktop @ 0af7c1b) src/geocode.cpp; changes: reads "elevation" into altM; the User-Agent is set by the app (geocodeSetUserAgent) rather than overhead's config.h; the request's outcome noted for Overpass's WiFi watchdog (wifiwatch::noteFetch).
 #include "geocode.h"
 
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <ctype.h>
+
+#include "wifi_watch.h"
 
 namespace {
 
@@ -42,6 +44,7 @@ bool geocodeSearch(const String &query, std::vector<GeoResult> &out) {
     }
     http.setUserAgent(g_userAgent);
     int code = http.GET();
+    wifiwatch::noteFetch(code, "place search");
     String payload = http.getString();
     http.end();
     if (code != 200) {

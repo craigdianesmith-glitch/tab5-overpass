@@ -10,13 +10,17 @@
 #include "data/Catalogue.h"
 #include "data/CloudData.h"
 #include "overpass_config.h"
-#include "wifi_link.h"
+#include "wifi_watch.h"
 
 namespace net {
 namespace {
 
-// Set from lwIP's task as SNTP sets the clock.
-void onTimeSync(struct timeval *tv) { AppState::noteTimeSync(tv != nullptr ? tv->tv_sec : time(nullptr)); }
+// Set from lwIP's task as SNTP sets the clock. An NTP answer is the internet reached, so the
+// WiFi watchdog counts it as a fetch answered (wifi_watch.h noteFetch()).
+void onTimeSync(struct timeval *tv) {
+    AppState::noteTimeSync(tv != nullptr ? tv->tv_sec : time(nullptr));
+    wifiwatch::noteFetch(200, "NTP");
+}
 
 void startSntp() {
     // UTC: the local time is the display's business (TimeText), and the
@@ -30,13 +34,21 @@ void startSntp() {
 
 // Rejoins a link that has dropped, with a backoff so that a network that is
 // simply gone is not hammered. Each request to the C6 is made holding the
-// radio turn, and none while the WiFi screen has the radio.
+// radio turn, and none while the WiFi screen has the radio. One owner of
+// rejoining at a time: this is for a link the Tab5 knows is down; one it
+// believes is up but isn't working is the WiFi watchdog's (wifi_watch.h), and
+// while the watchdog has an episode under way this waits - its backoff not
+// started - until the watchdog hands the link back.
 uint32_t g_retryMs = WIFI_RETRY_MIN_MS;
 uint32_t g_downSince = 0;
 
 void keepWifi() {
     if (WiFi.status() == WL_CONNECTED) {
         g_retryMs = WIFI_RETRY_MIN_MS;
+        g_downSince = 0;
+        return;
+    }
+    if (wifiwatch::mending()) {
         g_downSince = 0;
         return;
     }
@@ -92,6 +104,11 @@ void netTask(void *) {
             // (data/CloudData.cpp: the decode and build run here too, in the PSRAM).
             clouddata::service();
         }
+
+        // The WiFi watchdog (wifi_watch.h): the link asked of the C6 every 10s, the fetches'
+        // outcomes judged, its ladder's steps taken. Here, on this task, so its requests to the
+        // C6 and the fetches' never overlap; its waits all block, never spin.
+        wifiwatch::tick();
 
         vTaskDelay(pdMS_TO_TICKS(1000));
     }

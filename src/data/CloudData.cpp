@@ -18,7 +18,7 @@
 #include "clouds_inflate.h"
 #include "clouds_schedule.h"
 #include "overpass_config.h"
-#include "wifi_link.h"
+#include "wifi_watch.h"
 
 namespace clouddata {
 namespace {
@@ -120,7 +120,7 @@ struct Answer {
     size_t n = 0;
 };
 
-// One GET, holding the radio's turn (wifi_link.h) for the whole of it, as Catalogue.cpp. The
+// One GET, holding the radio's turn (wifi_watch.h) for the whole of it, as Catalogue.cpp. The
 // TLS as there: no certificate store on the device; the data is public and checked for shape
 // before it is used. nullptr, or why not (g_why).
 const char *get(const String &url, size_t maxBody, Answer &a) {
@@ -141,6 +141,7 @@ const char *get(const String &url, size_t maxBody, Answer &a) {
         if (AppState::uiOwnsWifi()) return "the WiFi screen has the radio";
         if (!http.begin(tls, url)) return "couldn't start the request";
         const int code = http.GET();
+        wifiwatch::noteFetch(code, "clouds");  // for the WiFi watchdog's count of fetches
         if (code != HTTP_CODE_OK) {
             snprintf(g_why, sizeof g_why, code > 0 ? "HTTP %d" : "no answer (%d)", code);
             why = g_why;
