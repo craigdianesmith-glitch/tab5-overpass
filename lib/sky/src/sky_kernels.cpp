@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <type_traits>
 #include <utility>
 
 // The projection's sums are spelt out operation by operation, fused multiply-adds only where
@@ -263,6 +264,20 @@ int16_t toI16(double v) {
     return (int16_t)(r < -32768 ? -32768 : (r > 32767 ? 32767 : r));
 }
 int16_t unit16(double v) { return toI16(v * 32767.0); }
+// The same in float, for what is remade every frame a view moves (double is soft on the P4).
+int16_t toI16f(float v) {
+    const long r = std::lround(v);
+    return (int16_t)(r < -32768 ? -32768 : (r > 32767 ? 32767 : r));
+}
+// floor and ceil to an int, inline (newlib's floorf and ceilf are calls); |v| well under 2^31.
+inline int floorI(float v) {
+    const int i = (int)v;
+    return i - ((float)i > v);
+}
+inline int ceilI(float v) {
+    const int i = (int)v;
+    return i + ((float)i < v);
+}
 
 // A ring: a closed polygon of pieces about 6 pixels long (0.015 px off the circle at the
 // horizon's radius), in 1/16 pixels.
@@ -308,6 +323,21 @@ bool DomeRenderer::grow(Buf<T>& b, int n, bool slack) {
     return true;
 }
 
+// Room for n, what is there kept (doubling).
+template <class T>
+bool DomeRenderer::growKeep(Buf<T>& b, int n) {
+    if (n <= b.cap) return true;
+    Buf<T> bigger;
+    const int cap = std::max(n, 2 * b.cap + 64);
+    bigger.p = static_cast<T*>(alloc_(sizeof(T) * (size_t)cap));
+    if (!bigger.p) return false;
+    bigger.cap = cap;
+    if (b.p && b.cap > 0) std::memcpy(bigger.p, b.p, sizeof(T) * (size_t)b.cap);
+    drop(b);
+    b = bigger;
+    return true;
+}
+
 template <class T>
 void DomeRenderer::drop(Buf<T>& b) {
     if (b.p) release_(b.p);
@@ -328,8 +358,9 @@ void DomeRenderer::bucketSegments(const Segment* in, int n, Buf<Segment>& out, B
     }
     int* st = start.p;
     for (int b = 0; b <= bands_; ++b) st[b] = 0;
+    const int o = columns_ ? ox_ : oy_;  // the view's coordinates to the screen's
     for (int i = 0; i < n; ++i) {
-        const int a = (columns_ ? in[i].x0 : in[i].y0) >> 4, c = (columns_ ? in[i].x1 : in[i].y1) >> 4;
+        const int a = ((columns_ ? in[i].x0 : in[i].y0) >> 4) + o, c = ((columns_ ? in[i].x1 : in[i].y1) >> 4) + o;
         const int b0 = bandOf(a < c ? a : c), b1 = bandOf(a < c ? c : a);
         for (int b = b0; b <= b1; ++b) ++st[b + 1];
     }
@@ -341,7 +372,7 @@ void DomeRenderer::bucketSegments(const Segment* in, int n, Buf<Segment>& out, B
     }
     // st[b] walks forward as band b fills; afterwards it holds band b + 1's start.
     for (int i = 0; i < n; ++i) {
-        const int a = (columns_ ? in[i].x0 : in[i].y0) >> 4, c = (columns_ ? in[i].x1 : in[i].y1) >> 4;
+        const int a = ((columns_ ? in[i].x0 : in[i].y0) >> 4) + o, c = ((columns_ ? in[i].x1 : in[i].y1) >> 4) + o;
         const int b0 = bandOf(a < c ? a : c), b1 = bandOf(a < c ? c : a);
         for (int b = b0; b <= b1; ++b) out.p[st[b]++] = in[i];
     }
@@ -436,24 +467,136 @@ DomeRenderer::DomeRenderer(const Dome& d, int x, int y, int w, int h, bool colum
     }
     std::memset(look_, 0, sizeof look_);
     std::memset(&params_, 0, sizeof params_);
+    setView(d);
 }
 
 DomeRenderer::~DomeRenderer() {
     drop(points_), drop(runFirst_), drop(runCount_), drop(spans_), drop(border_), drop(rings_);
     drop(borderStart_), drop(ringsStart_), drop(hits_), drop(stars_), drop(starStart_), drop(xy_);
     drop(raw_), drop(lines_), drop(linesStart_);
+    drop(zSpans_), drop(zBorder_), drop(zRings_), drop(zFine_), drop(zTmp_), drop(zChunk_);
+    drop(zBorderStart_), drop(zRingsStart_), drop(zFineStart_);
 }
 
 size_t DomeRenderer::bytes() const {
     return sizeof(*this) + sizeof(StarRecord) * points_.cap + 3u * runFirst_.cap + sizeof(kernels::Span) * spans_.cap +
            sizeof(Segment) * (border_.cap + rings_.cap + raw_.cap + lines_.cap) + sizeof(StarHit) * (hits_.cap + stars_.cap) +
-           sizeof(int) * (borderStart_.cap + ringsStart_.cap + starStart_.cap + linesStart_.cap) + 4u * xy_.cap;
+           sizeof(int) * (borderStart_.cap + ringsStart_.cap + starStart_.cap + linesStart_.cap) + 4u * xy_.cap +
+           sizeof(kernels::Span) * zSpans_.cap + sizeof(Segment) * (zBorder_.cap + zRings_.cap + zFine_.cap + zTmp_.cap) +
+           sizeof(StarHit) * zChunk_.cap +
+           sizeof(int) * (zBorderStart_.cap + zRingsStart_.cap + zFineStart_.cap);
 }
+
+// --- The view (setView) ---------------------------------------------------------------------------
+// A zoomed view's ring of radius r about (cx, cy) (the view's pixels): the pieces of
+// ringSegments' polygon (the same count, about 6 pixels each) with an end in the window, into
+// zTmp_ from `at`; returns the new count. In float, each run of 16 pieces from its first and last
+// points' own cosine and sine (so every joint is the same point for both its pieces) and the
+// rotation by one piece between; a run whose arc can't reach the window is skipped whole.
+int DomeRenderer::nearRing(float cx, float cy, float r, int at) {
+    if (!(r > 1.0f)) return at;
+    const float x0 = (float)wx0_, x1 = (float)(wx1_ + 1), y0 = (float)wy0_, y1 = (float)(wy1_ + 1);
+    // All of it far from the window, or the window well inside it: nothing to draw.
+    const float nx = std::max(std::max(x0 - cx, cx - x1), 0.0f), ny = std::max(std::max(y0 - cy, cy - y1), 0.0f);
+    if (nx * nx + ny * ny > (r + 8) * (r + 8)) return at;
+    const float fx = std::max(std::fabs(x0 - cx), std::fabs(x1 - cx)), fy = std::max(std::fabs(y0 - cy), std::fabs(y1 - cy));
+    if (r > 8 && fx * fx + fy * fy < (r - 8) * (r - 8)) return at;
+    const int n = ringPieces(r);
+    const float step = (float)(2 * kPiD) / (float)n, cs = std::cos(step), sn = std::sin(step);
+    constexpr int kRun = 16;
+    float pc[kRun + 1], ps[kRun + 1];
+    float nc = 1.0f, ns = 0.0f;  // the next run's first point (angle 0)
+    for (int b = 0; b < n; b += kRun) {
+        const int m = std::min(kRun, n - b);
+        pc[0] = nc, ps[0] = ns;
+        if (b + m >= n) nc = 1.0f, ns = 0.0f;  // closed where it began
+        else nc = std::cos(step * (float)(b + m)), ns = std::sin(step * (float)(b + m));
+        pc[m] = nc, ps[m] = ns;
+        // The run's arc is within its length of its first point.
+        const float px = cx + r * pc[0], py = cy + r * ps[0], reach = r * step * (float)m + 2;
+        if (px + reach < x0 || px - reach > x1 || py + reach < y0 || py - reach > y1) continue;
+        for (int k = 1; k < m; ++k) {
+            pc[k] = pc[k - 1] * cs - ps[k - 1] * sn;
+            ps[k] = ps[k - 1] * cs + pc[k - 1] * sn;
+        }
+        for (int k = 0; k < m; ++k) {
+            const float ax = cx + r * pc[k], ay = cy + r * ps[k], bx = cx + r * pc[k + 1], by = cy + r * ps[k + 1];
+            const bool ina = ax >= x0 && ax < x1 && ay >= y0 && ay < y1, inb = bx >= x0 && bx < x1 && by >= y0 && by < y1;
+            if (!ina && !inb) continue;
+            if (!push(zTmp_, at, {toI16f(ax * 16), toI16f(ay * 16), toI16f(bx * 16), toI16f(by * 16)})) {
+                ok_ = false;
+                return at;
+            }
+        }
+    }
+    return at;
+}
+
+void DomeRenderer::setView(const Dome& v, bool fine) {
+    if (!ok_) return;
+    view_ = v;
+    zoomed_ = fine || v.cx != dome_.cx || v.cy != dome_.cy || v.radius != dome_.radius || v.eastLeft != dome_.eastLeft;
+    // The view's coordinates: the screen's for the constructor's dome (its geometry, built once,
+    // is the screen's), else with the square's centre at (1024, 1024).
+    ox_ = zoomed_ ? x_ + w_ / 2 - 1024 : 0;
+    oy_ = zoomed_ ? y_ + h_ / 2 - 1024 : 0;
+    // The window: the square and a margin as long as a line piece can be (4 degrees at the
+    // horizon, where the projection stretches pi/2 across: 0.07 R), inside [0, 2047] so that every
+    // piece kept has its ends in the kernels' [0, 32767].
+    const int margin = (int)(0.075f * v.radius) + 16;
+    wx0_ = std::max(0, x_ - ox_ - margin), wx1_ = std::min(2047, x_ + w_ - ox_ + margin);
+    wy0_ = std::max(0, y_ - oy_ - margin), wy1_ = std::min(2047, y_ + h_ - oy_ + margin);
+    if (!zoomed_) return;
+
+    // The disc, column by column (the constructor's rule, in float).
+    if (!grow(zSpans_, w_, false)) {
+        ok_ = false;
+        return;
+    }
+    const float R = v.radius, R2 = R * R;
+    for (int i = 0; i < w_; ++i) {
+        const float dx = (float)(x_ + i) + 0.5f - v.cx;
+        kernels::Span& sp = zSpans_.p[i];
+        sp.lo = sp.end = 0;
+        if (dx * dx < R2) {
+            const float s = std::sqrt(R2 - dx * dx);
+            const int lo = ceilI(v.cy - s - 0.5f) - oy_, end = floorI(v.cy + s - 0.5f) + 1 - oy_;
+            sp.lo = (int16_t)(lo < -32768 ? -32768 : (lo > 32767 ? 32767 : lo));
+            sp.end = (int16_t)(end < -32768 ? -32768 : (end > 32767 ? 32767 : end));
+        }
+    }
+    // The rings near the window: the horizon's, 30 and 60 degrees up (and the zenith's cross), and
+    // with fine 15, 45 and 75.
+    const float cx = v.cx - ox_, cy = v.cy - oy_;
+    int n = nearRing(cx, cy, R - 0.5f, 0);
+    bucketSegments(zTmp_.p, n, zBorder_, zBorderStart_);
+    n = nearRing(cx, cy, R * 2 / 3, 0);
+    n = nearRing(cx, cy, R / 3, n);
+    if (fine && cx >= wx0_ + 8 && cx < wx1_ - 8 && cy >= wy0_ + 8 && cy < wy1_ - 8) {
+        const int16_t X = toI16f(cx * 16), Y = toI16f(cy * 16);
+        if (!push(zTmp_, n, {(int16_t)(X - 96), Y, (int16_t)(X + 96), Y}) ||
+            !push(zTmp_, n, {X, (int16_t)(Y - 96), X, (int16_t)(Y + 96)}))
+            ok_ = false;
+    }
+    bucketSegments(zTmp_.p, n, zRings_, zRingsStart_);
+    n = 0;
+    if (fine) {
+        n = nearRing(cx, cy, R * 5 / 6, n);
+        n = nearRing(cx, cy, R / 2, n);
+        n = nearRing(cx, cy, R / 6, n);
+    }
+    zFineCount_ = n;
+    bucketSegments(zTmp_.p, n, zFine_, zFineStart_);
+}
+
 
 void DomeRenderer::prepare(const Mat3f& m, float limitMag, const DomeColours& colours, bool swap, const StarLook& look) {
     starsShown_ = segmentsShown_ = 0;
     if (!ok_) return;
-    params_ = kernels::projParams(m, dome_);
+    Dome rel = view_;  // in the view's coordinates
+    rel.cx -= (float)ox_;
+    rel.cy -= (float)oy_;
+    params_ = kernels::projParams(m, rel);
     colours_ = colours;
     swap_ = swap;
 
@@ -483,14 +626,34 @@ void DomeRenderer::prepare(const Mat3f& m, float limitMag, const DomeColours& co
     // The stars above the horizon, then sorted into the bands their stamps reach.
     const int n = starsBrighterThan(limitMag);
     int nv = 0;
-    if (n > 0 && grow(hits_, n)) nv = kernels::projectStars(params_, starTable(), n, hits_.p);
+    int up = 0;
+    if (!zoomed_) {
+        if (n > 0 && grow(hits_, n)) nv = kernels::projectStars(params_, starTable(), n, hits_.p);
+        up = nv;
+    } else if (n > 0 && grow(zChunk_, kStarChunk, false)) {
+        // Zoomed: only the stars in the window (those further off can't reach the square, and
+        // their int16s may have wrapped), a chunk at a time, so hits_ holds the few in view
+        // rather than every star of the deeper limit (40 KB of internal RAM at V 6).
+        for (int at = 0; at < n; at += kStarChunk) {
+            const int m = std::min(kStarChunk, n - at);
+            const int got = kernels::projectStars(params_, starTable() + at, m, zChunk_.p);
+            up += got;
+            for (int i = 0; i < got; ++i) {
+                const StarHit& hit = zChunk_.p[i];
+                if (!inWindow(hit.x16, hit.y16)) continue;
+                if (nv >= hits_.cap && !growKeep(hits_, nv + 1)) break;
+                hits_.p[nv++] = hit;
+            }
+        }
+    }
     if (grow(starStart_, bands_ + 1)) {
         int* st = starStart_.p;
         for (int b = 0; b <= bands_; ++b) st[b] = 0;
+        const int o = columns_ ? ox_ : oy_;  // the view's coordinates to the screen's
         auto range = [&](const StarHit& h, int& b0, int& b1) {
             const int style = look_[(uint8_t)(h.mag20 + 128)] & 0xff;
             const int r = style == kernels::kPixel ? 0 : (style == kernels::kCross ? 1 : (style > 4 ? 4 : style));
-            const int v = (columns_ ? h.x16 : h.y16) >> 4;
+            const int v = ((columns_ ? h.x16 : h.y16) >> 4) + o;
             b0 = bandOf(v - r);
             b1 = bandOf(v + r);
         };
@@ -508,7 +671,7 @@ void DomeRenderer::prepare(const Mat3f& m, float limitMag, const DomeColours& co
             }
             for (int b = bands_; b > 0; --b) st[b] = st[b - 1];
             st[0] = 0;
-            starsShown_ = nv;
+            starsShown_ = up;
         } else {
             for (int b = 0; b <= bands_; ++b) st[b] = 0;
         }
@@ -523,22 +686,81 @@ void DomeRenderer::prepare(const Mat3f& m, float limitMag, const DomeColours& co
         return;
     }
     kernels::projectPoints(params_, points_.p, nPoints_, xy_.p);
-    const float r16 = 16.0f * (dome_.radius - 0.5f);
-    int nr = 0;
-    for (int s = 0; s < nSegments_; ++s) {
-        const int f = runFirst_.p[s], c = runCount_.p[s];
-        for (int i = f + 1; i < f + c; ++i) {
-            uint32_t a = xy_.p[i - 1], b = xy_.p[i];
-            const bool ua = a != kernels::kHidden, ub = b != kernels::kHidden;
-            if (!ua && !ub) continue;
-            if (!ua) a = horizonPoint(params_, points_.p[i], points_.p[i - 1], r16);
-            else if (!ub) b = horizonPoint(params_, points_.p[i - 1], points_.p[i], r16);
-            if (a == kernels::kHidden || b == kernels::kHidden) continue;
-            raw_.p[nr++] = {(int16_t)(a & 0xffff), (int16_t)(a >> 16), (int16_t)(b & 0xffff), (int16_t)(b >> 16)};
+    const float r16 = 16.0f * (view_.radius - 0.5f);
+    // Zoomed, a piece is kept only with both ends in the window (one that reaches the square has,
+    // and one further off may have wrapped); the constructor's dome keeps every piece that's up.
+    // Two loops, chosen once, so the whole sky's costs nothing more than it did.
+    auto pieces = [&](auto zoomedTag) {
+        constexpr bool kZoomed = decltype(zoomedTag)::value;
+        auto in = [&](uint32_t p) {
+            return p != kernels::kHidden && (!kZoomed || inWindow((int16_t)(p & 0xffff), (int16_t)(p >> 16)));
+        };
+        int nr = 0;
+        for (int s = 0; s < nSegments_; ++s) {
+            const int f = runFirst_.p[s], c = runCount_.p[s];
+            for (int i = f + 1; i < f + c; ++i) {
+                uint32_t a = xy_.p[i - 1], b = xy_.p[i];
+                const bool ua = a != kernels::kHidden, ub = b != kernels::kHidden;
+                if (!ua && !ub) continue;
+                if (kZoomed && ((ua && !in(a)) || (ub && !in(b)))) continue;
+                if (!ua) a = horizonPoint(params_, points_.p[i], points_.p[i - 1], r16);
+                else if (!ub) b = horizonPoint(params_, points_.p[i - 1], points_.p[i], r16);
+                if (!in(a) || !in(b)) continue;
+                raw_.p[nr++] = {(int16_t)(a & 0xffff), (int16_t)(a >> 16), (int16_t)(b & 0xffff), (int16_t)(b >> 16)};
+            }
         }
-    }
+        return nr;
+    };
+    const int nr = zoomed_ ? pieces(std::true_type()) : pieces(std::false_type());
     bucketSegments(raw_.p, nr, lines_, linesStart_);
     segmentsShown_ = nr;
+}
+
+kernels::Target DomeRenderer::toView(const kernels::Target& t, const kernels::Target& bt, int ox, int oy) {
+    kernels::Target v = bt;
+    if (ox || oy) {
+        // The same pixels, base moved by the origin (address sums as integers: the base may point
+        // outside the frame, the pixels never do).
+        v.base = reinterpret_cast<uint16_t*>(reinterpret_cast<uintptr_t>(t.base) +
+                                             (uintptr_t)(2 * ((ptrdiff_t)ox * t.xStride + (ptrdiff_t)oy * t.yStride)));
+        v.x0 -= ox, v.x1 -= ox, v.y0 -= oy, v.y1 -= oy;
+    }
+    return v;
+}
+
+namespace {
+uint16_t swapIf(bool swap, uint16_t v) { return swap ? (uint16_t)((v >> 8) | (v << 8)) : v; }
+}  // namespace
+
+// This frame's rings, lines and stars in band b, into vt (the band, in the view's coordinates).
+void DomeRenderer::drawBand(const kernels::Target& vt, int b) const {
+    const Segment *borderP = zoomed_ ? zBorder_.p : border_.p, *ringsP = zoomed_ ? zRings_.p : rings_.p;
+    const int *borderSt = zoomed_ ? zBorderStart_.p : borderStart_.p, *ringsSt = zoomed_ ? zRingsStart_.p : ringsStart_.p;
+    const int* fineSt = zoomed_ && zFineCount_ > 0 ? zFineStart_.p : nullptr;
+    if (fineSt) kernels::drawSegments(vt, zFine_.p + fineSt[b], fineSt[b + 1] - fineSt[b], swapIf(swap_, colours_.fineRings));
+    if (borderSt) kernels::drawSegments(vt, borderP + borderSt[b], borderSt[b + 1] - borderSt[b], swapIf(swap_, colours_.border));
+    if (ringsSt) kernels::drawSegments(vt, ringsP + ringsSt[b], ringsSt[b + 1] - ringsSt[b], swapIf(swap_, colours_.rings));
+    if (linesStart_.p && lines_.p)
+        kernels::drawSegments(vt, lines_.p + linesStart_.p[b], linesStart_.p[b + 1] - linesStart_.p[b], swapIf(swap_, colours_.lines));
+    if (starStart_.p && stars_.p) {
+        kernels::StarPaint paint;
+        paint.look = look_;
+        paint.colour = colourTab_;
+        paint.bg = colours_.sky;
+        paint.swap = swap_ ? 1 : 0;
+        kernels::plotStars(vt, stars_.p + starStart_.p[b], starStart_.p[b + 1] - starStart_.p[b], paint);
+    }
+}
+
+// The background (the disc's sky inside it, the square's colour outside) in the screen rectangle
+// [x0, x1) x [y0, y1), clipped to vt (a band in the view's coordinates).
+void DomeRenderer::fillRect(const kernels::Target& vt, int x0, int y0, int x1, int y1) const {
+    kernels::Target f = vt;
+    f.x0 = std::max(vt.x0, x0 - ox_), f.x1 = std::min(vt.x1, x1 - ox_);
+    f.y0 = std::max(vt.y0, y0 - oy_), f.y1 = std::min(vt.y1, y1 - oy_);
+    if (f.x1 <= f.x0 || f.y1 <= f.y0) return;
+    const kernels::Span* spans = zoomed_ ? zSpans_.p : spans_.p;
+    kernels::fillColumns(f, spans + (f.x0 + ox_ - x_), swapIf(swap_, colours_.outside), swapIf(swap_, colours_.sky));
 }
 
 void DomeRenderer::draw(const kernels::Target& t) const {
@@ -547,14 +769,8 @@ void DomeRenderer::draw(const kernels::Target& t) const {
     c.x0 = std::max(t.x0, x_), c.x1 = std::min(t.x1, x_ + w_);
     c.y0 = std::max(t.y0, y_), c.y1 = std::min(t.y1, y_ + h_);
     if (c.x1 <= c.x0 || c.y1 <= c.y0) return;
-    auto in = [&](uint16_t v) { return swap_ ? (uint16_t)((v >> 8) | (v << 8)) : v; };
-    const uint16_t outside = in(colours_.outside), sky = in(colours_.sky), border = in(colours_.border),
-                   rings = in(colours_.rings), lines = in(colours_.lines);
-    kernels::StarPaint paint;
-    paint.look = look_;
-    paint.colour = colourTab_;
-    paint.bg = colours_.sky;
-    paint.swap = swap_ ? 1 : 0;
+    const uint16_t outside = swapIf(swap_, colours_.outside), sky = swapIf(swap_, colours_.sky);
+    const kernels::Span* spans = zoomed_ ? zSpans_.p : spans_.p;  // the view's disc
     const int origin = columns_ ? x_ : y_;
     const int b0 = bandOf(columns_ ? c.x0 : c.y0), b1 = bandOf(columns_ ? c.x1 - 1 : c.y1 - 1);
     for (int b = b0; b <= b1; ++b) {
@@ -563,16 +779,185 @@ void DomeRenderer::draw(const kernels::Target& t) const {
         if (columns_) bt.x0 = std::max(c.x0, lo), bt.x1 = std::min(c.x1, hi);
         else bt.y0 = std::max(c.y0, lo), bt.y1 = std::min(c.y1, hi);
         if (bt.x1 <= bt.x0 || bt.y1 <= bt.y0) continue;
-        kernels::fillColumns(bt, spans_.p + (bt.x0 - x_), outside, sky);
-        if (borderStart_.p)
-            kernels::drawSegments(bt, border_.p + borderStart_.p[b], borderStart_.p[b + 1] - borderStart_.p[b], border);
-        if (ringsStart_.p)
-            kernels::drawSegments(bt, rings_.p + ringsStart_.p[b], ringsStart_.p[b + 1] - ringsStart_.p[b], rings);
-        if (linesStart_.p && lines_.p)
-            kernels::drawSegments(bt, lines_.p + linesStart_.p[b], linesStart_.p[b + 1] - linesStart_.p[b], lines);
-        if (starStart_.p && stars_.p)
-            kernels::plotStars(bt, stars_.p + starStart_.p[b], starStart_.p[b + 1] - starStart_.p[b], paint);
+        const kernels::Target vt = toView(t, bt, ox_, oy_);
+        kernels::fillColumns(vt, spans + (bt.x0 - x_), outside, sky);
+        drawBand(vt, b);
     }
+}
+
+// --- Drawing over the page's last frame (drawOver) ----------------------------------------------------
+DomeRenderer::PageMemory::PageMemory(AllocFn alloc, FreeFn release)
+    : alloc_(alloc ? alloc : std::malloc), release_(release ? release : std::free) {
+    std::memset(look_, 0, sizeof look_);
+}
+
+DomeRenderer::PageMemory::~PageMemory() {
+    auto drop = [&](auto& a) {
+        if (a.p) release_(a.p);
+        a.p = nullptr, a.n = a.cap = 0;
+    };
+    drop(spans_), drop(stars_), drop(lines_), drop(border_), drop(rings_), drop(fine_);
+    drop(starSt_), drop(linesSt_), drop(borderSt_), drop(ringsSt_), drop(fineSt_);
+}
+
+size_t DomeRenderer::PageMemory::bytes() const {
+    return sizeof(*this) + sizeof(kernels::Span) * spans_.cap + sizeof(StarHit) * stars_.cap +
+           sizeof(Segment) * (lines_.cap + border_.cap + rings_.cap + fine_.cap) +
+           sizeof(int) * (starSt_.cap + linesSt_.cap + borderSt_.cap + ringsSt_.cap + fineSt_.cap);
+}
+
+// n of src into a (src null: n zeros, a band table with nothing in it).
+template <class T>
+bool DomeRenderer::PageMemory::take(Arr<T>& a, const T* src, int n) {
+    if (n > a.cap) {
+        if (a.p) release_(a.p);
+        a.cap = n + n / 4 + 16;
+        a.p = static_cast<T*>(alloc_(sizeof(T) * (size_t)a.cap));
+        if (!a.p) {
+            a.cap = a.n = 0;
+            return false;
+        }
+    }
+    if (n > 0) {
+        if (src) std::memcpy(a.p, src, sizeof(T) * (size_t)n);
+        else std::memset(a.p, 0, sizeof(T) * (size_t)n);
+    }
+    a.n = n;
+    return true;
+}
+
+// This frame, as the page now holds it.
+void DomeRenderer::remember(PageMemory& m) const {
+    m.valid_ = false;
+    const int nb = bands_ + 1;
+    auto list = [&](PageMemory::Arr<Segment>& out, PageMemory::Arr<int>& st, const Segment* p, const int* s) {
+        return m.take(st, s, nb) && m.take(out, p, s ? s[bands_] : 0);
+    };
+    const bool fine = zoomed_ && zFineCount_ > 0;
+    if (!m.take(m.spans_, zoomed_ ? zSpans_.p : spans_.p, w_) ||
+        !m.take(m.starSt_, starStart_.p, nb) || !m.take(m.stars_, stars_.p, starStart_.p && stars_.p ? starStart_.p[bands_] : 0) ||
+        !list(m.lines_, m.linesSt_, lines_.p, lines_.p ? linesStart_.p : nullptr) ||
+        !list(m.border_, m.borderSt_, zoomed_ ? zBorder_.p : border_.p, zoomed_ ? zBorderStart_.p : borderStart_.p) ||
+        !list(m.rings_, m.ringsSt_, zoomed_ ? zRings_.p : rings_.p, zoomed_ ? zRingsStart_.p : ringsStart_.p) ||
+        !list(m.fine_, m.fineSt_, fine ? zFine_.p : nullptr, fine ? zFineStart_.p : nullptr))
+        return;
+    if (!stars_.p) std::memset(m.starSt_.p, 0, sizeof(int) * (size_t)nb);
+    std::memcpy(m.look_, look_, sizeof look_);
+    m.colours_ = colours_;
+    m.swap_ = swap_;
+    m.ox_ = ox_, m.oy_ = oy_;
+    m.valid_ = true;
+}
+
+bool DomeRenderer::drawOver(const kernels::Target& t, PageMemory& m, const Rect* repairs, int nRepairs) const {
+    if (!ok_) return true;
+    if (t.x0 > x_ || t.y0 > y_ || t.x1 < x_ + w_ || t.y1 < y_ + h_) {
+        // Not all of the square: drawn as asked, and the page no longer known.
+        draw(t);
+        m.forget();
+        return true;
+    }
+    if (!m.valid_ || m.swap_ != swap_ || std::memcmp(&m.colours_, &colours_, sizeof colours_) != 0) {
+        draw(t);
+        remember(m);
+        return true;
+    }
+    kernels::Target c = t;
+    c.x0 = x_, c.x1 = x_ + w_, c.y0 = y_, c.y1 = y_ + h_;
+    const uint16_t sky = swapIf(swap_, colours_.sky);
+    const kernels::Span* spans = zoomed_ ? zSpans_.p : spans_.p;
+    // The old frame's stars painted in the sky's colour: its look, every colour the sky.
+    uint16_t skyTab[256];
+    for (auto& v : skyTab) v = colours_.sky;
+    kernels::StarPaint erase;
+    erase.look = m.look_;
+    erase.colour = skyTab;
+    erase.bg = colours_.sky;
+    erase.swap = swap_ ? 1 : 0;
+    // A box of pixels [x0, x1] x [y0, y1] (screen) well inside this frame's disc - every pixel's
+    // centre a pixel or more inside its edge (its spans, in float or double, can't disagree there)
+    // - so that the background there is the sky's colour. (Where the old disc was doesn't matter:
+    // an old pixel only needs this frame's background put back.)
+    const float cx = view_.cx, cy = view_.cy, r1 = view_.radius - 1.0f;
+    auto skyUnder = [&](int x0, int y0, int x1, int y1) {
+        const float dx = std::max(std::fabs(x0 + 0.5f - cx), std::fabs(x1 + 0.5f - cx));
+        const float dy = std::max(std::fabs(y0 + 0.5f - cy), std::fabs(y1 + 0.5f - cy));
+        return r1 > 0.0f && dx * dx + dy * dy < r1 * r1;
+    };
+    const int origin = columns_ ? x_ : y_;
+    for (int b = 0; b < bands_; ++b) {
+        kernels::Target bt = c;
+        const int lo = origin + (b << kBandShift), hi = lo + (1 << kBandShift);
+        if (columns_) bt.x0 = std::max(c.x0, lo), bt.x1 = std::min(c.x1, hi);
+        else bt.y0 = std::max(c.y0, lo), bt.y1 = std::min(c.y1, hi);
+        if (bt.x1 <= bt.x0 || bt.y1 <= bt.y0) continue;
+        const kernels::Target vt = toView(t, bt, ox_, oy_), ot = toView(t, bt, m.ox_, m.oy_);
+        // The band well inside this frame's disc (as a rule, zoomed in): whatever is taken out in
+        // it is sky, so no piece or star need be looked at one by one.
+        const bool allSky = skyUnder(bt.x0, bt.y0, bt.x1 - 1, bt.y1 - 1);
+        // 1. The old frame's pieces (rings, lines): runs of those well inside this frame's disc in
+        // the sky's colour, the others' boxes filled. Then its stars, the same way.
+        auto erasePieces = [&](const PageMemory::Arr<Segment>& list, const PageMemory::Arr<int>& st) {
+            if (!st.p || st.n <= b + 1) return;
+            const Segment* s = list.p;
+            int run = st.p[b];
+            for (int i = allSky ? st.p[b + 1] : st.p[b]; i < st.p[b + 1]; ++i) {
+                const int ax = (s[i].x0 >> 4) + m.ox_, ay = (s[i].y0 >> 4) + m.oy_, bx = (s[i].x1 >> 4) + m.ox_,
+                          by = (s[i].y1 >> 4) + m.oy_;
+                const int x0 = std::min(ax, bx), x1 = std::max(ax, bx), y0 = std::min(ay, by), y1 = std::max(ay, by);
+                if (skyUnder(x0, y0, x1, y1)) continue;
+                kernels::drawSegments(ot, s + run, i - run, sky);
+                fillRect(vt, x0, y0, x1 + 1, y1 + 1);
+                run = i + 1;
+            }
+            kernels::drawSegments(ot, s + run, st.p[b + 1] - run, sky);
+        };
+        erasePieces(m.fine_, m.fineSt_);
+        erasePieces(m.border_, m.borderSt_);
+        erasePieces(m.rings_, m.ringsSt_);
+        erasePieces(m.lines_, m.linesSt_);
+        if (m.starSt_.p && m.starSt_.n > b + 1) {
+            const StarHit* s = m.stars_.p;
+            int run = m.starSt_.p[b];
+            for (int i = allSky ? m.starSt_.p[b + 1] : m.starSt_.p[b]; i < m.starSt_.p[b + 1]; ++i) {
+                const int style = m.look_[(uint8_t)(s[i].mag20 + 128)] & 0xff;
+                const int r = style == kernels::kPixel ? 0 : (style == kernels::kCross ? 1 : (style > 4 ? 4 : style));
+                const int x = (s[i].x16 >> 4) + m.ox_, y = (s[i].y16 >> 4) + m.oy_;
+                if (skyUnder(x - r, y - r, x + r, y + r)) continue;
+                kernels::plotStars(ot, s + run, i - run, erase);
+                fillRect(vt, x - r, y - r, x + r + 1, y + r + 1);
+                run = i + 1;
+            }
+            kernels::plotStars(ot, s + run, m.starSt_.p[b + 1] - run, erase);
+        }
+        // 2. The disc's edge where it moved: in each column whose span changed, the rows between
+        // the old edge and the new (the rest of the column is the same colour both times).
+        if (m.spans_.n == w_) {
+            const int c0 = (columns_ ? bt.x0 : c.x0) - x_, c1 = (columns_ ? bt.x1 : c.x1) - x_;
+            for (int i = c0; i < c1; ++i) {
+                const kernels::Span o = m.spans_.p[i], n = spans[i];
+                const int olo = o.lo + m.oy_, oend = o.end + m.oy_, nlo = n.lo + oy_, nend = n.end + oy_;
+                const bool oe = o.end <= o.lo, ne = n.end <= n.lo;
+                if (oe && ne) continue;
+                if (!oe && !ne && olo == nlo && oend == nend) continue;
+                const int x = x_ + i;
+                if (oe || ne || nlo >= oend || olo >= nend) {
+                    // Inside only one of them, or both but apart: each column's run.
+                    if (!oe) fillRect(vt, x, olo, x + 1, oend);
+                    if (!ne) fillRect(vt, x, nlo, x + 1, nend);
+                } else {
+                    fillRect(vt, x, std::min(olo, nlo), x + 1, std::max(olo, nlo));
+                    fillRect(vt, x, std::min(oend, nend), x + 1, std::max(oend, nend));
+                }
+            }
+        }
+        // 3. Where the caller drew over the sky.
+        for (int k = 0; k < nRepairs; ++k) fillRect(vt, repairs[k].x0, repairs[k].y0, repairs[k].x1, repairs[k].y1);
+        // 4. This frame's.
+        drawBand(vt, b);
+    }
+    remember(m);
+    return false;
 }
 
 }  // namespace sky

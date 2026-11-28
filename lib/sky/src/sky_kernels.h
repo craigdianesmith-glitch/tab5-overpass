@@ -133,8 +133,9 @@ struct DomeColours {
     uint16_t outside = 0;  // the square around the disc
     uint16_t sky = 0;      // the disc
     uint16_t border = 0;   // the horizon's ring
-    uint16_t rings = 0;    // the 30 and 60 degree rings
+    uint16_t rings = 0;    // the 30 and 60 degree rings (zoomed in, the zenith's cross too)
     uint16_t lines = 0;    // constellation lines
+    uint16_t fineRings = 0;  // zoomed in (setView's fine): the 15, 45 and 75 degree rings
 };
 
 // Which stamp a star gets (the sky dome's own rules, moved here from SkyDomeScreen): brighter
@@ -164,6 +165,17 @@ public:
 
     bool ok() const { return ok_; }
 
+    // The dome the frames after this project with (DESIGN.md 7.2, "Zoom"): the constructor's (the
+    // whole sky, the default), or that one magnified and moved (sky::viewDome) - the square stays
+    // where it is. A view other than the constructor's has its disc and rings worked out again
+    // here in float (the constructor's in double are kept for it), only the pieces of the rings
+    // that come near the square, and fine adds the 15, 45 and 75 degree rings and a cross at the
+    // zenith. Drawing such a view, the kernels work in coordinates with the square's centre at
+    // (1024, 1024), so that whatever is near the square fits their 1/16-pixel int16s however far
+    // off the zenith or the horizon is: what projects further off than the longest line piece is
+    // dropped by prepare(). The pixels are the kernels' whatever the view (C or assembly).
+    void setView(const Dome& view, bool fine = false);
+
     // Once a frame: the stars brighter than limitMag and the lines, projected (the kernels),
     // cut at the horizon and sorted into bands. swap: the frame keeps pixels high byte first.
     void prepare(const Mat3f& j2000ToHorizon, float limitMag, const DomeColours& colours, bool swap = false,
@@ -171,6 +183,54 @@ public:
     // The part of the square inside t's clip (all of it, a band, half of it for each core: the
     // pixels are the same however it is cut). const: two cores may draw at once.
     void draw(const kernels::Target& t) const;
+
+    // What one page holds of the sky: the frame last drawn into it by drawOver(), kept so that the
+    // next frame there can take out just what that one drew instead of filling the square again
+    // (the fill's 720 KB is the dome's floor on the Tab5: 11.5 ms of PSRAM traffic). Some 10-25 KB
+    // a page through its own allocation functions (PSRAM will do: read and written once a frame).
+    class PageMemory {
+    public:
+        explicit PageMemory(AllocFn alloc = nullptr, FreeFn release = nullptr);
+        ~PageMemory();
+        PageMemory(const PageMemory&) = delete;
+        PageMemory& operator=(const PageMemory&) = delete;
+        // The page was written by something else (a flush into it): the next drawOver is whole.
+        void forget() { valid_ = false; }
+        bool valid() const { return valid_; }
+        size_t bytes() const;
+
+    private:
+        friend class DomeRenderer;
+        template <class T>
+        struct Arr {
+            T* p = nullptr;
+            int n = 0, cap = 0;
+        };
+        template <class T>
+        bool take(Arr<T>& a, const T* src, int n);
+        AllocFn alloc_;
+        FreeFn release_;
+        bool valid_ = false;
+        DomeColours colours_{};
+        bool swap_ = false;
+        int ox_ = 0, oy_ = 0;
+        uint16_t look_[256];
+        Arr<kernels::Span> spans_;
+        Arr<kernels::StarHit> stars_;
+        Arr<kernels::Segment> lines_, border_, rings_, fine_;
+        Arr<int> starSt_, linesSt_, borderSt_, ringsSt_, fineSt_;
+    };
+    struct Rect {
+        int x0, y0, x1, y1;  // screen pixels [x0, x1) x [y0, y1)
+    };
+    // The whole square into t (t's clip must hold it) over what m says the page holds: m's stars,
+    // lines and rings taken out (those well inside this frame's disc drawn again in the sky's
+    // colour, the rest by filling their boxes), the disc's edge moved where it moved, `repairs` -
+    // where the caller drew over the sky in that frame (its labels, the track) - filled with the
+    // background; then this frame's rings, lines and stars. Drawn whole (as draw()) instead when m
+    // holds nothing or the colours or byte order changed. m then holds this frame. The pixels are
+    // draw()'s either way (test_sky, tools/sky_pie_check); true when it was drawn whole.
+    bool drawOver(const kernels::Target& t, PageMemory& m, const Rect* repairs, int nRepairs) const;
 
     int starsShown() const { return starsShown_; }        // above the horizon
     int segmentsShown() const { return segmentsShown_; }  // line pieces drawn (rings apart)
@@ -188,9 +248,26 @@ private:
     template <class T>
     bool grow(Buf<T>& b, int n, bool slack = true);
     template <class T>
+    bool growKeep(Buf<T>& b, int n);
+    template <class T>
     void drop(Buf<T>& b);
-    int bandOf(int v) const;
+    int bandOf(int v) const;  // v in screen coordinates
     void bucketSegments(const kernels::Segment* in, int n, Buf<kernels::Segment>& out, Buf<int>& start);
+    bool inWindow(int x16, int y16) const {
+        return x16 >= wx0_ * 16 && x16 < (wx1_ + 1) * 16 && y16 >= wy0_ * 16 && y16 < (wy1_ + 1) * 16;
+    }
+    int nearRing(float cx, float cy, float r, int at);  // a zoomed ring's pieces into zTmp_ from at
+    // draw()'s and drawOver()'s parts: t moved into a view's coordinates (origin ox, oy); this
+    // frame's rings, lines and stars in band b; the background back in a screen rectangle.
+    static kernels::Target toView(const kernels::Target& t, const kernels::Target& bt, int ox, int oy);
+    void drawBand(const kernels::Target& vt, int b) const;
+    void fillRect(const kernels::Target& vt, int x0, int y0, int x1, int y1) const;
+    void remember(PageMemory& m) const;
+    bool push(Buf<kernels::Segment>& b, int& n, const kernels::Segment& s) {
+        if (n >= b.cap && !growKeep(b, n + 1)) return false;
+        b.p[n++] = s;
+        return true;
+    }
 
     Dome dome_;
     int x_, y_, w_, h_;
@@ -209,6 +286,19 @@ private:
     Buf<kernels::Segment> border_, rings_;  // sorted into bands
     Buf<int> borderStart_, ringsStart_;
     uint16_t colourTab_[256];
+    // The view (setView): the constructor's dome, or one zoomed (zoomed_: the z buffers drawn, in
+    // coordinates that are the screen's less (ox_, oy_)); the window [wx0_, wx1_] x [wy0_, wy1_]
+    // (the view's pixels) that a frame's stars and line pieces must be in to be kept.
+    Dome view_;
+    bool zoomed_ = false;
+    int ox_ = 0, oy_ = 0;
+    int wx0_ = 0, wy0_ = 0, wx1_ = 0, wy1_ = 0;
+    Buf<kernels::Span> zSpans_;
+    Buf<kernels::Segment> zBorder_, zRings_, zFine_, zTmp_;
+    Buf<int> zBorderStart_, zRingsStart_, zFineStart_;
+    int zFineCount_ = 0;
+    static constexpr int kStarChunk = 256;  // zoomed, the stars projected this many at a time
+    Buf<kernels::StarHit> zChunk_;
     // Each frame.
     kernels::ProjParams params_;
     Buf<kernels::StarHit> hits_, stars_;

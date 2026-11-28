@@ -3,7 +3,9 @@
 // Precession against Meeus, the horizon frame (the pole's altitude is the latitude), the dome's
 // projection and orientation, the planets and their magnitudes against JPL Horizons, the Moon
 // from Glasgow against Horizons, the constellation lines, the star table (the SAO catalogue:
-// positions, magnitudes, names, colours) and the flash budget.
+// positions, magnitudes, names, colours) and the flash budget. The dome zoomed (dome_view.h):
+// its zoom and pan clamps, pinch, drag, follow, double tap, the star limit by zoom, the Live
+// button's states, and the renderer's zoomed views.
 #include <unity.h>
 
 #include <algorithm>
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include "astro.h"
+#include "dome_view.h"
 #include "sky.h"
 #include "sky_kernels.h"
 
@@ -508,6 +511,441 @@ void dome_renderer_draws_the_same_everywhere() {
     TEST_ASSERT_TRUE(sky > 240000 && sky < 275254);
 }
 
+// --- The dome zoomed (dome_view.h) ---------------------------------------------------------------
+// SkyDomeScreen's dome and its square.
+static const sky::Dome kScreenDome{380.0f, 392.0f, 296.0f, true};
+constexpr int kSqX = 80, kSqY = 92, kSqW = 600, kSqH = 600;
+
+void dome_view_zoom_clamps() {
+    sky::DomeView v;
+    sky::pinchView(v, kScreenDome, 10.0f, 380, 392, 380, 392);
+    TEST_ASSERT_EQUAL_FLOAT(4.0f, v.zoom);
+    sky::pinchView(v, kScreenDome, 0.01f, 380, 392, 380, 392);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, v.zoom);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, v.cu);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, v.cv);
+    // Pinches compose; one that brings it within 1% of 1x is 1x (the outer compass back).
+    sky::pinchView(v, kScreenDome, 1.5f, 380, 392, 380, 392);
+    sky::pinchView(v, kScreenDome, 1.5f, 380, 392, 380, 392);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 2.25f, v.zoom);
+    sky::pinchView(v, kScreenDome, 1.005f / 2.25f, 380, 392, 380, 392);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, v.zoom);
+    // Nonsense ignored.
+    v.zoom = 2;
+    for (float bad : {0.0f, -1.0f, NAN, INFINITY}) sky::pinchView(v, kScreenDome, bad, 380, 392, 400, 400);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, v.zoom);
+    v.zoom = NAN;
+    sky::clampView(v);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, v.zoom);
+}
+
+void dome_view_pan_clamps_to_the_sky() {
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, sky::maxPan(1.0f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.9125f, sky::maxPan(4.0f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.8f, sky::maxPan(2.0f));
+    float was = 0;
+    for (float z = 1; z <= 4; z += 0.01f) {  // grows with the zoom, the horizon never past 0.35 R in
+        TEST_ASSERT_TRUE(sky::maxPan(z) >= was);
+        TEST_ASSERT_TRUE((1 - sky::maxPan(z)) * z >= 0.35f - 1e-5f);
+        was = sky::maxPan(z);
+    }
+    // 1x: a drag does nothing, and following stays on.
+    sky::DomeView v;
+    sky::dragView(v, kScreenDome, 200, -150);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, v.cu);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, v.cv);
+    TEST_ASSERT_TRUE(v.follow);
+    // Zoomed: the sky moves with the finger (a drag to the left looks further right) and
+    // following stops.
+    v.zoom = 2;
+    sky::dragView(v, kScreenDome, -59.2f, 0);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.1f, v.cu);
+    TEST_ASSERT_FALSE(v.follow);
+    // However far and wherever it is dragged, the centre stays within maxPan of the zenith.
+    uint32_t seed = 99;
+    auto rnd = [&]() { return seed = seed * 1664525u + 1013904223u, (float)(seed >> 8) / 16777216.0f; };
+    for (int k = 0; k < 2000; ++k) {
+        v.zoom = 1.0f + 3.0f * rnd();
+        sky::dragView(v, kScreenDome, (rnd() - 0.5f) * 3000, (rnd() - 0.5f) * 3000);
+        TEST_ASSERT_TRUE(std::hypot(v.cu, v.cv) <= sky::maxPan(v.zoom) + 1e-5f);
+    }
+    // At 4x pulled all the way north the horizon and its N are in the square: the horizon's north
+    // point 104 px above the centre, its letter (18 px further out) well inside the top edge.
+    v = sky::DomeView();
+    v.zoom = 4;
+    sky::dragView(v, kScreenDome, 0, 5000);
+    float x, y;
+    sky::unitToScreen(kScreenDome, v, 0, -1, x, y);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 380.0f, x);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 392.0f - 103.6f, y);
+    TEST_ASSERT_TRUE(y - 18 - 12 > kSqY);
+}
+
+void dome_view_pinch_keeps_the_sky_under_the_fingers() {
+    sky::DomeView v;
+    v.zoom = 2, v.cu = 0.2f, v.cv = -0.1f, v.follow = false;
+    float u0, w0, u1, w1;
+    sky::screenToUnit(kScreenDome, v, 450, 300, u0, w0);
+    sky::pinchView(v, kScreenDome, 1.3f, 450, 300, 460, 310);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 2.6f, v.zoom);
+    sky::screenToUnit(kScreenDome, v, 460, 310, u1, w1);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, u0, u1);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, w0, w1);
+    // Following: the zoom alone, about the centre (the satellite there stays there).
+    v.follow = true;
+    sky::pinchView(v, kScreenDome, 1.2f, 450, 300, 600, 500);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 3.12f, v.zoom);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, u0 - (460 - 380) / (296.0f * 2.6f), v.cu);
+    // unit <-> screen are each other's inverse; viewDome puts the centre's sky at the square's centre.
+    float x, y, u, w;
+    sky::unitToScreen(kScreenDome, v, 0.3f, -0.4f, x, y);
+    sky::screenToUnit(kScreenDome, v, x, y, u, w);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.3f, u);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, -0.4f, w);
+    const sky::Dome d = sky::viewDome(kScreenDome, v);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 380.0f, d.cx + v.cu * d.radius);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 392.0f, d.cy + v.cv * d.radius);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 296.0f * 3.12f, d.radius);
+}
+
+// Following keeps the satellite on the screen wherever it is, and at the centre exactly while the
+// centre can be there; a glide back to it dies away within half a second; no lag behind a fast one.
+void dome_view_follow_keeps_the_satellite_in_view() {
+    for (float z : {1.0f, 1.3f, 2.0f, 2.7f, 4.0f}) {
+        for (float alt = 0; alt <= 90; alt += 5)
+            for (float az = 0; az < 360; az += 15) {
+                float su, sv;
+                sky::dirToUnit(kScreenDome, sky::fromAltAz(alt, az), su, sv);
+                sky::DomeView v;
+                v.zoom = z;
+                sky::followStep(v, kScreenDome, su, sv, 1.0f / 30);
+                float x, y;
+                sky::unitToScreen(kScreenDome, v, su, sv, x, y);
+                // Inside the square, a marker's radius (8) clear of its edge.
+                TEST_ASSERT_TRUE(std::fabs(x - 380) <= 296.5f && std::fabs(y - 392) <= 296.5f);
+                if (z > 1 && std::hypot(su, sv) <= sky::maxPan(z)) {
+                    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 380.0f, x);
+                    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 392.0f, y);
+                }
+                // Its projected position from the dome it is drawn with agrees (the same sum).
+                float dx, dy;
+                sky::domeProject(sky::viewDome(kScreenDome, v), sky::fromAltAz(alt, az), dx, dy);
+                TEST_ASSERT_FLOAT_WITHIN(0.05f, x, dx);
+                TEST_ASSERT_FLOAT_WITHIN(0.05f, y, dy);
+            }
+    }
+    // The Follow button from far off: the distance to the satellite falls every frame and is gone
+    // in half a second (60 fps), then the satellite stays exactly at the centre.
+    sky::DomeView v;
+    v.zoom = 4, v.cu = 0.5f, v.cv = 0.0f, v.follow = false;
+    float su = -0.3f, sv = 0.2f;
+    sky::startFollow(v, su, sv);
+    float was = 1e9f;
+    int frames = 0;
+    while (sky::followStep(v, kScreenDome, su, sv, 1.0f / 60)) {
+        const float d = std::hypot(v.cu - su, v.cv - sv);
+        TEST_ASSERT_TRUE(d < was);
+        was = d;
+        ++frames;
+    }
+    TEST_ASSERT_TRUE(frames > 5 && frames <= 30);
+    TEST_ASSERT_EQUAL_FLOAT(su, v.cu);
+    TEST_ASSERT_EQUAL_FLOAT(sv, v.cv);
+    for (int k = 0; k < 40; ++k) {
+        su += 0.012f, sv -= 0.004f;  // 60x across the zenith: 14 px a frame at 4x
+        TEST_ASSERT_FALSE(sky::followStep(v, kScreenDome, su, sv, 1.0f / 30));
+        TEST_ASSERT_EQUAL_FLOAT(su, v.cu);
+        TEST_ASSERT_EQUAL_FLOAT(sv, v.cv);
+    }
+    // Not following: nothing moves.
+    v.follow = false;
+    TEST_ASSERT_FALSE(sky::followStep(v, kScreenDome, 0, 0, 1.0f / 30));
+    TEST_ASSERT_EQUAL_FLOAT(su, v.cu);
+}
+
+void dome_view_double_tap_resets() {
+    sky::DomeView v;
+    v.zoom = 3, v.cu = 0.4f, v.cv = 0.2f, v.follow = false, v.glideU = 0.1f;
+    sky::resetView(v);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, v.zoom);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, v.cu);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, v.cv);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, v.glideU);
+    TEST_ASSERT_TRUE(v.follow);
+    TEST_ASSERT_TRUE(sky::isDoubleTap(1000, 100, 100, 1300, 130, 70));
+    TEST_ASSERT_TRUE(sky::isDoubleTap(1000, 100, 100, 1400, 100, 100));
+    TEST_ASSERT_FALSE(sky::isDoubleTap(1000, 100, 100, 1401, 100, 100));  // too slow
+    TEST_ASSERT_FALSE(sky::isDoubleTap(1000, 100, 100, 1200, 161, 100));  // too far
+    TEST_ASSERT_FALSE(sky::isDoubleTap(0, 100, 100, 200, 100, 100));      // no first tap
+}
+
+// Deeper stars as it zooms: + 0.625 mag a doubling in the catalogue's 0.05 steps, the stamps half
+// of that; the catalogue (V 6.0) is the floor however deep the limit.
+void dome_view_star_limit_by_zoom() {
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, sky::zoomStarBoost(1.0f));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, sky::zoomStarBoost(0.5f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.65f, sky::zoomStarBoost(2.0f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 1.25f, sky::zoomStarBoost(4.0f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 1.25f, sky::zoomStarBoost(9.0f));
+    float was = 0;
+    for (float z = 1; z <= 4; z += 0.01f) {
+        const float b = sky::zoomStarBoost(z);
+        TEST_ASSERT_TRUE(b >= was);
+        TEST_ASSERT_FLOAT_WITHIN(1e-4f, std::round(b * 20) / 20, b);
+        was = b;
+    }
+    const sky::StarLook one = sky::zoomStarLook(1.0f), four = sky::zoomStarLook(4.0f), base;
+    TEST_ASSERT_EQUAL_MEMORY(&base, &one, sizeof base);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, base.discMag + 0.65f, four.discMag);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, base.disc4Mag + 0.65f, four.disc4Mag);
+    TEST_ASSERT_EQUAL_FLOAT(base.crossBelowLimit, four.crossBelowLimit);
+    if (sky::starCount() == 0) return;
+    TEST_ASSERT_TRUE(sky::starMag(sky::starCount() - 1) <= 6.0f + 1e-4f);
+    // Twilight (limit 4): 4x shows more stars; a Bortle 5 night (5.6): 4x reaches the catalogue's end.
+    TEST_ASSERT_TRUE(sky::starsBrighterThan(4.0f + sky::zoomStarBoost(4.0f)) > 2 * sky::starsBrighterThan(4.0f));
+    TEST_ASSERT_EQUAL(sky::starCount(), sky::starsBrighterThan(5.6f + sky::zoomStarBoost(4.0f)));
+}
+
+void dome_view_live_button_states() {
+    const double aos = 2461373.25, los = aos + 6.0 / 1440;
+    TEST_ASSERT_TRUE(sky::liveState(aos - 1e-5, aos, los) == sky::LiveState::Before);
+    TEST_ASSERT_TRUE(sky::liveState(aos, aos, los) == sky::LiveState::During);
+    TEST_ASSERT_TRUE(sky::liveState(aos + 3.0 / 1440, aos, los) == sky::LiveState::During);
+    TEST_ASSERT_TRUE(sky::liveState(los, aos, los) == sky::LiveState::During);
+    TEST_ASSERT_TRUE(sky::liveState(los + 1e-5, aos, los) == sky::LiveState::After);
+}
+
+// The renderer zoomed: the same pixels in every layout and however sliced, nothing outside the
+// square, every star and line pixel where the projection of the view puts a star or a line (none
+// from coordinates that wrapped), the horizon where it is, and 1x again exactly as before.
+namespace {
+struct Frames {
+    std::vector<uint16_t> canvas, page3, page1, slices;
+};
+void drawAll(const sky::DomeRenderer& r, Frames& f) {
+    f.canvas.assign(1280 * 720, 0xdead), f.page3.assign(1280 * 720, 0xdead), f.page1.assign(1280 * 720, 0xdead);
+    f.slices.assign(1280 * 720, 0xdead);
+    sky::kernels::Target t;
+    t.x0 = 0, t.y0 = 0, t.x1 = 1280, t.y1 = 720;
+    t.base = f.canvas.data(), t.xStride = 1, t.yStride = 1280;
+    r.draw(t);
+    t.base = f.page3.data() + 1279 * 720, t.xStride = -720, t.yStride = 1;
+    r.draw(t);
+    t.base = f.page1.data() + 719, t.xStride = 720, t.yStride = -1;
+    r.draw(t);
+    sky::kernels::Target s = t;
+    s.base = f.slices.data() + 719;
+    for (int x = 0; x < 1280; x += 83)
+        for (int y = 0; y < 720; y += 117) {
+            s.x0 = x, s.y0 = y, s.x1 = x + 83, s.y1 = y + 117;
+            r.draw(s);
+        }
+}
+}  // namespace
+
+void dome_renderer_zoomed_views() {
+    const sky::Mat3f m = sky::j2000ToHorizon(2461373.25, kGlasgow);
+    sky::DomeColours c;
+    c.outside = 0x1111, c.sky = 0x0843, c.border = 0x4208, c.rings = 0x2945, c.lines = 0x2a4e, c.fineRings = 0x18e3;
+    static Frames f;
+    sky::DomeRenderer fresh(kScreenDome, kSqX, kSqY, kSqW, kSqH);
+    fresh.prepare(m, 5.6f, c);
+    drawAll(fresh, f);
+    const std::vector<uint16_t> one = f.canvas;
+
+    sky::DomeRenderer r(kScreenDome, kSqX, kSqY, kSqW, kSqH);
+    struct V {
+        float zoom, cu, cv;
+    };
+    // Centred; at 4x towards the north horizon; the south-east horizon (the zenith 1,300 px off,
+    // where the int16s wrap); just in; somewhere; 4x and 2x as far as they go (south, east).
+    const V views[] = {{2, 0, 0},       {4, 0, -0.825f},    {4, 0.58f, 0.58f}, {1.02f, 0.01f, 0},
+                       {3.3f, -0.31f, 0.47f}, {4, 0, 0.9125f}, {2, -0.8f, 0}};
+    for (const V& vw : views) {
+        sky::DomeView v;
+        v.zoom = vw.zoom, v.cu = vw.cu, v.cv = vw.cv;
+        sky::clampView(v);
+        const sky::Dome d = sky::viewDome(kScreenDome, v);
+        r.setView(d, true);
+        TEST_ASSERT_TRUE(r.ok());
+        const float limit = 5.6f + sky::zoomStarBoost(v.zoom);
+        r.prepare(m, limit, c, false, sky::zoomStarLook(v.zoom));
+        drawAll(r, f);
+        TEST_ASSERT_EQUAL_MEMORY(f.page1.data(), f.slices.data(), f.page1.size() * 2);
+        for (int y = 0; y < 720; ++y)
+            for (int x = 0; x < 1280; ++x) {
+                const uint16_t px = f.canvas[y * 1280 + x];
+                TEST_ASSERT_EQUAL_HEX16(px, f.page3[(1279 - x) * 720 + y]);
+                TEST_ASSERT_EQUAL_HEX16(px, f.page1[x * 720 + (719 - y)]);
+                if (!(x >= kSqX && x < kSqX + kSqW && y >= kSqY && y < kSqY + kSqH)) TEST_ASSERT_EQUAL_HEX16(0xdead, px);
+            }
+        // Where stars and lines may be: within 5 px of a star the view's projection puts above the
+        // horizon, 2 px of a constellation line (its great circles sampled every 0.1 degree), 2 of a
+        // ring or the zenith's cross.
+        static std::vector<uint8_t> may;
+        may.assign(1280 * 720, 0);
+        auto allow = [&](float x, float y, int r) {
+            for (int dy = -r; dy <= r; ++dy)
+                for (int dx = -r; dx <= r; ++dx) {
+                    const int X = (int)std::floor(x) + dx, Y = (int)std::floor(y) + dy;
+                    if (X >= 0 && X < 1280 && Y >= 0 && Y < 720) may[Y * 1280 + X] = 1;
+                }
+        };
+        const int ns = sky::starsBrighterThan(limit);
+        static std::vector<sky::Vec3f> e;
+        e.resize(ns);
+        sky::starsToFrame(m, ns, e.data());
+        for (int i = 0; i < ns; ++i) {
+            float x, y;
+            if (sky::domeProject(d, e[i], x, y) && std::fabs(x - 380) < 400 && std::fabs(y - 392) < 400) allow(x, y, 5);
+        }
+        for (int s = 0; s < sky::lineSegmentCount(); ++s) {
+            int a, b;
+            sky::lineSegment(s, a, b);
+            const sky::Vec3f p = m.apply(sky::lineVertexJ2000(a)), q = m.apply(sky::lineVertexJ2000(b));
+            const float ang = std::acos(std::max(-1.0f, std::min(1.0f, sky::dot(p, q))));
+            const int k = 1 + (int)(ang / (0.1f * (float)kDeg));
+            for (int i = 0; i <= k; ++i) {
+                const float t = (float)i / k;
+                sky::Vec3f w{p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t, p.z + (q.z - p.z) * t};
+                const float n = 1.0f / std::sqrt(sky::dot(w, w));
+                w = {w.x * n, w.y * n, w.z * n};
+                if (w.z < -0.01f) continue;
+                if (w.z < 0) w.z = 0;
+                float x, y;
+                sky::domeProject(d, w, x, y);
+                if (std::fabs(x - 380) < 400 && std::fabs(y - 392) < 400) allow(x, y, 2);
+            }
+        }
+        for (float alt : {0.0f, 15.0f, 30.0f, 45.0f, 60.0f, 75.0f})
+            for (float az = 0; az < 360; az += 0.02f) {
+                float x, y;
+                sky::domeProject(d, sky::fromAltAz(alt, az), x, y);
+                if (std::fabs(x - 380) < 400 && std::fabs(y - 392) < 400) allow(x, y, 2);
+            }
+        allow(d.cx, d.cy, 8);
+        int marks = 0, stray = 0;
+        for (int y = kSqY; y < kSqY + kSqH; ++y)
+            for (int x = kSqX; x < kSqX + kSqW; ++x) {
+                const uint16_t px = f.canvas[y * 1280 + x];
+                if (px == c.sky || px == c.outside) continue;
+                ++marks;
+                if (!may[y * 1280 + x]) ++stray;
+            }
+        char msg[96];
+        std::snprintf(msg, sizeof msg, "%.2fx (%.2f, %.2f): %d stars up, %d pieces, %d marks, %d stray", v.zoom, v.cu, v.cv,
+                      r.starsShown(), r.segmentsShown(), marks, stray);
+        TEST_MESSAGE(msg);
+        TEST_ASSERT_EQUAL(0, stray);
+        TEST_ASSERT_TRUE(marks > 1000);
+        // The disc: sky at the centre's column where the view's horizon is more than 2 px in, the
+        // square's colour beyond it.
+        for (int x = kSqX; x < kSqX + kSqW; x += 7)
+            for (int y = kSqY; y < kSqY + kSqH; y += 7) {
+                const float rr = std::hypot(x + 0.5f - d.cx, y + 0.5f - d.cy);
+                const uint16_t px = f.canvas[y * 1280 + x];
+                if (rr > d.radius + 1.5f && rr < d.radius + 400) TEST_ASSERT_TRUE(px == c.outside || may[y * 1280 + x]);
+                if (rr < d.radius - 1.5f) TEST_ASSERT_TRUE(px != c.outside);
+            }
+    }
+    // Back to the whole sky: exactly the pixels of a renderer never zoomed.
+    r.setView(kScreenDome);
+    r.prepare(m, 5.6f, c);
+    drawAll(r, f);
+    TEST_ASSERT_EQUAL_MEMORY(one.data(), f.canvas.data(), one.size() * 2);
+}
+
+// drawOver: frames drawn over each page's last one - the view creeping (following), jumping, zooming
+// in and out to 1x, the horizon in the square and not, the sky turning, a colour changing now and
+// then - with junk painted over each page after its frame, as the screen's labels and track are,
+// and passed back as its repairs: every frame the same pixels as drawn whole, in three layouts.
+void dome_renderer_draws_over_its_last_frame() {
+    const astro::Observer o{40.7, -74.0, 0};
+    sky::DomeColours c;
+    c.outside = 0x1111, c.sky = 0x0843, c.border = 0x4208, c.rings = 0x2945, c.lines = 0x2a4e, c.fineRings = 0x18e3;
+    uint32_t seed = 4242;
+    auto rnd = [&]() { return seed ^= seed << 13, seed ^= seed >> 17, seed ^= seed << 5, seed; };
+    auto frand = [&]() { return (float)(rnd() >> 8) / 16777216.0f; };
+    for (int layout = 0; layout < 3; ++layout) {
+        sky::DomeRenderer r(kScreenDome, kSqX, kSqY, kSqW, kSqH, layout != 2);
+        static std::vector<uint16_t> pages[3], whole;
+        sky::DomeRenderer::PageMemory* mem[3];
+        std::vector<sky::DomeRenderer::Rect> junk[3];
+        for (int p = 0; p < 3; ++p) {
+            pages[p].assign(1280 * 720, 0xdead);
+            mem[p] = new sky::DomeRenderer::PageMemory();
+        }
+        auto target = [&](uint16_t* buf) {
+            sky::kernels::Target t;
+            t.x0 = 0, t.y0 = 0, t.x1 = 1280, t.y1 = 720;
+            if (layout == 0) t.base = buf + 1279 * 720, t.xStride = -720, t.yStride = 1;
+            else if (layout == 1) t.base = buf + 719, t.xStride = 720, t.yStride = -1;
+            else t.base = buf, t.xStride = 1, t.yStride = 1280;
+            return t;
+        };
+        sky::DomeView v;
+        double jd = 2461373.46;
+        int over = 0, frames = 0;
+        long moved = 0;
+        for (int f = 0; f < 45; ++f) {
+            // How the view moves this frame.
+            const uint32_t k = rnd() % 10;
+            if (k < 5) {         // creeping, as following does
+                v.cu += (frand() - 0.5f) * 0.02f / v.zoom, v.cv += (frand() - 0.5f) * 0.02f / v.zoom;
+            } else if (k < 7) {  // a pinch
+                v.zoom *= 0.7f + 0.6f * frand();
+            } else if (k < 8) {  // a jump anywhere, often to the edge
+                v.zoom = 1.0f + 3.0f * frand();
+                const float a = frand() * 6.2831853f, rr = (rnd() & 1) ? 1.0f : frand();
+                v.cu = std::cos(a) * rr, v.cv = std::sin(a) * rr;
+            } else if (k < 9) {  // the whole sky
+                v = sky::DomeView();
+            }
+            sky::clampView(v);
+            jd += (rnd() & 3) == 0 ? 0.002 : 0.00001;
+            if ((rnd() % 23) == 0) c.lines ^= 0x0841;  // a colour changes: drawn whole
+            const sky::Dome d = sky::viewDome(kScreenDome, v);
+            r.setView(d, v.zoom > 1 && (rnd() & 3) != 0);
+            r.prepare(sky::j2000ToHorizon(jd, o), 5.6f + sky::zoomStarBoost(v.zoom), c, layout == 1,
+                      sky::zoomStarLook(v.zoom));
+            const int p = f % 3;
+            const bool w = r.drawOver(target(pages[p].data()), *mem[p], junk[p].data(), (int)junk[p].size());
+            over += !w;
+            ++frames;
+            whole.assign(1280 * 720, 0xdead);
+            r.draw(target(whole.data()));
+            long diff = 0;
+            for (size_t i = 0; i < whole.size(); ++i) diff += pages[p][i] != whole[i] && whole[i] != 0xdead;
+            if (diff) {
+                char msg[128];
+                std::snprintf(msg, sizeof msg, "layout %d frame %d (%.2fx at %.3f, %.3f): %ld pixels differ from drawn whole",
+                              layout, f, v.zoom, v.cu, v.cv, diff);
+                TEST_FAIL_MESSAGE(msg);
+            }
+            moved += diff;
+            // The screen's overlays over the sky: rectangles of junk, to be repaired next time.
+            junk[p].clear();
+            const int nj = (int)(rnd() % 12);
+            for (int j = 0; j < nj; ++j) {
+                const int x0 = kSqX - 10 + (int)(rnd() % (kSqW + 10)), y0 = kSqY - 10 + (int)(rnd() % (kSqH + 10));
+                const sky::DomeRenderer::Rect rc{x0, y0, x0 + 1 + (int)(rnd() % 90), y0 + 1 + (int)(rnd() % 40)};
+                junk[p].push_back(rc);
+                const uint16_t col = (uint16_t)rnd();
+                for (int y = std::max(kSqY, rc.y0); y < std::min(kSqY + kSqH, rc.y1); ++y)
+                    for (int x = std::max(kSqX, rc.x0); x < std::min(kSqX + kSqW, rc.x1); ++x) {
+                        const size_t at = layout == 0 ? (size_t)(1279 - x) * 720 + y : layout == 1 ? (size_t)x * 720 + (719 - y) : (size_t)y * 1280 + x;
+                        pages[p][at] = col;
+                    }
+            }
+        }
+        char msg[96];
+        std::snprintf(msg, sizeof msg, "layout %d: %d frames, %d drawn over the last (the rest whole)", layout, frames, over);
+        TEST_MESSAGE(msg);
+        TEST_ASSERT_TRUE(over > frames / 2);
+        for (auto* m : mem) delete m;
+    }
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(precession_matches_meeus_21b);
@@ -530,5 +968,14 @@ int main(int, char**) {
     RUN_TEST(dome_kernels_project_like_domeProject);
     RUN_TEST(dome_segments_are_whole_and_symmetric);
     RUN_TEST(dome_renderer_draws_the_same_everywhere);
+    RUN_TEST(dome_view_zoom_clamps);
+    RUN_TEST(dome_view_pan_clamps_to_the_sky);
+    RUN_TEST(dome_view_pinch_keeps_the_sky_under_the_fingers);
+    RUN_TEST(dome_view_follow_keeps_the_satellite_in_view);
+    RUN_TEST(dome_view_double_tap_resets);
+    RUN_TEST(dome_view_star_limit_by_zoom);
+    RUN_TEST(dome_view_live_button_states);
+    RUN_TEST(dome_renderer_zoomed_views);
+    RUN_TEST(dome_renderer_draws_over_its_last_frame);
     return UNITY_END();
 }
