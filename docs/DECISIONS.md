@@ -476,3 +476,72 @@ lines, labels, the track) instead of clearing the square - not to move them fast
 - **Not decided here:** where it lives (it needs its own partition, or the app partition;
   EARTH_TEXTURE.md 9) and the device's fetch and shading (estimated at ~150 operations a ray
   for the full bilinear version, ~110 lean; to be measured).
+
+## 2026-11-28: The globe's frame: its space left alone, its overlay drawn band by band, a block row in one call
+(Appended at the end, as it was written alongside other work.)
+- **Where the time went** (tools/globe_prof: the Tab5's page frame, 720 x 1280 turned, counted
+  under qemu with a model of the P4's caches and its in-order latencies; the chase view, 60x):
+  the Earth 14.3M cycles of work shared by the two cores (the rays' shading 7.3M, the blend 5.5M
+  of which 2M was the C round the PIE: lerpColumns' and expandRow565's edges and tables, six calls
+  a pixel row; the grid rows' padding 0.7M) and the overlay 2.8M on one core - but beside them
+  every one of the frame's 28,800 64-byte lines read in from the PSRAM and written back each frame
+  (~10.3M cycles, the two cores' misses never overlapping), and the overlay's lines read in again
+  (6,400) because the frame had left the cache by then. Compute 19.9 ms a core plus memory 28.7
+  ms is the 49.9 ms the Tab5 measured for the Earth: the PSRAM was the larger half.
+- **Kept: the page's plain space is not written again** (globe::PageMemory). For each of a page's
+  rows, which 64-byte pieces held only the space colour when the page was last drawn; the Earth
+  pass fills only the space that wasn't, and notes what is space now; the overlay and GlobeScreen's
+  words and buttons (markDrawn) note what they draw over; anything else writing into the pages
+  (screen::pageWrites(): a flush of the canvas into all of them, pagesBegin()'s copy) makes
+  GlobeScreen forget all three. Space lines filled a frame: chase 12,456 -> 4,315, satellite's view
+  18,480 -> 6,683 (what is left: stars, the words, the bar's buttons over space).
+- **Kept: the overlay as a list, drawn into each band right after its Earth**
+  (globe::buildOverlay, drawOverlay). renderOverlay()'s geometry - the stars, the sphere's lines,
+  the markers, the satellite - is worked out once into items (the line kernel's set-up, circles,
+  polygons), binned by 48-row band; each core draws a band's items right after that band's Earth,
+  while its 69 KB are in the cache, clipped to the band's rows (LineSpan has a band of rows now;
+  the line kernel clamps each column to it, which also drops its per-pixel bounds test). The bands
+  are taken by whichever core is free (an atomic counter), so core 1 makes the list while core 0
+  starts; a band drawn before the list is ready has its overlay drawn once it is. Each pixel gets
+  the same blends in the same order, so it is renderOverlay()'s picture exactly. Overlay lines read
+  from the PSRAM: 6,400 -> ~300. A list too short (a view pulled far back, 3,600 lines) falls back
+  to renderOverlay() after the bands.
+- **Kept: a block row in one PIE call** (kernels::blockRow4, globe_rows4_pie, S = 4, frames up to
+  736 wide - the pages): the columns of all four pixel rows at once (row r + 1's is row r's plus
+  64 (bot - top): the same whole numbers, 16 x 16 multiplies and adds that never near 2^31), then
+  each row's quads of blocks as globe_expand4_pie, from them. Its C twin is lerpColumnsC then
+  expandRow565C, row by row. The blend 5.5M -> 4.5M cycles. The grid rows' padding now writes only
+  what is outside a row's rays (0.7M -> 0).
+- **Bit for bit:** 120 frames (both views, two satellites, five times, zooms 1-12, both turns,
+  both byte orders, odd sizes and strides, every style switch) give the same hashes as before on
+  the PC and on the P4 under qemu with the PIE on and off; drawn band by band (bands of 12-96 rows
+  in random order) and with the page memory over runs of frames (three pages in turn, words drawn
+  over them and moved, a page drawn over behind its back) they are the same frames again (840 more
+  on each). tools/globe_pie_check: check rows4 (40,000 block rows, any int16 grid values, every
+  width to 736, any alignment and stride, 1-4 rows: 22,000 through the assembly), check line with
+  bands of rows, and the Tab5's page frames among check frames: 0 differ under both readings of
+  the PIE manual. Mutations caught: the page memory's marks, its masks (both ends), a star's box,
+  the bins (two), the block row's lerp (two), its tab and work steps, the line kernel's band clamp
+  (three). test_globe: overlay_drawn_in_bands_is_the_same_picture, page_memory_keeps_the_picture.
+  ##K now compares the whole frame (Earth and overlay) in both the canvas's layout and a page's.
+- **The frame now** (one-core sums; the PSRAM time is the frame's either way): chase compute 17.1M
+  -> 15.8M cycles, PSRAM 12.7M -> 7.4M (35.4 -> 20.6 ms); the satellite's view 12.0M -> 11.7M and
+  12.4M -> 6.3M (34.5 -> 17.6 ms). Instructions (globe_pie_check COUNT=1, a page frame with its
+  memory): chase 30.6M in C, 13.7M with the assembly; the satellite's view 21.2M, 10.0M. On the
+  Tab5, by the model that matched today's 49.9 ms: the chase view's Earth and lines about 44 ms
+  where they took about 60 (frame ~67 -> ~51 ms); the satellite's view about 35 ms where ~52.
+  To be measured.
+- **Memory:** EarthScratch 15.4 -> 17.4 KB (two, internal RAM, now with a PSRAM fallback); the
+  overlay's list 165 KB and the three page memories 15 KB in PSRAM (counted in the model: +0.7 ms).
+- **Tried and dropped:** splitting renderOverlay across the cores by clipping each to its rows
+  (both would repeat all the geometry, and the overlay would still read the frame back from the
+  PSRAM); one mask cached a row in the marks (a page's 1440-byte rows alternate between two
+  phases: two passes instead); 64-bit masks (32 suffice to 960 pixels; half the bookkeeping, now
+  ~0.6M cycles against ~5M of PSRAM time saved). Left alone: the shading (7.3M, the largest
+  compute; its land lookup goes for the texture, EARTH_TEXTURE.md); the expand's quads (CPI 1.01,
+  eight PIE registers leave no room for the dither in registers).
+- **Next, not tried here:** the bar's buttons are drawn and their space refilled every frame (~3k
+  lines over space in the satellite's view, ~3 ms); the PPA's fill (~5 ns a pixel, no read) or
+  the cache's preload for the rest; the Earth texture's fetch in the satellite's view at zoom 3-4
+  with level 0 misses ~28,000 lines a frame (~18 ms; level 1 ~2,500), so level 1 once rays are
+  more than about a texel apart.
