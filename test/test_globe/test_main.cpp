@@ -583,8 +583,8 @@ static const std::vector<uint8_t>& synthEarth() {
 }
 
 // The textured shading's C gives the P4's bits on this host too: shade_kat.h's spans with
-// synth_earth.h's texture at both levels; tools/globe_pie_check (check kat) gives the same hash
-// with the P4's C and with its assembly (globe_shade_tex_fpu) under qemu.
+// synth_earth.h's texture at both levels, their colours and TexRay; tools/globe_pie_check (check
+// kat) gives the same hash with the P4's C and with its assembly (globe_shade_tex_fpu) under qemu.
 static void textured_shading_gives_the_p4s_bits() {
     static shade_kat::Span sp[shade_kat::kSpans];
     shade_kat::spans(sp);
@@ -595,10 +595,134 @@ static void textured_shading_gives_the_p4s_bits() {
             TEST_ASSERT_TRUE(kernels::texLevel(synthEarth().data(), level, p.tex));
             shade_kat::texLook(p.tex);
             int16_t r[400], g[400], b[400];
-            kernels::shadeSpan(p, s.u0, s.du, s.n, r, g, b);
-            h = shade_kat::hash(r, g, b, s.n, h);
+            kernels::TexRay x[400];
+            kernels::shadeSpan(p, s.u0, s.du, s.n, r, g, b, x);
+            h = shade_kat::hashRays(x, s.n, shade_kat::hash(r, g, b, s.n, h));
         }
     TEST_ASSERT_EQUAL_HEX32(shade_kat::kExpectedTex, h);
+}
+
+// The texture's per-pixel detail with no share (m 0) draws the blend's pixels exactly, from the
+// columns blockRow4C leaves (rows4Cols) and from a pixel row's own (lerpColumnsC's), in both byte
+// orders; with a share it changes them, and only in its own blocks.
+static void texture_detail_is_the_blend_plus_the_detail() {
+    static EarthScratch::Row top, bot;
+    uint32_t seed = 12345;
+    auto rnd = [&seed]() { return seed = seed * 1664525u + 1013904223u; };
+    for (int i = 0; i < EarthScratch::kCols; ++i) {
+        top.r[i] = (int16_t)(rnd() % 1985), top.g[i] = (int16_t)(rnd() % 4033), top.b[i] = (int16_t)(rnd() % 1985);
+        bot.r[i] = (int16_t)(rnd() % 1985), bot.g[i] = (int16_t)(rnd() % 4033), bot.b[i] = (int16_t)(rnd() % 1985);
+    }
+    constexpr int Wd = 160, Hd = 4, bxa = 3, bxb = 37;
+    int32_t th4[4][8];
+    const uint8_t bay[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+    for (int r = 0; r < 4; ++r)
+        for (int k = 0; k < 8; ++k) th4[r][k] = (bay[r][k & 3] << 10) + 8;
+    kernels::TexParams tp;
+    TEST_ASSERT_TRUE(kernels::texLevel(synthEarth().data(), 0, tp));
+    static int32_t work[kernels::kWork4];
+    for (int swap = 0; swap < 2; ++swap)
+        for (int m : {0, 200}) {
+            std::vector<uint16_t> blend(Wd * Hd), det(Wd * Hd);
+            kernels::blockRow4C(top.r, bot.r, EarthScratch::kCols, bxa, bxb, Wd, Hd, th4, swap != 0, blend.data(), Wd, work);
+            det = blend;
+            kernels::DetailBlock blk[3];
+            const int bx[3] = {bxa, 10, bxb - 1};
+            for (int i = 0; i < 3; ++i) {
+                kernels::DetailBlock& d = blk[i];
+                d.face = tp.level + 2 * (size_t)tp.faceBytes;
+                d.px = det.data() + 4 * bx[i];
+                d.col = bx[i] - bxa;
+                d.m = m;
+                d.iu = 300 + 40 * i, d.iuK = 13, d.iuR = 2, d.iuKR = 1;
+                d.iv = 500, d.ivK = -3, d.ivR = 11, d.ivKR = 0;
+                d.y = 1000 << 10, d.yK = 3 << 10, d.yR = -(5 << 10), d.yKR = 1 << 10;
+            }
+            kernels::DetailArgs a;
+            a.blocks = blk, a.n = 3;
+            a.cols = kernels::rows4Cols(work), a.chanStride = 4 * kernels::kWorkCols4, a.rowStride = kernels::kWorkCols4;
+            a.rowBytes = tp.rowBytes, a.stride = Wd, a.r0 = 0, a.rows = Hd, a.swap = swap;
+            for (int r = 0; r < 4; ++r)
+                for (int k = 0; k < 4; ++k) a.th[r][k] = th4[r][k];
+            kernels::detailBlocksC(a);
+            int changed = 0, outside = 0;
+            for (int y = 0; y < Hd; ++y)
+                for (int x = 0; x < Wd; ++x) {
+                    const bool mine = x / 4 == bx[0] || x / 4 == bx[1] || x / 4 == bx[2];
+                    const bool d = det[(size_t)y * Wd + x] != blend[(size_t)y * Wd + x];
+                    changed += d;
+                    outside += d && !mine;
+                }
+            TEST_ASSERT_EQUAL_INT(0, outside);
+            if (m == 0)
+                TEST_ASSERT_EQUAL_INT(0, changed);
+            else
+                TEST_ASSERT_TRUE(changed > 8);
+            // A pixel row at a time from its own columns (the wide frames' way): the same pixels.
+            if (m == 0) {
+                std::vector<uint16_t> row(Wd * Hd);
+                kernels::blockRow4C(top.r, bot.r, EarthScratch::kCols, bxa, bxb, Wd, Hd, th4, swap != 0, row.data(), Wd,
+                                    work);
+                for (int r = 0; r < Hd; ++r) {
+                    int32_t c[3][EarthScratch::kCols];
+                    const int fy = 32 + 64 * r;
+                    kernels::lerpColumnsC(top.r, bot.r, fy, EarthScratch::kCols, c[0]);
+                    kernels::lerpColumnsC(top.g, bot.g, fy, EarthScratch::kCols, c[1]);
+                    kernels::lerpColumnsC(top.b, bot.b, fy, EarthScratch::kCols, c[2]);
+                    for (int i = 0; i < 3; ++i) blk[i].px = row.data() + 4 * bx[i], blk[i].col = bx[i];
+                    a.cols = c[0], a.chanStride = EarthScratch::kCols, a.rowStride = 0, a.r0 = r, a.rows = 1;
+                    kernels::detailBlocksC(a);
+                }
+                TEST_ASSERT_EQUAL_MEMORY(blend.data(), row.data(), blend.size() * 2);
+            }
+        }
+}
+
+// The detail goes only where the texels are smaller than Style::earthDetailPx and only by day: the
+// synthetic texture's texels are about 180 pixels wide at the disc's middle in the ISS's view, so
+// at 4 pixels only the rim changes; and seen from far out (the Sun over 0N 0E, the eye over 0N
+// 90E: day on the left, night on the right) at 1000 pixels the day side does, never the night side.
+static void texture_detail_only_where_texels_are_small_and_by_day() {
+    Scene s = sceneOver(0, 90, 420);
+    s.hasHome = false;
+    std::vector<uint16_t> none(W * H), some(W * H);
+    Frame fn{none.data(), W, H, W, false}, fs{some.data(), W, H, W, false};
+    Style st;
+    st.earth = synthEarth().data();
+    st.stars = st.graticule = false;
+    const Camera c = makeCamera(s, View{}, W, H);
+    const float rad = discRadiusPx(c);
+    Style a = st, b = st;
+    a.earthDetailPx = 0;
+    render(s, View{}, fn, nullptr, &a);
+    b.earthDetailPx = 4;
+    render(s, View{}, fs, nullptr, &b);
+    int inner = 0, rim = 0;
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const float d = std::hypot(x + 0.5f - c.cx, y + 0.5f - c.cy) / rad;
+            const bool diff = none[(size_t)y * W + x] != some[(size_t)y * W + x];
+            if (d < 0.7f) inner += diff;
+            if (d > 0.9f) rim += diff;
+        }
+    TEST_ASSERT_EQUAL_INT(0, inner);
+    TEST_ASSERT_TRUE(rim > 50);
+    s = sceneOver(0, 90, 30000);
+    s.hasHome = false;
+    const Camera far = makeCamera(s, View{}, W, H);
+    const float frad = discRadiusPx(far);
+    render(s, View{}, fn, nullptr, &a);
+    b.earthDetailPx = 1000;
+    render(s, View{}, fs, nullptr, &b);
+    int day = 0, night = 0;
+    for (int y = H / 2 - (int)frad / 2; y < H / 2 + (int)frad / 2; ++y)
+        for (int x = (int)(far.cx - frad); x < (int)(far.cx + frad); ++x) {
+            const bool diff = none[(size_t)y * W + x] != some[(size_t)y * W + x];
+            if (x < far.cx - frad / 3) day += diff;
+            if (x > far.cx + frad / 3) night += diff;
+        }
+    TEST_ASSERT_TRUE(day > 1000);
+    TEST_ASSERT_EQUAL_INT(0, night);
 }
 
 // With the texture every pixel is written, in both views and every ray spacing, and two bands
@@ -746,5 +870,7 @@ int main(int, char**) {
     RUN_TEST(texture_renders_and_falls_back_to_flat);
     RUN_TEST(texture_level_by_ray_spacing);
     RUN_TEST(texture_switches);
+    RUN_TEST(texture_detail_is_the_blend_plus_the_detail);
+    RUN_TEST(texture_detail_only_where_texels_are_small_and_by_day);
     return UNITY_END();
 }

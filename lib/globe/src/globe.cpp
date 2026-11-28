@@ -423,6 +423,9 @@ bool earthLevel(const uint8_t* file, float spacing, const Style& st, kernels::Te
     tp.lightGain = 0.9f * (level ? st.farLightsGain : 1.0f);
     tp.glintColour = {0.42f, 0.40f, 0.35f};
     tp.glintMin = 0.6f;
+    // The haze only near the rim (edge^12; the flat colours' edge^3 / 2 washed over the whole disc).
+    tp.haze = 0.5f;
+    tp.limbDark = 0.25f;
     return true;
 }
 
@@ -545,11 +548,84 @@ void earthBlocks(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, 
     }
 }
 
+// The texture's per-pixel detail (kernels::detailBlocks, docs/EARTH_TEXTURE.md 6.2) over a block
+// row's pixel rows r0 .. r0 + rows - 1 (S = 4), after the blend drew them from the columns at
+// cols (channel c of pixel row r, column bx - colBase, at cols + c chanStride + r rowStride): its
+// blocks with all four rays on one face, by day (their shares m summing to kDetailMinM or more),
+// wholly inside the frame, where the rays along the block's top or left edge are spanMin 32nds of
+// a texel apart or more (a texel smaller than Style::earthDetailPx pixels). Each block's place on
+// the face and the rays' green, bilinear at the pixels' centres (k + 1/2, r + 1/2) / 4: v(k, r) 64
+// = 64 TL + 8 (TR - TL)(2k + 1) + 8 (BL - TL)(2r + 1) + X (2k + 1)(2r + 1), X = BR - BL - TR + TL,
+// as a + r ar + k (ak + r akr) - rounded to whole 32nds for the place, exact for the green.
+constexpr int kDetailMinM = 16;
+static_assert(sizeof(EarthScratch::Row::tex) >= EarthScratch::kTexCols * sizeof(kernels::TexRay) &&
+                  alignof(kernels::TexRay) <= alignof(uint16_t),
+              "EarthScratch::Row::tex holds the rays' TexRay");
+static_assert(sizeof(EarthScratch::detail) >= EarthScratch::kDetailChunk * sizeof(kernels::DetailBlock) &&
+                  alignof(kernels::DetailBlock) <= alignof(int64_t),
+              "EarthScratch::detail holds a chunk of DetailBlock");
+inline const kernels::TexRay* texRays(const EarthScratch::Row& gr) {
+    return reinterpret_cast<const kernels::TexRay*>(gr.tex);
+}
+void earthDetail(const kernels::TexParams& tx, const EarthScratch::Row& top, const EarthScratch::Row& bot, int bxa,
+                 int bxb, int width, int spanMin, const Canvas& cv, int y0, int r0, int rows, const int32_t* cols,
+                 int chanStride, int rowStride, int colBase, EarthScratch& scratch) {
+    const int lo = std::max(bxa, std::max(top.lo, bot.lo));
+    const int hi = std::min(std::min(bxb, width / 4), std::min(top.hi, bot.hi) - 1);
+    if (lo >= hi) return;
+    kernels::DetailArgs a;
+    a.blocks = reinterpret_cast<const kernels::DetailBlock*>(scratch.detail);
+    kernels::DetailBlock* const buf = reinterpret_cast<kernels::DetailBlock*>(scratch.detail);
+    a.n = 0;
+    a.cols = cols, a.chanStride = chanStride, a.rowStride = rowStride;
+    a.rowBytes = tx.rowBytes, a.stride = cv.stride, a.r0 = r0, a.rows = rows, a.swap = cv.swap ? 1 : 0;
+    for (int r = 0; r < 4; ++r)
+        for (int k = 0; k < 4; ++k) a.th[r][k] = (kBayer[(y0 + r) & 3][k] << 10) + 8;
+    const kernels::TexRay *T = texRays(top), *B = texRays(bot);
+    uint16_t* const row0 = cv.row(y0);
+    auto big = [spanMin](int d) { return (unsigned)(d + spanMin - 1) >= (unsigned)(2 * spanMin - 1); };  // |d| >= spanMin
+    // Most blocks fail on their spread (the cheapest test, first); the top right ray is the next
+    // block's top left.
+    int pu = T[lo].iu, pv = T[lo].iv;
+    for (int bx = lo; bx < hi; ++bx) {
+        const int tu = pu, tv = pv;
+        pu = T[bx + 1].iu, pv = T[bx + 1].iv;
+        if (!big(pu - tu) && !big(pv - tv) && !big(B[bx].iu - tu) && !big(B[bx].iv - tv)) continue;
+        const kernels::TexRay &tl = T[bx], &tr = T[bx + 1], &bl = B[bx], &br = B[bx + 1];
+        if (tl.face == kernels::kNoFace || tl.face != tr.face || tl.face != bl.face || tl.face != br.face) continue;
+        const int msum = tl.m + tr.m + bl.m + br.m;
+        if (msum < kDetailMinM) continue;
+        kernels::DetailBlock& d = buf[a.n++];
+        d.face = tx.level + (size_t)(tl.face >> 2) * tx.faceBytes;
+        d.px = row0 + 4 * bx;
+        d.col = bx - colBase;
+        d.m = (msum + 2) >> 2;
+        auto coef = [](int TL, int TR, int BL, int BR, int one, int32_t& v, int32_t& vk, int32_t& vr, int32_t& vkr) {
+            const int32_t X = BR - BL - TR + TL;
+            const int32_t s0 = 64 * TL + 8 * (TR - TL) + 8 * (BL - TL) + X, sr = 16 * (BL - TL) + 2 * X;
+            const int32_t k0 = 16 * (TR - TL) + 2 * X, kr = 4 * X;
+            if (one == 1) {  // to whole units, nearest
+                v = (s0 + 32) >> 6, vr = (sr + 32) >> 6, vk = (k0 + 32) >> 6, vkr = (kr + 32) >> 6;
+            } else {  // the green in 2^-15 of a step (TexRay::g 2^-5): exact
+                v = 16 * s0, vr = 16 * sr, vk = 16 * k0, vkr = 16 * kr;
+            }
+        };
+        coef(tl.iu, tr.iu, bl.iu, br.iu, 1, d.iu, d.iuK, d.iuR, d.iuKR);
+        coef(tl.iv, tr.iv, bl.iv, br.iv, 1, d.iv, d.ivK, d.ivR, d.ivKR);
+        coef(tl.g, tr.g, bl.g, br.g, 1024, d.y, d.yK, d.yR, d.yKR);
+        if (a.n == EarthScratch::kDetailChunk) {
+            kernels::detailBlocks(a);
+            a.n = 0;
+        }
+    }
+    if (a.n) kernels::detailBlocks(a);
+}
+
 // The grid: rays every S pixels (S = 2 or 4) at the corners of S x S blocks, each pixel then
 // the bilinear blend of its block's corners, dithered. Corners off the Earth and its glow
 // are space, so the limb and the glow's edge come out antialiased.
 void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, int S, int rowBegin, int rowEnd,
-               EarthScratch& scratch, uint32_t& samples) {
+               EarthScratch& scratch, uint32_t& samples, float detailPx) {
     const int W = cv.w, H = std::min(cv.h, rowEnd);
     const int shift = S == 2 ? 1 : 2;
     const int cols = W / S + 2;  // corners 0 .. ceil(W / S)
@@ -557,6 +633,9 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, in
     const int16_t spR = (int16_t)(ep.p.space.r * 64), spG = (int16_t)(ep.p.space.g * 64),
                   spB = (int16_t)(ep.p.space.b * 64);
     using Row = EarthScratch::Row;
+    // The texture's per-pixel detail: S = 4, its rays' places kept (Row::tex).
+    const bool detail = ep.p.tex.level && S == 4 && detailPx > 0 && cols <= EarthScratch::kTexCols;
+    const int spanMin = detail ? std::max(1, (int)std::ceil(128.0f / detailPx)) : 0;
     // A grid row: its rays where they meet the glow's sphere, space either side.
     auto fill = [&](Row& gr, int gy) {
         float xl, xr;
@@ -567,7 +646,9 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, in
             if (gr.hi < gr.lo) gr.hi = gr.lo;
         }
         const int n = gr.hi - gr.lo;
-        if (n > 0) kernels::shadeSpan(ep.p, ep.u((float)(gr.lo * S)), S * ep.inv2F, n, gr.r + gr.lo, gr.g + gr.lo, gr.b + gr.lo);
+        if (n > 0)
+            kernels::shadeSpan(ep.p, ep.u((float)(gr.lo * S)), S * ep.inv2F, n, gr.r + gr.lo, gr.g + gr.lo, gr.b + gr.lo,
+                               detail ? reinterpret_cast<kernels::TexRay*>(gr.tex) + gr.lo : nullptr);
         samples += (uint32_t)n;
     };
     auto pad = [&](Row& gr, int lo, int hi) {  // space at [lo, hi) outside the row's own rays
@@ -608,9 +689,14 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, in
         const int y0 = by * S, rows = std::min(S, cv.h - y0);
         if (rows4) {
             for (int r = 0; r < rows; ++r) fillSides(cv, clean, y0 + r, pa, pb, bg);
-            if (bxb > bxa)
+            if (bxb > bxa) {
                 kernels::blockRow4(top->r, bot->r, EarthScratch::kCols, bxa, bxb, W, rows, th4, cv.swap, cv.row(y0),
                                    cv.stride, scratch.work4);
+                if (detail)
+                    earthDetail(ep.p.tex, *top, *bot, bxa, bxb, W, spanMin, cv, y0, 0, rows,
+                                kernels::rows4Cols(scratch.work4), 4 * kernels::kWorkCols4, kernels::kWorkCols4, bxa,
+                                scratch);
+            }
             std::swap(top, bot);
             continue;
         }
@@ -630,6 +716,9 @@ void earthGrid(EarthPass& ep, const Canvas& cv, uint16_t bg, uint32_t* clean, in
             int32_t th[8];
             for (int k = 0; k < 8; ++k) th[k] = (thr[k & 3] << 10) + 8;
             kernels::expandRow565(scratch.r, scratch.g, scratch.b, S, bxa, bxb, W, th, cv.swap, row);
+            if (detail)
+                earthDetail(ep.p.tex, *top, *bot, bxa, bxb, W, spanMin, cv, y0, r, 1, scratch.r,
+                            EarthScratch::kCols, 0, 0, scratch);
         }
         std::swap(top, bot);
     }
@@ -651,7 +740,7 @@ void drawSpaceAndEarth(const Scene& s, const Camera& cam, const Style& st, const
     if (!earthLevel(st.earth, raySpacing(cam, S), st, ep.p.tex, level)) ep.p.tex.level = nullptr;
     if (st.blend && (S == 2 || S == 4) && cv.w / S + 2 <= EarthScratch::kCols) {
         static EarthScratch shared;
-        earthGrid(ep, cv, bg, clean, S, rowBegin, rowEnd, scratch ? *scratch : shared, samples);
+        earthGrid(ep, cv, bg, clean, S, rowBegin, rowEnd, scratch ? *scratch : shared, samples, st.earthDetailPx);
     } else {
         earthBlocks(ep, cv, bg, clean, S, rowBegin, rowEnd, samples);
     }

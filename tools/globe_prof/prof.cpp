@@ -2,13 +2,14 @@
 // p4prof.so to count. Three 720 x 1280 portrait pages (the screen turned, native byte order) in
 // turn, each frame 4 s of simulated time after the last (60x at about 67 ms a frame), the ISS over
 // Glasgow; the count is of frame N (4 by default: page 1 drawn into the second time).
-//   prof VIEW [N [PIE [FLOW [ZOOM [EARTH_BIN [SWITCHES]]]]]]   VIEW sat | chase; PIE 1 | 0; FLOW
+//   prof VIEW [N [PIE [FLOW [ZOOM [EARTH_BIN [SWITCHES [MINUTES]]]]]]]   VIEW sat | chase; PIE 1 | 0; FLOW
 //     paged    (default) as GlobeScreen draws now: each page's memory, the overlay's list made
 //              once and drawn into each 48-row band right after that band's Earth
 //     classic  as it drew before 28 Nov 2026: every band's Earth, then renderOverlay() whole
 //   ZOOM the view's zoom (1); EARTH_BIN the Earth texture (docs/EARTH_TEXTURE.md), or - for none;
 //   SWITCHES (after EARTH_BIN) the texture's: r relief, l lights, g glint (rlg by default); 0 or 1
-//   draws that level whatever the rays' spacing.
+//   draws that level whatever the rays' spacing; x without the per-pixel detail (Style::earthDetailPx
+//   0), dPX with it at PX (d2.5); MINUTES later than 16:04:30 UTC (0: over Glasgow at dusk; 80: the Gulf of Mexico at noon).
 // The pages, the list and the memories are one object, g_psram, the range the plugin models; the
 // texture another, g_tex, which it models apart (a PSRAM copy or the mapped flash: report.py).
 #include <cstdint>
@@ -69,10 +70,13 @@ int main(int argc, char** argv) {
         st.earthGlint = strchr(argv[7], 'g') != nullptr;
         if (strchr(argv[7], '0')) st.earthLevelTexels = 1e9f;
         if (strchr(argv[7], '1')) st.earthLevelTexels = 0;
+        if (strchr(argv[7], 'x')) st.earthDetailPx = 0;
+        if (const char* d = strchr(argv[7], 'd')) st.earthDetailPx = (float)atof(d + 1);
     }
+    const double minutes = argc > 8 ? atof(argv[8]) : 0;
     uint32_t h = 0;
     for (int fr = 0; fr <= N; ++fr) {
-        buildScene(*sat, astro::Observer{55.8642, -4.2518, 40}, jd0 + fr * 4.0 / 86400.0, sc);
+        buildScene(*sat, astro::Observer{55.8642, -4.2518, 40}, jd0 + minutes / 1440.0 + fr * 4.0 / 86400.0, sc);
         const int p = fr % 3;
         Frame f{g_psram.page[p], 720, 1280, 720, false, 1};
         if (fr == N) prof_on();
@@ -100,7 +104,7 @@ int main(int argc, char** argv) {
         h = 2166136261u;
         for (uint16_t px : g_psram.page[p]) h = (h ^ px) * 16777619u;
     }
-    printf("%s frame %d pie %d %s zoom %.1f %s: hash %08x\n", chase ? "chase" : "sat", N, (int)kernels::usePie,
-           paged ? "paged" : "classic", zoom, earth ? "textured" : "flat", h);
+    printf("%s frame %d pie %d %s zoom %.1f %s +%.0f min: hash %08x\n", chase ? "chase" : "sat", N, (int)kernels::usePie,
+           paged ? "paged" : "classic", zoom, earth ? "textured" : "flat", minutes, h);
     return 0;
 }

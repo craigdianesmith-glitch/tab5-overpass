@@ -42,7 +42,22 @@ struct TexParams {
     float lightGain = 0.9f;
     Steps glintColour;               // the glint's colour, 0..1
     float glintMin = 0.6f;           // the reflected ray's cosine to the Sun below which no glint
+    // The limb with the texture (EARTH_TEXTURE.md 6.1): the atmosphere's haze w = haze edge^12 and
+    // the darkening (1 - limbDark edge^4) (1 - w), edge the sin^2 of the view's angle to the
+    // ground: the haze only near the rim, the disc's middle clear. (The flat colours keep their
+    // edge^3 / 2 and 0.3 edge^2.)
+    float haze = 0.5f, limbDark = 0.25f;
 };
+
+// What a textured ray leaves for the texture's per-pixel detail (detailBlocks): its place on the
+// face it hit (32nds of a texel, as the fetch's iu and iv), its bilinear green (32nds of a step),
+// the texture colour's share in its colour (32nds: 64 the colour as fetched, 2 br) and the face,
+// 4 f (kNoFace: off the Earth, all else 0).
+struct TexRay {
+    uint16_t iu, iv, g;
+    uint8_t m, face;
+};
+constexpr uint8_t kNoFace = 0xFF;
 
 // Level `level` (0 or 1) of earth.bin (the whole file, header first) into tp's place fields (level,
 // faceBytes, rowBytes, n, the warp, relief); the look's fields are left as they are. False for a
@@ -76,7 +91,45 @@ struct ShadeParams {
 // exactly; the host's results are the same bits too. With p.tex.level set, the surface is the
 // Earth texture's (its bilinear colour, relief lit by the Sun, lights at night, the Sun's glint);
 // without, the flat colours by the land mask, as before the texture.
-void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b);
+// rays: with the texture, each ray's TexRay too (null: not wanted; ignored without the texture).
+void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b,
+               TexRay* rays = nullptr);
+
+// --- The texture's per-pixel detail (EARTH_TEXTURE.md 6.2) ---------------------------------------
+// Rays every 4 pixels see a texel smaller than that only now and then: towards the limb and the
+// horizon the texture came out blurred and blocky. Where a 4 x 4 block's texels are small on the
+// screen, detailBlocks() draws its pixels again: the block's blend (expandRow565's, the same
+// values) plus the texture's detail - its green, bilinear at each pixel's own place, less the
+// rays' green blended - times the share the rays' colour gives the texture, added to green and
+// half of it to red and blue (the same amount of light in each), each channel clamped. The
+// lighting stays the rays' (it changes slowly); only the texture's lightness is per pixel.
+//
+// A block (globe.cpp sets them up from the rays' TexRay): the place on the face (iu, iv, 32nds of
+// a texel) and the rays' green (y, 1/2^15 of a step) at pixel (k, r) are a + k ak + r ar + k r akr,
+// m the texture's share (TexRay::m's).
+struct DetailBlock {
+    const uint8_t* face;   // the face's first stored texel
+    uint16_t* px;          // the block's first pixel (block row's row 0)
+    int32_t col;           // its left column in DetailArgs::cols
+    int32_t m;             // 0..255
+    int32_t iu, iuK, iuR, iuKR;
+    int32_t iv, ivK, ivR, ivKR;
+    int32_t y, yK, yR, yKR;
+};
+struct DetailArgs {
+    const DetailBlock* blocks;
+    int32_t n;
+    // The blend's columns (steps * 2^14, lerpColumns'): channel c (r, g, b) of pixel row r at
+    // cols + c * chanStride + r * rowStride.
+    const int32_t* cols;
+    int32_t chanStride, rowStride;
+    int32_t rowBytes;      // the texture's rows
+    int32_t stride;        // the frame's, pixels
+    int32_t r0, rows;      // the block row's pixel rows drawn: r0 .. r0 + rows - 1 (of 0..3)
+    int32_t swap;          // the frame keeps pixels high byte first
+    int32_t th[4][4];      // the dither, as expandRow565's th, by row and x & 3
+};
+void detailBlocks(const DetailArgs& a);
 
 // out[i] = (top[i] << 8) + (bot[i] - top[i]) * fy, i in [0, n); fy 0..256. Grid colours
 // (6 bits of fraction) to 14 bits of fraction.
@@ -99,7 +152,10 @@ void fill565(uint16_t* dst, int n, uint16_t v);
 // alignment). For frames up to kMaxWidth4 pixels wide. The assembly works the columns of all
 // four rows out together (row r + 1's is row r's plus 64 (bot - top), the same whole numbers)
 // and blends across the blocks from them, so there is one call a block row, not six a pixel row.
+// Afterwards (C or assembly) the work holds the rows' columns: channel c (r, g, b) of row r, from
+// column bxa, at rows4Cols(work) + (4 c + r) kWorkCols4.
 constexpr int kWorkCols4 = 192, kWork4 = 3 * 4 * kWorkCols4 + 4 + 4 * 28, kMaxWidth4 = 736;
+inline int32_t* rows4Cols(int32_t* work) { return reinterpret_cast<int32_t*>(((uintptr_t)work + 15) & ~(uintptr_t)15); }
 void blockRow4(const int16_t* top, const int16_t* bot, int chan, int bxa, int bxb, int width, int rows,
                const int32_t th[4][8], bool swap, uint16_t* out, int stride, int32_t* work);
 
@@ -123,12 +179,15 @@ struct LineSpan {
 };
 void lineSpan(const LineSpan& l);
 
-// The C versions of the six above, always: on the P4 with -DGLOBE_PIE the six above are
+// The C versions of the seven above, always: on the P4 with -DGLOBE_PIE the seven above are
 // assembly - lerpColumns, expandRow565, fill565 and blockRow4 in PIE (globe_kernels_pie.S)
 // wherever the alignment allows, shadeSpan (flat or textured) and lineSpan in scalar floating
-// point (globe_kernels_fpu.S) - and these are the reference it is checked against
-// (tools/globe_pie_check); elsewhere the six above are these.
-void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b);
+// point (globe_kernels_fpu.S), detailBlocks in scalar integer (globe_kernels_detail.S) - and these
+// are the reference it is checked against (tools/globe_pie_check); elsewhere the seven above are
+// these.
+void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b,
+                TexRay* rays = nullptr);
+void detailBlocksC(const DetailArgs& a);
 void lerpColumnsC(const int16_t* top, const int16_t* bot, int fy, int n, int32_t* out);
 void expandRow565C(const int32_t* r, const int32_t* g, const int32_t* b, int S, int bxa, int bxb, int width,
                    const int32_t th[8], bool swap, uint16_t* row);
@@ -137,7 +196,7 @@ void lineSpanC(const LineSpan& l);
 void blockRow4C(const int16_t* top, const int16_t* bot, int chan, int bxa, int bxb, int width, int rows,
                 const int32_t th[4][8], bool swap, uint16_t* out, int stride, int32_t* work);
 
-// With -DGLOBE_PIE: false sends all six to the C (a switch for checking the device's output;
+// With -DGLOBE_PIE: false sends all seven to the C (a switch for checking the device's output;
 // on by default). Without GLOBE_PIE it changes nothing.
 extern bool usePie;
 

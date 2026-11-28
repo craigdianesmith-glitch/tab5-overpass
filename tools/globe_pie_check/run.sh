@@ -1,5 +1,5 @@
 #!/bin/bash
-# The globe's assembly (lib/globe/src/globe_kernels_pie.S and globe_kernels_fpu.S) against its C
+# The globe's assembly (lib/globe/src/globe_kernels_pie.S, _fpu.S and _detail.S) against its C
 # twins, bit for bit, on the PC: check.cpp and lib/globe built for the P4 (the ESP toolchain,
 # -O2 -fno-math-errno -DGLOBE_PIE as [env:tab5] has them, the P4 v1.x's PIE as the firmware has
 # it) and run under qemu-riscv32 with the PIE in it. The shading's floating point needs no
@@ -30,7 +30,7 @@ ARCH=(-march=rv32imafc_zicsr_zifencei_xesppie -mabi=ilp32f)   # as the Tab5's (e
 INC=(-I"$REPO/lib/globe/src" -I"$REPO/lib/astro/src" -I"$REPO/lib/sgp4/src")
 "$TC/riscv32-esp-elf-gcc" "${ARCH[@]}" -O2 -c "$HERE/linux_shim.c" -o "$OUT/linux_shim.o"
 "$TC/riscv32-esp-elf-g++" "${ARCH[@]}" -std=gnu++17 -O2 -fno-math-errno -fno-threadsafe-statics -DGLOBE_PIE \
-    "${INC[@]}" "$HERE/check.cpp" "$REPO"/lib/globe/src/*.cpp "$REPO/lib/globe/src/globe_kernels_pie.S" "$REPO/lib/globe/src/globe_kernels_fpu.S" \
+    "${INC[@]}" "$HERE/check.cpp" "$REPO"/lib/globe/src/*.cpp "$REPO"/lib/globe/src/*.S \
     "$REPO"/lib/astro/src/*.cpp "$REPO"/lib/sgp4/src/*.cpp "$OUT/linux_shim.o" -o "$OUT/check.elf" \
     2> "$OUT/build.log" || { grep -v "not implemented and will always fail\|in function" "$OUT/build.log"; exit 1; }
 echo "built $OUT/check.elf"
@@ -73,6 +73,8 @@ for readings in "" "sat,add-wrap,usub-wrap,vsrd-logical,st-old"; do
     "$QEMU" "$OUT/check.elf" shade 0x2545f491 20000
     "$QEMU" "$OUT/check.elf" shadetex 1 20000
     "$QEMU" "$OUT/check.elf" shadetex 0x2545f491 20000 ${EARTH:+"$EARTH"}
+    "$QEMU" "$OUT/check.elf" detail 1 20000
+    "$QEMU" "$OUT/check.elf" detail 0x2545f491 20000 ${EARTH:+"$EARTH"}
     "$QEMU" "$OUT/check.elf" kat
     "$QEMU" "$OUT/check.elf" frames ${EARTH:+"$EARTH"}
 done

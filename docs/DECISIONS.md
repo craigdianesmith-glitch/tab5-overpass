@@ -666,6 +666,74 @@ tools/preview_clouds.py). Nothing on the device yet.
   ~2 degrees past the ground's terminator and take a sunset tint; a stronger tint went brown.
 - **Offline:** the last map from a flash partition with its age; faded past 6 hours, off past 24.
 
+## 28 Nov 2026: the Earth's second look - richer colours, the haze at the rim, the texture per pixel
+
+The Tab5 showed the first look grey-blue, hazy over the whole disc and soft (the ocean (59, 103,
+144) on the screen where the texture holds (30, 72, 112)). Three changes, approved together:
+- **Kept: the colours regraded** (tools/gen_earth.py; earth.bin's format and version unchanged, the
+  relief and lights bytes the same, every colour new: it has to be written to the Tab5's `earth`
+  partition again). Land: saturation 1.3 about the luminance (was 0.92), the luminance to 0.2 (1.12
+  Y / 0.2)^1.1, eased above 0.45 towards 0.78 and each channel above 0.6 towards 0.86 (sRGB 228 and
+  238: snow, ice and salt never clip; deserts keep their colour). Ocean: (30, 104, 150) at 0 m,
+  (18, 70, 128) at 1,000 m, (10, 44, 100) at 5,000 m (was 44, 101, 138 / 36, 85, 127 / 26, 64,
+  104), ETOPO's depth as before. Texture's land median luminance the same (67), its saturation
+  0.44 -> 0.71; the sea's 0.73 -> 0.87.
+- **Kept: the texels sharpened** (an unsharp mask of 0.8, 3 x 3 binomial, each level on its own
+  grid, the ring past the border feeding it): bilinear magnification ten times over in the view
+  from outside softens every edge; data only, no cost on the Tab5. 0.5 and 1.0 compared: 1.0
+  crisper but haloes round snow; 0.03% of land texels reach 255 in a channel (edges of snow).
+- **Kept: a hashed dither** for the RGB565 rounding in place of the 4 x 4 ordered one: magnified,
+  the ordered pattern was a regular mesh across the ocean (visible in the Tab5's screenshots);
+  the hash reads as a faint mottle. No dither banded the slow ocean gradients.
+- **Kept: the haze at the rim** (the textured kernel only; the flat look is bit for bit as
+  before: the 120 golden frames hash the same on the PC, the P4's C and its assembly). The haze
+  edge^12 / 2 and the darkening (1 - 0.25 edge^4) where the flat colours have edge^3 / 2 and
+  (1 - 0.3 edge^2): the disc's middle clear, the rim bright as before. edge^3, ^8 and ^16 (with
+  0.3, 0.15 and 0.2 darkening) compared on the ISS's view and from outside: ^8 still veiled the
+  outer third, ^16 left the view from outside clear to the horizon (unlike the real one).
+  TexParams::haze and limbDark. +2 multiplies a ray.
+- **Kept: the texture's lightness per pixel** (EARTH_TEXTURE.md 6.2; kernels::detailBlocks, C and
+  scalar RV32 assembly bit for bit, globe_kernels_detail.S). Where a block's texels are smaller
+  than Style::earthDetailPx (2) pixels, its pixels are drawn again: the blend plus (the texture's
+  green bilinear at the pixel - the rays' green blended) times the rays' share of the texture,
+  into green and half into red and blue. The rays hand it each its place, green, face and share
+  (TexRay, written by the shading kernel). Prototyped first on the PC against every-pixel shading
+  (mean error over the pixels that differ, 4 scenes): per-pixel colour bilinear 1.9-3.5, the
+  same in luminance only 2.5-3.9 (looks the same: kept, a quarter of the work), green as the
+  luminance the same again, against 3.2-5.5 without; nearest texels and linear along one axis
+  (2.6-4.6) blocky; per 2 x 2 pixels (2.6-4.4) blocky at the rim.
+- **The cost, and why 2 pixels** (tools/globe_prof, the page frames, compute / 2 + PSRAM +
+  texture, EARTH_TEXTURE.md 7.1): before -> after, the Earth and lines, from outside / the
+  satellite's view: at dusk (the frames of all the earlier entries) 59.0 -> 63.5 and 39.0 -> 45.6
+  ms; at noon (80 minutes on, every block by day: the worst) 54.7 -> 64.0 and 37.3 -> 47.3 ms, so
+  +9.3 and +10.0 ms against the budget of about +10. At 4 pixels (every texel the rays miss) noon
+  is +18.2 and +19.2 ms (2.5: +11.3, +12.3; 3: +13.6, +14.7). The limb and TexRay are +1.3 / +0.7 ms
+  of it. At 2 pixels the rim's blockiness goes (most of what was visible); the band of 2-4 pixel
+  texels inside it stays the rays'. The scalar kernel is about 58 instructions a pixel (75 cycles
+  with a block row's set-up); a block's test about 25 instructions over every block on the Earth.
+- **Bit for bit:** tools/globe_pie_check detail (40,000 calls: random blocks on the synthetic
+  textures, plausible and wild, and the real earth.bin; any place, green and share; the columns
+  in both layouts, the renderer's values and extremes, about a third of the pixels clamped; 1-4
+  rows from any row; both byte orders), shadetex with and without TexRay (each field compared),
+  rows4 (and the columns blockRow4 leaves, which detail reads), kat (the textured hash now with
+  the TexRay: 0x03dbd799), frames (82: 14 more with the detail everywhere, at 8 px and off, in
+  pages and wide frames, synthetic and real): 0 differ under both readings of the PIE manual.
+  Mutations: 17 of the new assembly (the detail's shifts, clamp, swap, row and texel steps, the
+  TexRay's place, share, footprint, face and the mixed pair's none, the haze's power and
+  darkening): all caught. test_globe: the detail with no share is the blend exactly (pages' and
+  wide frames' columns), only its own blocks change; only the rim at 4 px in the ISS's view, the
+  day side only from far out.
+- **Memory:** EarthScratch 17.4 -> 23.7 KB (each ray's TexRay, 8 bytes, for 322 columns in two
+  rows; 16 blocks' set-up): two of them in internal RAM, as before with the PSRAM fallback.
+- **Tried and dropped:** nearest texels below 1 or 2 pixels and bilinear above (saves under 5%:
+  most blocks' texels are 1-4 pixels); a per-row set-up precomputed in C (as much C as asm saved);
+  the per-ray share's multiplies at the end of the ray (20 cycles of waiting: moved into the
+  colour's shadow, 1.37M -> 0.94M cycles).
+- **Next, not tried:** the detail's arithmetic in PIE (the scalar gathers the four texels; the
+  lerps, the detail and the pack eight pixels at a time, or the detail folded into blockRow4's
+  blend): perhaps half the cycles, which would pay for 4 pixels. On the Tab5: the look in both
+  views by day and night, the frame times by ##X/##Y, and whether 2 pixels is enough.
+
 ## 2026-11-28: Live clouds, phase B: the device's data side (lib/clouds, CloudData)
 docs/CLOUDS.md 10 has what was built and the measurements. Not yet shaded: lib/globe gets the
 map's pointer next.

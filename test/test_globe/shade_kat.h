@@ -5,7 +5,8 @@
 // shades them with the host's C and tools/globe_pie_check (check kat) with the P4's C and its
 // assembly under qemu: all three must give kExpected, the hash of the four spans' colours; and
 // with synth_earth.h's texture (seed 1) at level 0 then level 1, the look texLook() gives,
-// kExpectedTex.
+// kExpectedTex: the colours and each ray's TexRay (0x72a936dd, the colours alone, until the
+// thinner haze of 28 Nov 2026).
 #pragma once
 
 #include <cstdint>
@@ -22,7 +23,7 @@ struct Span {
 
 constexpr int kSpans = 4;
 constexpr uint32_t kExpected = 0x91282c44;
-constexpr uint32_t kExpectedTex = 0x72a936dd;
+constexpr uint32_t kExpectedTex = 0x03dbd799;
 
 // globe.cpp's look for the textured shading, every switch on.
 inline void texLook(globe::kernels::TexParams& tp) {
@@ -125,6 +126,14 @@ inline void spans(Span out[kSpans]) {
         p.footAdd = {0x1.f1f1f2p-2, 0x1.3c3c3cp+0, 0x1.757576p-1};
         u0 = -0x1.697828p-3, du = 0x1.212cecp-7, n = 41;
     }
+}
+
+// FNV-1a over the rays' TexRay (the texture's per-pixel detail), field by field.
+inline uint32_t hashRays(const globe::kernels::TexRay* x, int n, uint32_t h) {
+    for (int i = 0; i < n; ++i)
+        for (uint32_t v : {(uint32_t)x[i].iu, (uint32_t)x[i].iv, (uint32_t)x[i].g, (uint32_t)x[i].m, (uint32_t)x[i].face})
+            h = (h ^ v) * 16777619u;
+    return h;
 }
 
 // FNV-1a over the spans' r, g and b, in order.

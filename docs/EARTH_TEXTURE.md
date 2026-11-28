@@ -5,8 +5,10 @@ of the land mask. This file is the format's specification: the C and assembly fe
 written against it. Made by `tools/gen_earth.py`; looked at with `tools/preview_earth.py`;
 sources and licences in LICENSES.md ("Earth texture"); the decisions in DECISIONS.md (28 Nov
 2026). Phase A was the data and the look; phase B the device's fetch and shading in lib/globe
-(`Style::earth`; C and RV32 assembly bit for bit): sections 4.5, 6.1, 7, 8 and 9 say what the
-device does.
+(`Style::earth`; C and RV32 assembly bit for bit): sections 4.5, 6.1, 6.2, 7, 8 and 9 say what the
+device does. The second look (28 Nov 2026, after the Tab5 showed the first grey-blue, hazy and
+soft): the colours regraded and sharpened (section 5, the same format), the haze kept to the rim
+(6.1) and the texture's lightness per pixel where its texels are small on the screen (6.2).
 
 ## 1. In one table
 
@@ -43,8 +45,9 @@ device does.
   edge, sampled from the sphere there (they show what lies on the neighbouring face). The
   bilinear fetch then never leaves the face it chose and needs no clamp; across an edge the two
   faces interpolate between true samples, so seams show only as interpolation differences.
-- **Ocean colour is baked**, from the flat style's ocean blue darkened with depth (ETOPO's
-  bathymetry): the mood stays, and the sea's shelves show.
+- **Ocean colour is baked**, a deep blue darkened with depth (ETOPO's bathymetry), lighter and
+  greener over the shelves: the sea's shelves show. (The first look used the flat style's ocean
+  blue; on the Tab5 it came out grey.)
 - **Relief as a lit slope, not a height.** The texel stores the surface's slope; the device
   lights it with the real Sun in 4 flops (section 6). A height field would need the face's
   metric per ray to turn differences into slopes (the warped cube's grid is not orthogonal off
@@ -139,13 +142,22 @@ as `>=` does).
 | 16-23 | 2 | relief code |
 | 24-31 | 3 | lights code |
 
-**Colour.** Land: Blue Marble, graded in linear light (saturation 0.92, exposure 0.95, a
-shoulder `x / (1 + 0.55 x)` so that deserts and ice do not swamp the lines drawn over them).
-Water: the ocean colour by depth, (44, 101, 138) at 0 m through the flat style's oceanDay
-(36, 85, 127) at 1,000 m to (26, 64, 104) at 5,000 m and deeper. A texel's colour is the mean
-of its samples (4 x 4 a texel on level 0, 16 x 16 on level 1) in linear light, coasts mixed,
-then RGB565 with a 4 x 4 ordered dither across texels (so that smooth ocean gradients do not
-band; the bilinear fetch averages the dither out). Interpolate bilinearly.
+**Colour.** Land: Blue Marble, graded in linear light (`grade_land`, `LAND_*` and `CHAN_*` in
+gen_earth.py): saturation 1.3 about the luminance, then the luminance taken to `0.2 (1.12 Y /
+0.2)^1.1` (a little more light and contrast in the mid-tones), eased above 0.45 towards 0.78
+(sRGB 228) and each channel above 0.6 towards 0.86 (sRGB 238), so that deserts keep their colour
+and snow, ice and salt flats never clip and stay a shade under the lines drawn over them. Water:
+the ocean colour by depth, (30, 104, 150) at 0 m through (18, 70, 128) at 1,000 m to (10, 44, 100)
+at 5,000 m and deeper. (The first look, until 28 Nov 2026: saturation 0.92, exposure 0.95 and a
+shoulder `x / (1 + 0.55 x)`; the ocean (44, 101, 138), the flat style's (36, 85, 127) and (26, 64,
+104). On the Tab5 the land came out grey-green and the sea grey-blue.) A texel's colour is the mean
+of its samples (4 x 4 a texel on level 0, 16 x 16 on level 1) in linear light, coasts mixed; then
+in sRGB an unsharp mask on each level's own texel grid (`SHARPEN` 0.8, a 3 x 3 binomial blur, the
+ring past the border feeding it): bilinear magnification softens a texel's edges, so they are
+steepened beforehand. Then RGB565, rounded with a threshold hashed from the texel's level, face,
+row and column (`DITHER`: so that smooth ocean gradients do not band, and the bilinear fetch
+averages it out; the 4 x 4 ordered dither of the first look showed as a regular mesh over the
+ocean, magnified ten times in the view from outside). Interpolate bilinearly.
 
 **Water.** A sample is water where Blue Marble shows water (its flat ocean blue, dark blue lakes
 and shallows) or, where ETOPO puts the ground below sea level, a dark murky sea (river plumes,
@@ -204,6 +216,7 @@ optional glint on water (about 20 flops):
 then col = col keep + atm lit, the footprint, the clamp: unchanged
 ```
 `a`, `b` here are n's own components on the face's axes (the values the fetch divided by m).
+(With the texture the limb is thinner than this, the flat colours' formula: 6.1.)
 `relief` is sun . t: positive where the ground rises away from the Sun (that slope is darker).
 It is zero with the Sun overhead and largest near the terminator, as on the real Earth, so the
 mountains stand out at dawn and dusk. The night keeps today's two night colours by the land
@@ -234,12 +247,63 @@ these choices, each the same in the C and the assembly:
   `dsi = (As + Rs u - Fs u^2) / |d|` (the row's A, R and F dotted with the Sun once a span) and
   `sqi = 2 sqrt(D1) / |d|` (`-(d.n) |d| = sqrt(D1)`), `1 / |d|` as `|d| / |d|^2`; above 0.6 (below,
   rs^16 is under 1/128 of a step) `g = rs^16 max(sd, 0)`, then `col += gc g (1 - L) k`.
+- **The limb (thinner than the flat colours'):** with edge the sin^2 of the view's angle to the
+  ground (`1 - D1 inv`), the haze `w = haze edge^12` (TexParams::haze 0.5: the rim's as before)
+  and `keep = (1 - limbDark edge^4)(1 - w)` (limbDark 0.25); `lit = (0.78 k2 + 0.22) w` as before.
+  The flat colours' `w = edge^3 / 2` and `(1 - 0.3 edge^2)` washed over the whole disc and most of
+  the view from outside (on the Tab5 the ocean came out (59, 103, 144) where the texture holds
+  (30, 72, 112)); edge^12 keeps the haze to about the outer twentieth of the disc's radius in the
+  ISS's view and to the horizon from outside. In single precision as written: e2 = edge edge,
+  e4 = e2 e2, `w = ((e4 e4) e4) haze`, `keep = fma(-limbDark, e4, 1) (1 - w)`.
+- **TexRay** (when the caller wants it, for 6.2): each ray's place on its face (iu, iv as the
+  fetch has them), its bilinear green (the blend's G field, 32nds of a step), the face (4 f; 0xFF
+  off the Earth) and the texture colour's share in its colour, `m = clamp(((2 br k) keep)[1.07]
+  32, 0, 255)` (the [1.07] in the footprint; 32nds: m 64 is the texture as fetched, at br 1 by
+  day). The night's share and the lights' are left out: the detail is by day.
 - **Switches** (`Style`): earthRelief, earthLights, earthGlint, reliefGain, earthLevelTexels,
-  farLightsGain; their costs in section 7.
+  farLightsGain, earthDetailPx; their costs in section 7.
 - **Lines:** with the texture the coastlines fade by day to `Style::coastDayAlpha` (0.2) of their
   alpha and the graticule to `gridDayAlpha` (0.5), across the shading's own terminator band
   (smooth(sd / 2 tw + 1/2) at each piece's middle): the 1:110m outline is crude against the
   imagery's own coasts by day, and still wanted at night.
+
+### 6.2 The texture's lightness per pixel (kernels::detailBlocks; globe_kernels_detail.S)
+Rays every 4 pixels see a texel smaller than that only now and then: towards the limb in the
+satellite's view and towards the horizon from outside (where the ground is foreshortened) the
+texture came out smeared and blocky, its detail aliased between the rays. Where a texel is
+smaller than `Style::earthDetailPx` (2) pixels on the screen, the 4 x 4 block is drawn again with
+the texture's green - bilinear at each pixel's own place on the face - in place of the rays':
+
+```
+the block: its four rays on one face (TexRay::face), by day (their m summing to 16 or more),
+           wholly inside the frame, and the rays along its top or left edge spanMin = 128 /
+           earthDetailPx 32nds of a texel or more apart (iu or iv): a texel under earthDetailPx px
+place, rays' green at pixel (k, r), centres (k + 1/2, r + 1/2) / 4 of the way across:
+           bilinear in the four rays' values, as a + r ar + k (ak + r akr) (globe.cpp sets these
+           up: whole 32nds of a texel for the place, exact for the green)
+per pixel: the texel (i0, j0) = (iu >> 5, iv >> 5) and its neighbours' greens g = c & 0x7E0;
+           top = g00 32 + (g01 - g00) fu, bottom likewise, g = top 32 + (bottom - top) fv
+           (2^-15 of a step); dg = ((g - y) m) >> 7, dh = dg >> 1
+           red = V_r + dh + t, green = V_g + dg + t, blue = V_b + dh + t, each clamped to its range,
+           packed: V the block's blend as expandRow565 makes it (the same columns, steps and
+           dither t), so a block with m 0 is the blend's own pixels
+```
+
+dg is the texture's change in green times the rays' share of it (m / 32: their br, terminator,
+limb and footprint), in the blend's 2^-14 of a step; red and blue get half (a step of theirs is
+two of green's), so the detail is a change of lightness, the same in each channel. The colour (the
+hue) stays the rays', blended: a pixel's own hue changes little across a texel the rays miss, and
+the luma prototype was as close to every-pixel shading as the full colour's (tools/render_globe,
+28 Nov 2026), nearest texels or one axis bilinear were blocky. By night (m 0) there is no detail.
+Only grids of S = 4 (with S = 2 the rays are 2 pixels apart); the pages' block rows take the
+columns blockRow4 leaves in its work (kernels::rows4Cols), wider frames each pixel row's own.
+Why 2 pixels and not 4 (every texel the rays miss): the cost, section 7.1. About 2/3 of the
+blocks' visible gain (against shading every pixel, tools/render_globe) comes from the texels
+under 2 pixels: the rim's blockiness; 2-4 pixel texels further in stay the rays'.
+
+The assembly is scalar (the texels' gather has no PIE form): per pixel the place (8), the four
+texels (9), the lerps (12), the detail (6), the channels and their range (10), the pack and store
+(8) and the steps (6), about 58 instructions; a block's row about 50 more; CPI 1.03.
 
 ## 7. Cost on the P4 (modelled: tools/globe_prof; to be measured on the Tab5)
 
@@ -271,6 +335,28 @@ and blended 26, four codes and the water test 9); the slope 32; the land 21; the
 the lights about 32 where there are any; the limb, footprint and store 21. Two neighbouring rays
 fetch the same four texels only 22-32% of the time (the chase's distance, the satellite's 7 km
 rays against 20 km texels), too seldom to keep them for the next ray.
+
+### 7.1 The second look (28 Nov 2026; tools/globe_prof, the page frames, the outside view at 30 degrees)
+The regrade (section 5) is data only: the same reads. The thinner limb and each ray's TexRay
+(6.1): 0.9M one-core cycles a frame in the view from outside, 0.5M in the satellite's (+1.3 and
++0.7 ms). The per-pixel detail (6.2), by its threshold, and the model's Earth and lines on the
+Tab5 (compute / 2 + PSRAM + texture, the model that matched the Tab5 on 28 Nov 2026):
+
+| | from outside, dusk | satellite's view, dusk | from outside, noon | satellite's view, noon |
+|---|---|---|---|---|
+| before (HEAD 3820120, the first look) | 59.0 ms | 39.0 ms | 54.7 ms | 37.3 ms |
+| the limb and TexRay, no detail | 60.3 (+1.3) | 39.6 (+0.6) | 56.0 (+1.3) | 38.0 (+0.7) |
+| detail where texels < 2 px (the default) | 63.5 (+4.5) | 45.6 (+6.6) | 64.0 (+9.3) | 47.3 (+10.0) |
+| < 2.5 px | 64.1 (+5.1) | 47.0 (+8.0) | 66.0 (+11.3) | 49.6 (+12.3) |
+| < 3 px | | | 68.3 (+13.6) | 52.0 (+14.7) |
+| < 4 px | 66.6 (+7.6) | 51.6 (+12.6) | 72.9 (+18.2) | 56.5 (+19.2) |
+
+Dusk: the ISS over Glasgow at 16:04:30 UTC on 27 Nov 2026 (the frames of section 7), much of the
+view at night (no detail by night). Noon: 80 minutes on, over the Gulf of Mexico at local noon,
+every block by day: the worst case. In the noon frames at 2 px the detail is 5.8M (outside: 3.9M
+the pixels, 51,700 of them, 1.8M the blocks' tests and set-up) and 6.6M cycles (satellite's
+view: 70,300 pixels). The blocks' tests cost about 25 instructions each over every block on the
+Earth (up to 40,000 a frame) whatever the threshold.
 
 ## 8. Levels
 
@@ -315,6 +401,7 @@ PY=VENV/bin/python    # Python 3.10+ with numpy and Pillow (python3 -m venv VENV
 $PY -I tools/gen_earth.py --dl DL --out OUT --cache CACHE --fetch   # ~30 s after the first decode
 $PY -I tools/preview_earth.py --bin OUT/earth.bin --out PREVIEW     # 10 scenes, texture | today
 ```
+(`--sharpen A` and `--dither hash|bayer|none` override SHARPEN and DITHER, for trying them.)
 Every source is pinned by URL and SHA-256 in gen_earth.py and checked before it is read;
 downloads go in their own directories and are never committed. The output is deterministic
 (the same payload SHA-256, stored at byte 96 of the header, for the same inputs).

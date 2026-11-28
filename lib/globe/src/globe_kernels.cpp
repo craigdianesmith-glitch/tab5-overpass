@@ -231,6 +231,7 @@ struct ShadeTexK {
     float qs, gain, glintMin, gFs;  // 115: 1 / (255 * 32), the lights' gain, the glint's threshold, F.sun
     float gc[3];                    // 119: the glint's colour times full scale
     float gAs, gRs;                 // 122: A.sun, R.sun (d.sun = A.sun + R.sun u - F.sun u^2)
+    float haze, limbDark, m32, c255;  // 124: the limb (TexParams'); TexRay::m's scale and top
 };
 static_assert(sizeof(void*) != 4 ||
                   (offsetof(ShadeTexK, face) == 87 * 4 && offsetof(ShadeTexK, rowBytes) == 93 * 4 &&
@@ -238,8 +239,11 @@ static_assert(sizeof(void*) != 4 ||
                    offsetof(ShadeTexK, gs) == 99 * 4 && offsetof(ShadeTexK, dN32) == 103 * 4 &&
                    offsetof(ShadeTexK, lc) == 109 * 4 && offsetof(ShadeTexK, qs) == 115 * 4 &&
                    offsetof(ShadeTexK, gc) == 119 * 4 && offsetof(ShadeTexK, gAs) == 122 * 4 &&
-                   sizeof(ShadeTexK) == 124 * 4),
+                   offsetof(ShadeTexK, haze) == 124 * 4 && sizeof(ShadeTexK) == 128 * 4),
               "ShadeTexK as globe_kernels_fpu.S reads it");
+static_assert(sizeof(TexRay) == 8 && offsetof(TexRay, iv) == 2 && offsetof(TexRay, g) == 4 && offsetof(TexRay, m) == 6 &&
+                  offsetof(TexRay, face) == 7,
+              "TexRay as globe_kernels_fpu.S writes it");
 
 namespace {
 void makeTexK(const ShadeParams& p, float u0, float du, ShadeTexK& T) {
@@ -268,15 +272,18 @@ void makeTexK(const ShadeParams& p, float u0, float du, ShadeTexK& T) {
     T.gAs = fma_(p.A.z, p.sun.z, fma_(p.A.y, p.sun.y, p.A.x * p.sun.x));
     T.gRs = fma_(p.right2.z, p.sun.z, fma_(p.right2.y, p.sun.y, p.right2.x * p.sun.x));
     T.gFs = fma_(p.fwd.z, p.sun.z, fma_(p.fwd.y, p.sun.y, p.fwd.x * p.sun.x));
+    T.haze = x.haze, T.limbDark = x.limbDark, T.m32 = 32.0f, T.c255 = 255.0f;
 }
 
 inline uint32_t rd16(const uint8_t* q) { return (uint32_t)q[0] | ((uint32_t)q[1] << 8); }
 // An RGB565 colour spread for a blend of all three channels at once: G at bit 21, R at 11, B at 0.
 inline uint32_t spread565(uint32_t c) { return (c | (c << 16)) & 0x07E0F81Fu; }
 
-// The C: shadeK with the texture's surface (EARTH_TEXTURE.md 6). The geometry, the terminator, the
-// limb and the glow are shadeK's, operation for operation.
-void shadeTexK(const ShadeTexK& T, float fi0, int n, int16_t* outR, int16_t* outG, int16_t* outB) {
+// The C: shadeK with the texture's surface (EARTH_TEXTURE.md 6). The geometry, the terminator and the
+// glow are shadeK's, operation for operation; the limb thinner (TexParams::haze). rays: each ray's
+// TexRay too, when not null.
+void shadeTexK(const ShadeTexK& T, float fi0, int n, int16_t* outR, int16_t* outG, int16_t* outB,
+               TexRay* rays) {
     const ShadeK& K = T.k;
     float fi = fi0;
     for (int i = 0; i < n; ++i, fi += 1.0f) {
@@ -297,10 +304,11 @@ void shadeTexK(const ShadeTexK& T, float fi0, int n, int16_t* outR, int16_t* out
             const float k = smooth(sd, K.invTw, K.twO, K);  // night 0 .. day 1
             const float sdp = std::fmax(sd, 0.0f);
             const float bright = fma_(K.c02, sdp, K.c08);
+            // The limb: the haze edge^12 (only near the rim), the darkening edge^4.
             const float edge = fma_(-D1, inv, K.one);
-            const float e2 = edge * edge, w = (e2 * edge) * K.half;
+            const float e2 = edge * edge, e4 = e2 * e2, w = ((e4 * e4) * e4) * T.haze;
             const float lit = fma_(K.c078, smooth(sd, K.s2, K.o2, K), K.c022) * w;
-            const float keep = fma_(-K.c03, e2, K.one) * (K.one - w);
+            const float keep = fma_(-T.limbDark, e4, K.one) * (K.one - w);
             const bool foot = fma_(P.z, K.sat[2], fma_(P.y, K.sat[1], P.x * K.sat[0])) > K.cosFoot;
             // The Sun's glint: the ray mirrored in the surface, its cosine to the Sun
             // (d.sun + 2 sqrt(D1) sd) / |d| (-(d.n) |d| = sqrt(D1)), to the 16th, by the Sun's height.
@@ -384,7 +392,18 @@ void shadeTexK(const ShadeTexK& T, float fi0, int n, int16_t* outR, int16_t* out
                 if (foot) v = fma_(v, K.c107, K.foot[c]);
                 col[c] = v;
             }
+            if (rays) {
+                // For the per-pixel detail: the texture colour's share in the day colour, through the
+                // limb and the footprint (a 32nd of a step of texture to a 64th of output: 2 br).
+                float mf = (br2 * k) * keep;
+                if (foot) mf = mf * K.c107;
+                mf = mf * T.m32;
+                TexRay& q = rays[i];
+                q.iu = (uint16_t)iu, q.iv = (uint16_t)iv, q.g = (uint16_t)(s >> 21);
+                q.m = (uint8_t)(int)std::fmin(std::fmax(mf, 0.0f), T.c255), q.face = (uint8_t)(4 * f);
+            }
         } else {
+            if (rays) rays[i] = TexRay{0, 0, 0, 0, kNoFace};
             col[0] = K.space[0], col[1] = K.space[1], col[2] = K.space[2];
             if (e < 0) {
                 const float gl0 = fma_(D1 * inv, K.invGlow, K.one);
@@ -446,11 +465,11 @@ bool texLevel(const uint8_t* file, int level, TexParams& tp, float* texel0, int*
     return true;
 }
 
-void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b) {
+void shadeSpanC(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b, TexRay* rays) {
     if (p.tex.level) {
         ShadeTexK T;
         makeTexK(p, u0, du, T);
-        shadeTexK(T, 0.0f, n, r, g, b);
+        shadeTexK(T, 0.0f, n, r, g, b, rays);
         return;
     }
     ShadeK K;
@@ -473,6 +492,48 @@ void lineSpanC(const LineSpan& l) {
             if ((unsigned)x >= (unsigned)l.w || y < l.ylo || y >= l.yhi) continue;
             uint16_t& p = l.px[(size_t)y * l.stride + x];
             p = a >= 32 ? enc(l.colour) : enc(blend565(enc(p), l.colour, a));
+        }
+    }
+}
+
+// The texture's per-pixel detail (globe_kernels.h): for each block and each of its rows drawn, the
+// blend as expandRow565C makes it, plus the texture's green at the pixel (bilinear from the four
+// texels round it: rows of the face, 5 bits of fraction) less the rays' (y), times m, into green
+// and half into red and blue, each channel clamped to its range.
+void detailBlocksC(const DetailArgs& a) {
+    constexpr int32_t kTopRB = (32 << 14) - 1, kTopG = (64 << 14) - 1;
+    for (int bi = 0; bi < a.n; ++bi) {
+        const DetailBlock& d = a.blocks[bi];
+        for (int r = a.r0; r < a.r0 + a.rows; ++r) {
+            const int32_t* c = a.cols + (size_t)r * a.rowStride + d.col;
+            int32_t V[3], st[3];
+            for (int ch = 0; ch < 3; ++ch) {
+                const int32_t c0 = c[(size_t)ch * a.chanStride], c1 = c[(size_t)ch * a.chanStride + 1];
+                st[ch] = (c1 - c0) >> 2;
+                V[ch] = c0 + (st[ch] >> 1);  // the pixel's centre, as expandRow565C
+            }
+            int32_t iu = d.iu + r * d.iuR, iuK = d.iuK + r * d.iuKR;
+            int32_t iv = d.iv + r * d.ivR, ivK = d.ivK + r * d.ivKR;
+            int32_t y = d.y + r * d.yR, yK = d.yK + r * d.yKR;
+            uint16_t* o = d.px + (size_t)r * a.stride;
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t* t0 = d.face + (iv >> 5) * a.rowBytes + 4 * (iu >> 5);
+                const uint8_t* t1 = t0 + a.rowBytes;
+                const int32_t fu = iu & 31, fv = iv & 31;
+                const int32_t g00 = (int32_t)(rd16(t0) & 0x7E0u), g01 = (int32_t)(rd16(t0 + 4) & 0x7E0u);
+                const int32_t g10 = (int32_t)(rd16(t1) & 0x7E0u), g11 = (int32_t)(rd16(t1 + 4) & 0x7E0u);
+                const int32_t top = (g00 << 5) + (g01 - g00) * fu, bot = (g10 << 5) + (g11 - g10) * fu;
+                const int32_t g = (top << 5) + (bot - top) * fv;  // green, 2^-15 of a step
+                const int32_t dg = ((g - y) * d.m) >> 7, dh = dg >> 1;
+                const int32_t t = a.th[r][k];
+                const int32_t vr = std::min<int32_t>(kTopRB, std::max<int32_t>(0, V[0] + dh + t));
+                const int32_t vg = std::min<int32_t>(kTopG, std::max<int32_t>(0, V[1] + dg + t));
+                const int32_t vb = std::min<int32_t>(kTopRB, std::max<int32_t>(0, V[2] + dh + t));
+                const uint32_t v = ((uint32_t)(vr >> 3) & 0xF800u) | ((uint32_t)(vg >> 9) & 0x07E0u) | (uint32_t)(vb >> 14);
+                o[k] = a.swap ? (uint16_t)((v >> 8) | ((v & 0xff) << 8)) : (uint16_t)v;
+                iu += iuK, iv += ivK, y += yK;
+                for (int ch = 0; ch < 3; ++ch) V[ch] += st[ch];
+            }
         }
     }
 }
@@ -523,18 +584,19 @@ void expandRow565C(const int32_t* r, const int32_t* g, const int32_t* b, int S, 
         swap ? expand<4, true>(r, g, b, bxa, bxb, width, th, row) : expand<4, false>(r, g, b, bxa, bxb, width, th, row);
 }
 
-// lerpColumnsC then expandRow565C, row by row. The columns of row r are kept from work[0] as
-// column bxa, and the blocks counted from bxa: with S = 4 the dither of a pixel depends on its
-// x only through x & 3, which a whole number of blocks leaves as it is.
+// lerpColumnsC then expandRow565C, row by row. The columns of row r are kept as the assembly keeps
+// them (rows4Cols), from column bxa, and the blocks counted from bxa: with S = 4 the dither of a
+// pixel depends on its x only through x & 3, which a whole number of blocks leaves as it is.
 void blockRow4C(const int16_t* top, const int16_t* bot, int chan, int bxa, int bxb, int width, int rows,
                 const int32_t th[4][8], bool swap, uint16_t* out, int stride, int32_t* work) {
     const int n = bxb + 1 - bxa;
     if (n <= 1) return;
+    int32_t* const cols = rows4Cols(work);
     for (int r = 0; r < rows; ++r) {
         const int fy = 32 + 64 * r;
         int32_t* w[3];
         for (int c = 0; c < 3; ++c) {
-            w[c] = work + c * kWorkCols4;
+            w[c] = cols + (4 * c + r) * kWorkCols4;
             lerpColumnsC(top + c * chan + bxa, bot + c * chan + bxa, fy, n, w[c]);
         }
         expandRow565C(w[0], w[1], w[2], 4, 0, bxb - bxa, width - 4 * bxa, th[r], swap, out + (size_t)r * stride + 4 * bxa);
@@ -570,8 +632,11 @@ struct GlobeRows4K {
 void globe_rows4_pie(const GlobeRows4K* k);
 // globe_kernels_fpu.S
 void globe_shade_fpu(const globe::kernels::ShadeK* K, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0);
-void globe_shade_tex_fpu(const globe::kernels::ShadeTexK* T, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0);
+void globe_shade_tex_fpu(const globe::kernels::ShadeTexK* T, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0,
+                         globe::kernels::TexRay* rays);
 void globe_line_fpu(const globe::kernels::LineSpan* l);
+// globe_kernels_detail.S
+void globe_detail_asm(const globe::kernels::DetailArgs* a);
 }
 namespace globe {
 namespace kernels {
@@ -579,21 +644,23 @@ namespace kernels {
 // The assembly shades rays two at a time; an odd span's last ray is shaded as the second of
 // the pair before it (or, alone, the first of a pair) into a scratch pair. Every ray's
 // colour depends on its own index only, so this is the C's span exactly.
-void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b) {
+void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b, TexRay* rays) {
     if (n <= 0) return;
     if (p.tex.level) {
         ShadeTexK T;
         makeTexK(p, u0, du, T);
         if (!usePie) {
-            shadeTexK(T, 0.0f, n, r, g, b);
+            shadeTexK(T, 0.0f, n, r, g, b, rays);
             return;
         }
-        if (n >= 2) globe_shade_tex_fpu(&T, n >> 1, r, g, b, 0.0f);
+        if (n >= 2) globe_shade_tex_fpu(&T, n >> 1, r, g, b, 0.0f, rays);
         if (n & 1) {
             int16_t tr[2], tg[2], tb[2];
+            TexRay tx[2];
             const int j = n >= 2 ? 1 : 0;
-            globe_shade_tex_fpu(&T, 1, tr, tg, tb, (float)(n - 1 - j));
+            globe_shade_tex_fpu(&T, 1, tr, tg, tb, (float)(n - 1 - j), rays ? tx : nullptr);
             r[n - 1] = tr[j], g[n - 1] = tg[j], b[n - 1] = tb[j];
+            if (rays) rays[n - 1] = tx[j];
         }
         return;
     }
@@ -624,6 +691,21 @@ void lineSpan(const LineSpan& l) {
         globe_line_fpu(&l);
     else
         lineSpanC(l);
+}
+
+static_assert(sizeof(void*) != 4 || (offsetof(DetailBlock, m) == 12 && offsetof(DetailBlock, iu) == 16 &&
+                                     offsetof(DetailBlock, iv) == 32 && offsetof(DetailBlock, y) == 48 &&
+                                     sizeof(DetailBlock) == 64 && offsetof(DetailArgs, cols) == 8 &&
+                                     offsetof(DetailArgs, rowBytes) == 20 && offsetof(DetailArgs, r0) == 28 &&
+                                     offsetof(DetailArgs, swap) == 36 && offsetof(DetailArgs, th) == 40),
+              "DetailBlock and DetailArgs as globe_kernels_detail.S reads them");
+
+void detailBlocks(const DetailArgs& a) {
+    if (a.n <= 0 || a.rows <= 0) return;
+    if (usePie)
+        globe_detail_asm(&a);
+    else
+        detailBlocksC(a);
 }
 
 // Sixteen-byte stores from the first aligned pixel; the C either side.
@@ -663,7 +745,7 @@ void blockRow4(const int16_t* top, const int16_t* bot, int chan, int bxa, int bx
         blockRow4C(top, bot, chan, bxa, bxb, width, rows, th, swap, out, stride, work);
         return;
     }
-    int32_t* w = reinterpret_cast<int32_t*>(((uintptr_t)work + 15) & ~(uintptr_t)15);
+    int32_t* w = rows4Cols(work);
     // Each row's dither and the masks, as globe_kernels_pie.S lays them out (QUAD4's tab).
     int32_t* tab = w + 3 * 4 * kWorkCols4;
     for (int r = 0; r < rows; ++r) {
@@ -744,9 +826,10 @@ void expandRow565(const int32_t* r, const int32_t* g, const int32_t* b, int S, i
     expandRow565C(r, g, b, S, bxa, bxb, width, th, swap, row);
 }
 #else
-void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b) {
-    shadeSpanC(p, u0, du, n, r, g, b);
+void shadeSpan(const ShadeParams& p, float u0, float du, int n, int16_t* r, int16_t* g, int16_t* b, TexRay* rays) {
+    shadeSpanC(p, u0, du, n, r, g, b, rays);
 }
+void detailBlocks(const DetailArgs& a) { detailBlocksC(a); }
 void fill565(uint16_t* p, int n, uint16_t v) { fill565C(p, n, v); }
 void lineSpan(const LineSpan& l) { lineSpanC(l); }
 void blockRow4(const int16_t* top, const int16_t* bot, int chan, int bxa, int bxb, int width, int rows,

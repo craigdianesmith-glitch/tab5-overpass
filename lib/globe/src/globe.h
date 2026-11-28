@@ -137,6 +137,12 @@ struct Style {
     // (the 1:110m lines are crude over the imagery), across the terminator as the day colours come
     // in; at night they stay. 1: no fade.
     float coastDayAlpha = 0.2f, gridDayAlpha = 0.5f;
+    // The texture's lightness per pixel (docs/EARTH_TEXTURE.md 6.2) in the 4 x 4 blocks whose texels
+    // are smaller than this many pixels on the screen (towards the limb and the horizon, where
+    // rays 4 pixels apart miss them); the lighting stays per ray. 0: none (the colour per ray only,
+    // as before 28 Nov 2026). Grids of S = 2 have none. 2: about +10 ms a daytime frame on the Tab5
+    // by the model (4, every texel the rays miss: about +19 ms; DECISIONS.md, 28 Nov 2026).
+    float earthDetailPx = 2.0f;
 };
 
 // --- The camera ------------------------------------------------------------------------
@@ -233,9 +239,12 @@ void render(const Scene& s, const View& v, const Frame& f, RenderInfo* info = nu
 struct EarthScratch {
     static constexpr int kCols = 1280 / 2 + 2;  // frames up to 1280 wide use the grid
     static constexpr int kWork4 = 2420;         // kernels::kWork4
+    static constexpr int kTexCols = 1280 / 4 + 2;  // the rays' places on the texture, with S = 4
+    static constexpr int kDetailChunk = 16;     // the texture's per-pixel blocks set up at a time
     struct Row {
         int16_t r[kCols], g[kCols], b[kCols];
         int lo, hi;
+        uint16_t tex[4 * kTexCols];  // kernels::TexRay of each ray (S = 4, the texture's detail on)
     } rows[2];
     union {
         struct {
@@ -243,8 +252,9 @@ struct EarthScratch {
         };
         int32_t work4[kWork4];  // or a whole block row's (kernels::blockRow4)
     };
+    int64_t detail[9 * kDetailChunk];  // kernels::DetailBlock x kDetailChunk
 };
-// scratch: 17.4 KB of working rows, one per band drawn at once (null: a shared one, so one
+// scratch: 23.7 KB of working rows, one per band drawn at once (null: a shared one, so one
 // call at a time).
 uint32_t renderEarth(const Scene& s, const View& v, const Frame& f, int rowBegin, int rowEnd,
                      const Style* style = nullptr, EarthScratch* scratch = nullptr);

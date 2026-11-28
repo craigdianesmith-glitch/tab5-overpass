@@ -70,10 +70,27 @@ RELIEF_A, RELIEF_P = 5.67, 0.75   # shown slope = A * true^P (EARTH_TEXTURE.md 5
 RING_MAG0, RING_MAG1 = 0.012, 1.6
 RING_DIRS = (6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 24, 26, 26, 28)  # 254 codes
 
-# The ocean's day colour by depth (sRGB), around the flat style's oceanDay 0x24557f.
-OCEAN_SHELF = (44, 101, 138)    # 0 m
-OCEAN_MID = (36, 85, 127)       # ~1000 m: the flat style's ocean
-OCEAN_DEEP = (26, 64, 104)      # 5000 m and deeper
+# The ocean's day colour by depth (sRGB): a deep blue, lighter and greener over the shelves.
+# (Until 28 Nov 2026 (44, 101, 138), (36, 85, 127) - the flat style's oceanDay - and (26, 64, 104):
+# grey-blue on the Tab5.)
+OCEAN_SHELF = (30, 104, 150)    # 0 m
+OCEAN_MID = (18, 70, 128)       # ~1000 m
+OCEAN_DEEP = (10, 44, 100)      # 5000 m and deeper
+
+# The land's grade (grade_land): saturation about the luminance, exposure and contrast about a
+# pivot, in linear light; then highlights eased below white (KNEE, TOP), the luminance first and
+# then each channel, so that snow, ice and salt flats never clip.
+LAND_SAT, LAND_EXPOSURE, LAND_CONTRAST, LAND_PIVOT = 1.3, 1.12, 1.1, 0.2
+LAND_KNEE, LAND_TOP = 0.45, 0.78                 # luminance (linear): 0.78 is sRGB 228
+CHAN_KNEE, CHAN_TOP = 0.6, 0.86                  # each channel: 0.86 is sRGB 238
+
+# The colour's sharpening on each level's own texel grid (an unsharp mask, 3 x 3 binomial, in
+# sRGB): bilinear magnification on the device softens a texel's edges, so they are steepened
+# beforehand (0: none). And the dither of the RGB565 rounding: a hash of the texel's place
+# (the 4 x 4 Bayer pattern of before showed as a regular mesh over the ocean, magnified ten
+# times in the view from outside).
+SHARPEN = 0.8
+DITHER = "hash"                                  # "hash", "bayer" or "none"
 
 A_WGS = 6378.137
 F_WGS = 1.0 / 298.257223563
@@ -299,14 +316,27 @@ def texel_s(N, idx):
 
 
 # --- Colour --------------------------------------------------------------------------------------
+def luminance(lin):
+    return (0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2])[..., None]
+
+
+def knee(x, k, top):
+    """x below k as it is; above, eased towards top (slope 1 at k, never reaching top)."""
+    return np.where(x < k, x, k + (top - k) * (1.0 - np.exp(-(x - k) / (top - k))))
+
+
 def grade_land(lin):
-    """Blue Marble's linear colour to the globe's day albedo (linear): a little darker and
-    calmer, highlights rolled off so that deserts and ice do not drown the coastlines and the
-    track drawn over them."""
-    lum = (0.2126 * lin[..., 0] + 0.7152 * lin[..., 1] + 0.0722 * lin[..., 2])[..., None]
-    sat = lum + (lin - lum) * 0.92
-    x = np.maximum(sat, 0.0) * 0.95
-    return x / (1.0 + 0.55 * x)  # Reinhard-style shoulder: 1.0 -> 0.61, 0.25 -> 0.21
+    """Blue Marble's linear colour to the globe's day albedo (linear). Blue Marble is muted (on
+    the Tab5 the land came out grey-green): more saturation, a little more light and contrast in
+    the mid-tones, and the highlights eased below white, so that deserts keep their colour and
+    snow and ice stay a shade under the coastlines and the track drawn over them. (Until 28 Nov
+    2026: saturation 0.92, exposure 0.95 and x / (1 + 0.55 x).)"""
+    lum = luminance(lin)
+    x = np.maximum(lum + (lin - lum) * LAND_SAT, 0.0)
+    L = np.maximum(luminance(x), 1e-6)
+    Lc = LAND_PIVOT * (LAND_EXPOSURE * L / LAND_PIVOT) ** LAND_CONTRAST
+    x = x * (knee(Lc, LAND_KNEE, LAND_TOP) / L)
+    return knee(x, CHAN_KNEE, CHAN_TOP)
 
 
 def ocean_colour(depth_m):
@@ -321,9 +351,37 @@ def ocean_colour(depth_m):
 BAYER4 = np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]], np.float32)
 
 
-def to565(srgb, rows, cols):
-    """sRGB 0..255 floats to RGB565 with a 4 x 4 ordered dither (texel position)."""
-    th = (BAYER4[rows[:, None] % 4, cols[None, :] % 4] + 0.5) / 16.0
+def dither(face, N, rows, cols):
+    """The RGB565 rounding's thresholds (0..1) by the texel's place (DITHER)."""
+    if DITHER == "bayer":
+        return (BAYER4[rows[:, None] % 4, cols[None, :] % 4] + 0.5) / 16.0
+    if DITHER == "none":
+        return np.full((len(rows), len(cols)), 0.5)
+    # A hash of (level, face, row, column): no pattern to see when a texel is ten pixels wide.
+    h = (np.uint64(N * 8 + face) * np.uint64(0x9E3779B97F4A7C15)) & np.uint64(0xFFFFFFFF)
+    h = (h + rows.astype(np.uint64)[:, None] * np.uint64(0x85EBCA6B) +
+         cols.astype(np.uint64)[None, :] * np.uint64(0xC2B2AE35)) & np.uint64(0xFFFFFFFF)
+    for m in (0x7FEB352D, 0x846CA68B):
+        h ^= h >> np.uint64(16)
+        h = (h * np.uint64(m)) & np.uint64(0xFFFFFFFF)
+    h ^= h >> np.uint64(16)
+    return ((h >> np.uint64(8)).astype(np.float64) + 0.5) / 2.0 ** 24
+
+
+def sharpen(srgb, amount):
+    """An unsharp mask (3 x 3 binomial) of an (H, W, 3) grid; the result is one texel smaller on
+    every side (the ring round it only feeds the blur)."""
+    if amount == 0:
+        return srgb[1:-1, 1:-1]
+    k = (0.25, 0.5, 0.25)
+    h = k[0] * srgb[:, :-2] + k[1] * srgb[:, 1:-1] + k[2] * srgb[:, 2:]
+    blur = k[0] * h[:-2] + k[1] * h[1:-1] + k[2] * h[2:]
+    c = srgb[1:-1, 1:-1]
+    return np.clip(c + amount * (c - blur), 0.0, 255.0)
+
+
+def to565(srgb, th):
+    """sRGB 0..255 floats to RGB565, rounded by the thresholds th (0..1, dither())."""
     r = np.clip(np.floor(srgb[..., 0] * (31 / 255.0) + th), 0, 31).astype(np.uint32)
     g = np.clip(np.floor(srgb[..., 1] * (63 / 255.0) + th), 0, 63).astype(np.uint32)
     b = np.clip(np.floor(srgb[..., 2] * (31 / 255.0) + th), 0, 31).astype(np.uint32)
@@ -445,8 +503,8 @@ def build_face(face, N, k, bm, etopo, night, chunk=32):
     S = slice(1, -1)
     rows = np.arange(N + 2)
     water = wat[S, S] > 0.5
-    srgb = linear_to_srgb(col[S, S])
-    c565 = to565(srgb, rows, rows)
+    srgb = sharpen(linear_to_srgb(col), SHARPEN)
+    c565 = to565(srgb, dither(face, N, rows, rows))
     rcode = relief_encode(alpha, beta, water, rows, rows)
     lcode = np.clip(np.round(255.0 * np.sqrt(np.clip(lights[S, S], 0.0, 1.0))), 0, 255).astype(np.uint32)
     texels = c565 | (rcode << 16) | (lcode << 24)
@@ -532,7 +590,14 @@ def main():
     ap.add_argument("--fetch", action="store_true", help="download missing sources")
     ap.add_argument("--faces", default="0,1,2,3,4,5", help="(testing) faces to build; others left zero")
     ap.add_argument("--levels", default=None, help="(testing) level count to build")
+    ap.add_argument("--sharpen", type=float, default=None, help="(testing) SHARPEN's amount instead")
+    ap.add_argument("--dither", choices=("hash", "bayer", "none"), default=None, help="(testing) DITHER instead")
     args = ap.parse_args()
+    global SHARPEN, DITHER
+    if args.sharpen is not None:
+        SHARPEN = args.sharpen
+    if args.dither:
+        DITHER = args.dither
 
     bm, etopo, night = load_sources(args.dl, args.cache, args.fetch)
     faces = [int(f) for f in args.faces.split(",")]

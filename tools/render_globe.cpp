@@ -5,12 +5,13 @@
 //   ./render_globe OMM_CSV_FILE NORAD UNIX_TIME LAT LON ALT_M
 //       [--mode sat|chase] [--yaw D] [--pitch D] [--zoom Z] [--step 0-4] [--blend 0|1] [--land 0|1]
 //       [--size WxH] [--reps N] [--frames N --every SECONDS] [--earth EARTH_BIN] [--relief 0|1]
-//       [--lights 0|1] [--glint 0|1] [--out FILE.png]
+//       [--lights 0|1] [--glint 0|1] [--detail PX] [--out FILE.png]
 //   ./render_globe --scene NAME [the options above]     tools/preview_earth.py's scenes, for
 //       comparing its look with lib/globe's: the satellite 420 km over the scene's place, the Sun
 //       by preview_earth.py's own formula at its time; NAME list for the names
 //
 // --earth: the Earth texture (docs/EARTH_TEXTURE.md), the whole of earth.bin read into memory.
+// --detail: Style::earthDetailPx (the texture's per-pixel detail where a texel is smaller; 0 none).
 // --frames N --every S: N frames S seconds of simulated time apart (FILE_00.png ...), each
 // scene built afresh at its own time as the device does every frame (at 60x, 30 s of
 // simulated time is half a second of real time).
@@ -169,7 +170,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: %s OMM_CSV NORAD UNIX_TIME LAT LON ALT_M [--mode sat|chase] [--yaw D] [--pitch D] "
                      "[--zoom Z] [--step N] [--blend 0|1] [--land 0|1] [--size WxH] [--reps N] "
-                     "[--frames N --every S] [--earth EARTH_BIN] [--relief 0|1] [--lights 0|1] [--glint 0|1] "
+                     "[--frames N --every S] [--earth EARTH_BIN] [--relief 0|1] [--lights 0|1] [--glint 0|1] [--detail PX] "
                      "[--out FILE.png]\n       %s --scene NAME|list [options]\n",
                      argv[0], argv[0]);
         return 2;
@@ -210,6 +211,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--relief")) style.earthRelief = std::atoi(argv[i + 1]) != 0;
         else if (!std::strcmp(argv[i], "--lights")) style.earthLights = std::atoi(argv[i + 1]) != 0;
         else if (!std::strcmp(argv[i], "--glint")) style.earthGlint = std::atoi(argv[i + 1]) != 0;
+        else if (!std::strcmp(argv[i], "--detail")) style.earthDetailPx = (float)std::atof(argv[i + 1]);
         else if (!std::strcmp(argv[i], "--earth")) {
             std::ifstream in(argv[i + 1], std::ios::binary);
             earth.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());

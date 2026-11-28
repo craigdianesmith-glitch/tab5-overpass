@@ -18,8 +18,13 @@
 //                           shade's, textures made by test/test_globe/synth_earth.h (plausible ones
 //                           and wild ones: any texel, any relief table) and EARTH_BIN (the real
 //                           earth.bin) when given, either level, every switch, odd looks
+//   check detail [seed [cases [EARTH_BIN]]]  detailBlocks (globe_kernels_detail.S, the texture's
+//                           per-pixel detail) against detailBlocksC: random blocks on the synthetic
+//                           textures (plausible and wild) and EARTH_BIN, any place on a face, any
+//                           green and share, the blend's columns in either layout, the renderer's
+//                           values or extremes, 1-4 rows from any row, both byte orders
 //   check kat               test/test_globe/shade_kat.h's rays: C and assembly give its hashes,
-//                           flat and with the synthetic texture
+//                           flat and with the synthetic texture (the TexRay too)
 //   check frames [EARTH_BIN]  whole frames of both views, PIE on and off; with the synthetic texture
 //                           too, and with EARTH_BIN when given
 //   check bench WHAT REPS PIE   for instruction counts (run.sh COUNT=1): WHAT is expand4,
@@ -256,12 +261,22 @@ int checkRows4(int reps) {
         viaAsm += bxb + 1 - bxa > 1 && ((stride * 2) & 15) == 0 && (mis == 0 || mis == 8) && quads > 0;
         ++calls;
         px += (long)rows * std::max(0, std::min(W, 4 * bxb) - 4 * bxa);
-        if (ref != got) {
+        // And the columns left in the work (rows4Cols: detailBlocks reads them).
+        bool colsSame = true;
+        const int n = bxb + 1 - bxa;
+        if (n > 1)
+            for (int r = 0; r < rows; ++r)
+                for (int c = 0; c < 3; ++c)
+                    colsSame = colsSame && !memcmp(kernels::rows4Cols(workA + wo) + (4 * c + r) * kernels::kWorkCols4,
+                                                   kernels::rows4Cols(workB + wo) + (4 * c + r) * kernels::kWorkCols4,
+                                                   4 * (size_t)n);
+        if (ref != got || !colsSame) {
             if (bad < 10) {
                 size_t i = 0;
-                while (ref[i] == got[i]) ++i;
-                printf("MISMATCH rows4 W=%d stride %d rows %d bx %d..%d mode %d swap %d off %d: first at %ld (C %04x asm %04x)\n",
-                       W, stride, rows, bxa, bxb, mode, swap, off, (long)(i - (r0 - ref.data())), ref[i], got[i]);
+                while (i < ref.size() && ref[i] == got[i]) ++i;
+                printf("MISMATCH rows4 W=%d stride %d rows %d bx %d..%d mode %d swap %d off %d: first at %ld (C %04x asm %04x)%s\n",
+                       W, stride, rows, bxa, bxb, mode, swap, off, (long)(i - (r0 - ref.data())),
+                       i < ref.size() ? ref[i] : 0, i < ref.size() ? got[i] : 0, colsSame ? "" : ", the work's columns differ");
             }
             ++bad;
         }
@@ -466,10 +481,11 @@ int checkKat() {
             if (!kernels::texLevel(tex.data(), level, p.tex)) return printf("texLevel failed\n"), 2;
             shade_kat::texLook(p.tex);
             int16_t r[400], g[400], b[400];
-            kernels::shadeSpanC(p, s.u0, s.du, s.n, r, g, b);
-            tc = shade_kat::hash(r, g, b, s.n, tc);
-            kernels::shadeSpan(p, s.u0, s.du, s.n, r, g, b);
-            ta = shade_kat::hash(r, g, b, s.n, ta);
+            kernels::TexRay x[400];
+            kernels::shadeSpanC(p, s.u0, s.du, s.n, r, g, b, x);
+            tc = shade_kat::hashRays(x, s.n, shade_kat::hash(r, g, b, s.n, tc));
+            kernels::shadeSpan(p, s.u0, s.du, s.n, r, g, b, x);
+            ta = shade_kat::hashRays(x, s.n, shade_kat::hash(r, g, b, s.n, ta));
         }
     printf("kat textured: C %08x, assembly %08x, expected %08x\n", tc, ta, shade_kat::kExpectedTex);
     return hc == shade_kat::kExpected && ha == shade_kat::kExpected && tc == shade_kat::kExpectedTex &&
@@ -501,6 +517,7 @@ void texLook(kernels::TexParams& tp, uint32_t flags, bool odd) {
         tp.nightMul = {frand(-1, 2), frand(-1, 2), frand(-1, 2)};
         tp.lightColour = {frand(-2, 3), frand(-2, 3), frand(-2, 3)}, tp.lightGain = frand(-2, 4);
         tp.glintColour = {frand(-2, 3), frand(-2, 3), frand(-2, 3)}, tp.glintMin = frand(-1.5f, 1);
+        tp.haze = frand(-1, 2), tp.limbDark = frand(-1, 2);
     }
 }
 
@@ -512,7 +529,8 @@ int checkShadeTex(int spans, const char* earthPath) {
     if (!real.empty()) tex.push_back(std::move(real));
     constexpr int kMax = 1280 / 2 + 2, G = 8;
     static int16_t ref[3][kMax + 2 * G], got[3][kMax + 2 * G];
-    long rays = 0, bad = 0, badSpans = 0, earth = 0;
+    static kernels::TexRay refX[kMax + 2 * G], gotX[kMax + 2 * G];
+    long rays = 0, bad = 0, badSpans = 0, earth = 0, withRays = 0;
     long perTex[8] = {};
     for (int sp = 0; sp < spans; ++sp) {
         float u0, du;
@@ -528,14 +546,25 @@ int checkShadeTex(int spans, const char* earthPath) {
         const int off = range(0, 3);
         for (int c = 0; c < 3; ++c)
             for (int i = 0; i < kMax + 2 * G; ++i) ref[c][i] = got[c][i] = (int16_t)rnd();
+        for (int i = 0; i < kMax + 2 * G; ++i) {
+            const uint32_t a = rnd(), b = rnd();
+            memcpy(&refX[i], &a, 4), memcpy(reinterpret_cast<uint8_t*>(&refX[i]) + 4, &b, 4);
+            gotX[i] = refX[i];
+        }
+        // Half the spans want each ray's TexRay (the texture's per-pixel detail).
+        const bool wantRays = (rnd() & 1) != 0;
+        withRays += wantRays;
         kernels::usePie = false;
-        kernels::shadeSpan(p, u0, du, n, ref[0] + G + off, ref[1] + G + off, ref[2] + G + off);
+        kernels::shadeSpan(p, u0, du, n, ref[0] + G + off, ref[1] + G + off, ref[2] + G + off,
+                           wantRays ? refX + G + off : nullptr);
         kernels::usePie = true;
-        kernels::shadeSpan(p, u0, du, n, got[0] + G + off, got[1] + G + off, got[2] + G + off);
+        kernels::shadeSpan(p, u0, du, n, got[0] + G + off, got[1] + G + off, got[2] + G + off,
+                           wantRays ? gotX + G + off : nullptr);
         rays += n;
         long d = 0;
         for (int c = 0; c < 3; ++c)
             for (int i = 0; i < kMax + 2 * G; ++i) d += ref[c][i] != got[c][i];
+        for (int i = 0; i < kMax + 2 * G; ++i) d += memcmp(&refX[i], &gotX[i], sizeof(kernels::TexRay)) != 0;
         for (int i = 0; i < n; ++i) earth += ref[0][G + off + i] != (int16_t)(int)std::fmin(p.space.r * 64, 31 * 64);
         if (d) {
             if (badSpans < 10) {
@@ -551,10 +580,121 @@ int checkShadeTex(int spans, const char* earthPath) {
             ++badSpans, bad += d;
         }
     }
-    printf("shadetex: %d spans (textures %ld %ld %ld %ld %ld), %ld rays (%ld not plain space): %ld spans, %ld values "
-           "differ\n",
-           spans, perTex[0], perTex[1], perTex[2], perTex[3], perTex[4], rays, earth, badSpans, bad);
+    printf("shadetex: %d spans (textures %ld %ld %ld %ld %ld; %ld with TexRay), %ld rays (%ld not plain space): %ld spans, "
+           "%ld values differ\n",
+           spans, perTex[0], perTex[1], perTex[2], perTex[3], perTex[4], withRays, rays, earth, badSpans, bad);
     return badSpans == 0 ? 0 : 1;
+}
+
+// --- The texture's per-pixel detail -------------------------------------------------------------
+// A block's place and green from four corners, as globe.cpp's earthDetail sets them up.
+void detailCoef(int TL, int TR, int BL, int BR, bool exact, int32_t& v, int32_t& vk, int32_t& vr, int32_t& vkr) {
+    const int32_t X = BR - BL - TR + TL;
+    const int32_t s0 = 64 * TL + 8 * (TR - TL) + 8 * (BL - TL) + X, sr = 16 * (BL - TL) + 2 * X;
+    const int32_t k0 = 16 * (TR - TL) + 2 * X, kr = 4 * X;
+    if (!exact)
+        v = (s0 + 32) >> 6, vr = (sr + 32) >> 6, vk = (k0 + 32) >> 6, vkr = (kr + 32) >> 6;
+    else
+        v = 16 * s0, vr = 16 * sr, vk = 16 * k0, vkr = 16 * kr;
+}
+
+int checkDetail(int cases, const char* earthPath) {
+    std::vector<std::vector<uint8_t>> tex = {synth_earth::make(1), synth_earth::make(2), synth_earth::make(3, true)};
+    std::vector<uint8_t> real = readFile(earthPath);
+    if (earthPath && real.empty()) return printf("can't read %s\n", earthPath), 2;
+    if (!real.empty()) tex.push_back(std::move(real));
+    constexpr int kBlocks = 40, kColsN = 200, kStride = 4 * 64 + 24, kRows = 4, G = 64;
+    static kernels::DetailBlock blk[kBlocks];
+    static int32_t cols[3 * 4 * kColsN + 16];
+    static std::vector<uint16_t> ref((size_t)kStride * kRows + 2 * G), got(ref.size());
+    long calls = 0, blocks = 0, pixels = 0, bad = 0, clamped = 0;
+    for (int cs = 0; cs < cases; ++cs) {
+        const int t = tex.size() > 3 && (rnd() & 1) ? 3 : (int)(rnd() % 3);
+        kernels::TexParams tp;
+        if (!kernels::texLevel(tex[t].data(), (int)(rnd() & 1), tp)) return printf("texLevel failed\n"), 2;
+        const int N = tp.n;
+        kernels::DetailArgs a;
+        // The columns as blockRow4 leaves them (channel, row, column) or as a pixel row's (channel,
+        // column; one row).
+        const bool rows4 = (rnd() & 1) != 0;
+        a.chanStride = rows4 ? 4 * kColsN : kColsN;
+        a.rowStride = rows4 ? kColsN : 0;
+        a.r0 = range(0, 3);
+        a.rows = rows4 ? range(1, 4 - a.r0) : 1;
+        const int mode = rnd() % 4;  // the columns: 0 the renderer's, 1 any int16 lerped, 2 wide, 3 extremes
+        for (int i = 0; i < 3 * 4 * kColsN; ++i) {
+            const int c = i / a.chanStride % 3, mx = c == 1 ? 63 : 31;
+            cols[i] = mode == 0 ? range(0, mx * 64) * 256 + range(-64, 64)
+                      : mode == 1 ? (int32_t)(int16_t)rnd() * 256 + range(-32768, 32767)
+                      : mode == 2 ? range(-(1 << 24), 1 << 24)
+                                  : ((rnd() & 1) ? (mx + 1) * 16384 - range(0, 3) : range(-3, 3));
+        }
+        a.cols = cols + range(0, 3);
+        a.rowBytes = tp.rowBytes;
+        a.stride = kStride - range(0, 16);
+        a.swap = (int32_t)(rnd() & 1);
+        static const uint8_t bay[4][4] = {{0, 8, 2, 10}, {12, 4, 14, 6}, {3, 11, 1, 9}, {15, 7, 13, 5}};
+        for (int r = 0; r < 4; ++r)
+            for (int k = 0; k < 4; ++k) a.th[r][k] = (rnd() & 3) ? (bay[r][k] << 10) + 8 : range(0, 1 << 22);
+        for (size_t i = 0; i < ref.size(); ++i) ref[i] = got[i] = (uint16_t)rnd();
+        uint16_t* const base = reinterpret_cast<uint16_t*>(((uintptr_t)(ref.data() + G) + 3) & ~(uintptr_t)3);
+        const size_t baseOff = base - ref.data();
+        a.n = (rnd() & 7) ? range(1, kBlocks) : range(0, 2);
+        for (int b = 0; b < a.n; ++b) {
+            kernels::DetailBlock& d = blk[b];
+            const int f = range(0, 5);
+            d.face = tp.level + (size_t)f * tp.faceBytes;
+            d.px = base + 4 * range(0, (kStride - 16) / 4 - 1) + (rnd() & 1);  // any 2-byte alignment
+            d.col = range(0, kColsN - 2);
+            d.m = (rnd() & 3) ? range(0, 255) : (rnd() & 1) ? 255 : 0;
+            // The corners: on the face (centres at 16 .. 32 N + 16, kept 8 inside for the rounding),
+            // near each other or anywhere on it.
+            const int lo = 24, hi = 32 * N + 8;
+            int iu[4], iv[4], g[4];
+            const int spread = (rnd() & 1) ? range(0, 200) : hi - lo;
+            const int cu = range(lo, hi), cv = range(lo, hi);
+            for (int k = 0; k < 4; ++k) {
+                iu[k] = std::min(hi, std::max(lo, cu + range(-spread, spread)));
+                iv[k] = std::min(hi, std::max(lo, cv + range(-spread, spread)));
+                g[k] = (rnd() & 7) ? range(0, 2016) : (rnd() & 1) ? 2016 : 0;
+            }
+            detailCoef(iu[0], iu[1], iu[2], iu[3], false, d.iu, d.iuK, d.iuR, d.iuKR);
+            detailCoef(iv[0], iv[1], iv[2], iv[3], false, d.iv, d.ivK, d.ivR, d.ivKR);
+            detailCoef(g[0] * 1024, g[1] * 1024, g[2] * 1024, g[3] * 1024, false, d.y, d.yK, d.yR, d.yKR);
+            if (rnd() & 1) detailCoef(g[0], g[1], g[2], g[3], true, d.y, d.yK, d.yR, d.yKR);  // globe.cpp's way
+        }
+        a.blocks = blk;
+        // The reference into ref, the assembly into got (the same places: got's pointers moved over).
+        kernels::DetailArgs ag = a;
+        static kernels::DetailBlock blkG[kBlocks];
+        for (int b = 0; b < a.n; ++b) blkG[b] = blk[b], blkG[b].px = got.data() + (blk[b].px - ref.data());
+        ag.blocks = blkG;
+        kernels::detailBlocksC(a);
+        kernels::usePie = true;
+        kernels::detailBlocks(ag);
+        ++calls;
+        blocks += a.n;
+        pixels += 4L * a.rows * a.n;
+        // How many pixels came out at a channel's end (the clamp's path), for the record.
+        for (int b = 0; b < a.n; ++b)
+            for (int r = a.r0; r < a.r0 + a.rows; ++r)
+                for (int k = 0; k < 4; ++k) {
+                    const uint16_t v = blk[b].px[(size_t)r * a.stride + k];
+                    clamped += v == 0 || v == 0xFFFF;
+                }
+        if (ref != got) {
+            if (bad < 10) {
+                size_t i = 0;
+                while (ref[i] == got[i]) ++i;
+                printf("MISMATCH detail case %d tex %d n %d rows4 %d r0 %d rows %d mode %d swap %d: first at %ld (C %04x asm %04x)\n",
+                       cs, t, a.n, rows4, a.r0, a.rows, mode, a.swap, (long)i - (long)baseOff, ref[i], got[i]);
+            }
+            ++bad;
+        }
+    }
+    printf("detail: %ld calls, %ld blocks, %ld pixels (%ld black or white): %ld differ\n", calls, blocks, pixels, clamped,
+           bad);
+    return bad == 0 ? 0 : 1;
 }
 
 // --- Whole frames -----------------------------------------------------------------------------
@@ -572,6 +712,7 @@ struct FrameCase {
     bool swap, bands;
     int turn = 0;  // Frame::turn: 1 the Tab5's pages (720 x 1280, the screen turned)
     const uint8_t* earth = nullptr;  // Style::earth
+    float detailPx = -1;             // Style::earthDetailPx (-1 its default)
 };
 
 std::vector<uint16_t> renderOnce(const Scene& sc, const FrameCase& fc, bool pie, uint32_t* hashOut) {
@@ -583,6 +724,7 @@ std::vector<uint16_t> renderOnce(const Scene& sc, const FrameCase& fc, bool pie,
     Style st;
     st.shadeStep = fc.step;
     st.earth = fc.earth;
+    if (fc.detailPx >= 0) st.earthDetailPx = fc.detailPx;
     kernels::usePie = pie;
     if (fc.bands) {
         // As the Tab5 draws it: 48-row bands, each core its own scratch (from a heap that gives
@@ -662,6 +804,25 @@ int checkFrames(const char* earthPath) {
             fc.earth = real.data();
             cases.push_back(fc);
         }
+    // The texture's per-pixel detail everywhere it can go (Style::earthDetailPx far past any
+    // texel), in the pages (blockRow4's columns) and in wide frames (a pixel row's), and none.
+    const std::vector<FrameCase> detail = {
+        {"page chase, detail everywhere", ViewMode::Chase, 1, 0, 0, 0, 0, 720, 1280, 720, 0, false, true, 1, nullptr, 1000},
+        {"page satellite, detail everywhere", ViewMode::Satellite, 1, 15, 5, 0, 2, 720, 1280, 720, 0, false, true, 1, nullptr, 1000},
+        {"page swapped, detail everywhere", ViewMode::Chase, 2, 40, -10, 0, 7, 720, 1280, 720, 4, true, true, 3, nullptr, 1000},
+        {"satellite 1280, detail everywhere", ViewMode::Satellite, 1, 0, 0, 0, 1, 1280, 720, 1280, 0, true, true, 0, nullptr, 1000},
+        {"chase 1279 odd, detail everywhere", ViewMode::Chase, 1, -20, 0, 0, 5, 1279, 719, 1290, 1, false, false, 0, nullptr, 1000},
+        {"page satellite, detail 8 px", ViewMode::Satellite, 1, 0, 0, 0, 0, 720, 1280, 720, 0, false, true, 1, nullptr, 8},
+        {"page chase, no detail", ViewMode::Chase, 1, 0, 0, 0, 0, 720, 1280, 720, 0, false, true, 1, nullptr, 0},
+    };
+    for (FrameCase fc : detail) {
+        fc.earth = synth.data();
+        cases.push_back(fc);
+        if (!real.empty()) {
+            fc.earth = real.data();
+            cases.push_back(fc);
+        }
+    }
     int bad = 0, frames = 0;
     long pixels = 0;
     for (const FrameCase& fc : cases) {
@@ -766,9 +927,10 @@ int main(int argc, char** argv) {
     if (!strcmp(what, "shadetex")) return checkShadeTex(argc > 3 ? atoi(argv[3]) : 20000, argc > 4 ? argv[4] : nullptr);
     if (!strcmp(what, "fill")) return checkFill();
     if (!strcmp(what, "kat")) return checkKat();
+    if (!strcmp(what, "detail")) return checkDetail(argc > 3 ? atoi(argv[3]) : 20000, argc > 4 ? argv[4] : nullptr);
     if (!strcmp(what, "line")) return checkLine(argc > 3 ? atoi(argv[3]) : 200000);
     if (!strcmp(what, "frames")) return checkFrames(argc > 2 ? argv[2] : nullptr);
     if (!strcmp(what, "bench") && argc > 4) return bench(argv[2], atoi(argv[3]), atoi(argv[4]) != 0);
-    printf("check rows|lerp|shade|shadetex|fill|line|kat|frames [seed] | check bench WHAT REPS PIE\n");
+    printf("check rows|lerp|shade|shadetex|detail|fill|line|kat|frames [seed] | check bench WHAT REPS PIE\n");
     return 2;
 }

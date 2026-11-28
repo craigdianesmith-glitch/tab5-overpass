@@ -148,6 +148,7 @@ elif os.environ.get('STEPS'):
     groups = [
         ('shading (rays)', ['globe_shade_fpu', 'globe_shade_tex_fpu', 'makeK', 'makeTexK', 'shadeSpan', 'shadeK',
                             'shadeTexK']),
+        ('texture detail (pixels)', ['globe_detail_asm', 'earthDetail', 'detailBlocks']),
         ('blend: lerp + expand', ['globe_expand4_pie', 'globe_expand2_pie', 'globe_lerp8_pie', 'lerpColumns',
                                   'expandRow565', 'globe_rows4_pie', 'blockRow4', 'expand<']),
         ('space fill', ['globe_fill8_pie', 'fill565', 'fillSides', 'fillSkipping', '__ctzsi2']),
@@ -186,7 +187,13 @@ else:
 print(f'{"TOTAL":44s} {ti:12d} {tc:10d} {tc / max(1, ti):5.2f} {"":9s} {L2:7d} {WB:7d} {tm:10d}')
 print(f'compute {tc / 360e3:.2f} ms, PSRAM {tm / 360e3:.2f} ms (and the flip\'s write-back of {end_dirty} lines '
       f'{end_dirty * 137 / 360e3:.2f} ms), one core at 360 MHz')
+texms = 0
 if tex:
     T = [sum(t[k] for t in tex.values()) for k in range(3)]
+    texms = texcyc(T) / 360e3
     print(f'texture: {T[0]} reads, {T[1]} L1 misses, {T[2]} lines read in: as a PSRAM copy {texcyc(T) / 360e3:.2f} ms, '
           f'read from the flash {texcyc(T, True) / 360e3:.2f} ms (x{FLASHX:g} a line)')
+# The two cores share the compute; the PSRAM's misses don't overlap (the model that matched the Tab5's
+# 28 Nov 2026 frames to about a millisecond).
+print(f'on the Tab5: the Earth and lines about {tc / 360e3 / 2 + tm / 360e3 + texms:.1f} ms (compute / 2 + PSRAM'
+      f'{" + texture" if tex else ""})')

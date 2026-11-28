@@ -260,9 +260,13 @@ def shade(c, sun, sat, xs, ys, mode, earth=None, mask=None, level=0):
     bright = 0.2 * np.maximum(sd, 0) + 0.8
     edge = 1.0 - disc[hit]
     e2 = edge * edge
-    w = e2 * edge * 0.5
+    if mode == "flat":  # the flat colours' limb, as lib/globe's shadeK
+        w = e2 * edge * 0.5
+        keep = (1 - 0.3 * e2) * (1 - w)
+    else:  # the texture's: the haze only near the rim (EARTH_TEXTURE.md 6.1, TexParams::haze)
+        w = e2 ** 6 * 0.5
+        keep = (1 - 0.25 * e2 * e2) * (1 - w)
     lit = (0.78 * smooth(sd, s2, o2) + 0.22) * w
-    keep = (1 - 0.3 * e2) * (1 - w)
     if mode == "flat":
         L = land_coverage(mask, P)[:, None]
         nc = OCEAN_NIGHT + (LAND_NIGHT - OCEAN_NIGHT) * L

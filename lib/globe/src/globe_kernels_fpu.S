@@ -665,11 +665,13 @@ globe_shade_fpu:
     .size   globe_shade_fpu, .-globe_shade_fpu
 
 // ---------------------------------------------------------------------------------------------
-// void globe_shade_tex_fpu(const ShadeTexK* T, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0);
+// void globe_shade_tex_fpu(const ShadeTexK* T, int pairs, int16_t* r, int16_t* g, int16_t* b, float fi0,
+//                          TexRay* rays);
 //
 // shadeTexK (globe_kernels.cpp) for rays fi0 .. fi0 + 2 pairs - 1: the surface from the Earth
-// texture (docs/EARTH_TEXTURE.md). The geometry, the terminator and the limb are globe_shade_fpu's,
-// two rays at a time; each ray's texel fetch and shading then on its own (TEXTAIL), whose integer
+// texture (docs/EARTH_TEXTURE.md), and each ray's TexRay into rays (when not null: else into a
+// pair on the stack, never moved on). The geometry and the terminator are globe_shade_fpu's, the
+// limb thinner, two rays at a time; each ray's texel fetch and shading then on its own (TEXTAIL), whose integer
 // work (the texels' place, the colour's blend in one register) and floating point (the relief's
 // blend, the light) fill each other's waits. Where this takes another road to the C's values:
 //   - The glint's pieces are worked out for both rays of a pair and the rays below the threshold
@@ -678,7 +680,8 @@ globe_shade_fpu:
 //     (the glow kept on the stack meanwhile).
 // Registers kept through the loop: a0 T, a1 pairs left, a2 a3 a4 the outputs; fs0 1.0, fs1 0.0,
 // fs2 the pair's first ray index; s0 the flags, s1 the texture's row bytes, s2 0x07E0F81F, s9
-// 0x10001, s10 the relief table; ra which ray of a mixed pair has its glow waiting on the stack.
+// 0x10001, s10 the relief table, s11 the pair's TexRay; ra which ray of a mixed pair has its glow
+// waiting on the stack.
 // The loop's constants (u0 .. K1) are loaded again each pair into fs3-fs9, which then hold the
 // rays' state.
 // ---------------------------------------------------------------------------------------------
@@ -706,6 +709,13 @@ globe_shade_fpu:
 .equ T_gc, 476
 .equ T_gAs, 488
 .equ T_gRs, 492
+.equ T_haze, 496
+.equ T_limbDark, 500
+.equ T_m32, 504
+.equ T_c255, 508
+
+// TexRay (globe_kernels.h): iu 0, iv 2, g 4, m 6, face 7; 8 bytes.
+.equ TR_SIZE, 8
 
 .equ TEX_RELIEF, 1
 .equ TEX_LIGHTS, 2
@@ -715,12 +725,14 @@ globe_shade_fpu:
 .equ TS_S, 4          // s0-s11
 .equ TS_FS, 52        // fs0-fs11
 .equ TS_GLOW, 100     // a mixed pair's glow, waiting (3 halfwords)
-.equ TS_SIZE, 112
+.equ TS_RSTEP, 108    // s11's step a pair: 16, or 0 (no TexRay wanted: s11 at TS_RAYS)
+.equ TS_RAYS, 112     // a pair of TexRay written and never read
+.equ TS_SIZE, 128
 
 // The face under P and the position on it (EARTH_TEXTURE.md 4.1): fb the face's first texel, ta
 // tb the Sun's slope terms Sa - a sd and Sb - b sd, fx fy the face coordinates a / m, b / m. ax ay
-// az are |P|, r = 1 / max|P|. t0 t1 scratch.
-.macro TFACE px, py, pz, ax, ay, az, r, sd, fb, ta, tb, fx, fy
+// az are |P|, r = 1 / max|P|. The face (4 f) into the ray's TexRay at roff(s11). t0 t1 scratch.
+.macro TFACE px, py, pz, ax, ay, az, r, sd, fb, ta, tb, fx, fy, roff
     fle.s       t0, \ay, \ax
     fle.s       t1, \az, \ax
     and         t0, t0, t1
@@ -760,14 +772,19 @@ globe_shade_fpu:
     slli        t0, t0, 2
     add         t1, t1, t0
     lw          \fb, 0(t1)
+    sub         t0, t1, a0
+    addi        t0, t0, -T_face             // 4 f
+    sb          t0, \roff+7(s11)
 .endm
 
-// One ray's texel fetch and shading, its colour stored at byte off of the outputs. In: iu iv the
-// position on the face in 32nds of a texel, fb the face's first texel, foot the footprint's flag;
-// k bright lit keep ta tb gp (the terminator, brightness, the limb's light and keep, the Sun's
-// slope terms, the glint before the land). Scratch: t0-t5 s5 s6 and iu iv fb; fa0-fa7 ft1 ft5 ft7
-// ft11 fs5 fs6 fs11.
+// One ray's texel fetch and shading, its colour stored at byte off of the outputs and its TexRay
+// (but the face, TFACE's) at 4 off of s11. In: iu iv the position on the face in 32nds of a texel,
+// fb the face's first texel, foot the footprint's flag; k bright lit keep ta tb gp (the
+// terminator, brightness, the limb's light and keep, the Sun's slope terms, the glint before the
+// land). Scratch: t0-t5 s5 s6 and iu iv fb; fa0-fa7 ft1 ft5 ft7 ft11 fs5 fs6 fs11.
 .macro TEXTAIL iu, iv, fb, foot, k, bright, lit, keep, ta, tb, gp, off
+    sh          \iu, 4*\off(s11)            // TexRay: the place
+    sh          \iv, 4*\off+2(s11)
     // The texels' place, the weights (5 bits: w00 + w01 + w10 + w11 = 32).
     andi        t0, \iu, 31                 // fu
     andi        t1, \iv, 31                 // fv
@@ -810,6 +827,7 @@ globe_shade_fpu:
     srli        s5, t4, 21                  // G, 32nds of a step
     andi        t4, t4, 1023                // B
     andi        t5, t5, 1023                // R
+    sh          s5, 4*\off+4(s11)            // TexRay: the green
     fcvt.s.w    fa1, s5
     fcvt.s.w    fa0, t5
     fcvt.s.w    fa2, t4
@@ -918,6 +936,7 @@ globe_shade_fpu:
     fmv.s       fa1, ft7
     fmv.s       fa2, ft11
 .Lxc\@:
+    fmul.s      fa5, fa3, \k                // TexRay's share: br2 k (fa5 kept to the end)
     // The glint: by day (k > 0), gp > 0.
     flt.s       \iu, fs1, \gp
     beqz        \iu, .Lxg\@
@@ -978,29 +997,40 @@ globe_shade_fpu:
     fmul.s      fa0, fa0, \keep
     fmul.s      fa1, fa1, \keep
     fmul.s      fa2, fa2, \keep
+    fmul.s      fa5, fa5, \keep              // (br2 k) keep
     fmadd.s     fa0, ft5, \lit, fa0
     fmadd.s     fa1, ft7, \lit, fa1
     fmadd.s     fa2, ft11, \lit, fa2
     beqz        \foot, .Lxf\@
     flw         ft5, K_c107(a0)
     flw         ft7, K_foot(a0)
+    fmul.s      fa5, fa5, ft5               // [1.07]
     flw         ft11, K_foot+4(a0)
     flw         fs5, K_foot+8(a0)
     fmadd.s     fa0, fa0, ft5, ft7
     fmadd.s     fa1, fa1, ft5, ft11
     fmadd.s     fa2, fa2, ft5, fs5
 .Lxf\@:
+    // The clamp and the outputs; TexRay's share ((br2 k) keep)[1.07] 32, clamped to 0 .. 255,
+    // between them.
     flw         ft5, K_maxRB(a0)
     flw         ft7, K_maxG(a0)
+    flw         ft11, T_m32(a0)
     fmin.s      fa0, fa0, ft5
     fmin.s      fa1, fa1, ft7
+    fmul.s      fa5, fa5, ft11
     fmin.s      fa2, fa2, ft5
+    flw         ft7, T_c255(a0)
     fcvt.w.s    t4, fa0, rtz
     fcvt.w.s    t5, fa1, rtz
+    fmax.s      fa5, fa5, fs1
     fcvt.w.s    s5, fa2, rtz
     sh          t4, \off(a2)
+    fmin.s      fa5, fa5, ft7
     sh          t5, \off(a3)
     sh          s5, \off(a4)
+    fcvt.w.s    t4, fa5, rtz
+    sb          t4, 4*\off+6(s11)
 .endm
 
     .align  2
@@ -1043,6 +1073,13 @@ globe_shade_tex_fpu:
     li      s9, 0x10001
     lw      s10, T_relief(a0)
     li      ra, 0
+    mv      s11, a5                     // the TexRays, or a pair on the stack
+    li      t0, 2*TR_SIZE
+    bnez    a5, 1f
+    addi    s11, sp, TS_RAYS
+    li      t0, 0
+1:
+    sw      t0, TS_RSTEP(sp)
 
 .Ltpair:
     flw         fs3, K_u0(a0)
@@ -1182,8 +1219,8 @@ globe_shade_tex_fpu:
     flt.s       s3, fa7, fs10
     flt.s       s4, fa7, fs11
     // The faces: s7 s8, TA TB in fs7 fs8 and fs9 fs10, the face coordinates fa6 fa7 and fa0 fa1.
-    TFACE       ft3, ft4, ft5, fa0, fa1, fa2, ft2, ft0, s7, fs7, fs8, fa6, fa7
-    TFACE       ft9, ft10, ft11, fa3, fa4, fa5, ft8, ft6, s8, fs9, fs10, fa0, fa1
+    TFACE       ft3, ft4, ft5, fa0, fa1, fa2, ft2, ft0, s7, fs7, fs8, fa6, fa7, 0
+    TFACE       ft9, ft10, ft11, fa3, fa4, fa5, ft8, ft6, s8, fs9, fs10, fa0, fa1, TR_SIZE
     // The warp (EARTH_TEXTURE.md 4.2): iu = (int)(x (kw1 x^2 + kw0) + koff), 32nds of a texel.
     flw         fa2, T_kw0(a0)
     flw         fa3, T_kw1(a0)
@@ -1260,37 +1297,43 @@ globe_shade_tex_fpu:
     fmax.s      ft9, ft6, fs1
     fmadd.s     ft3, fa0, ft3, fa1
     fmadd.s     ft9, fa0, ft9, fa1
-    // The limb: e2 = edge^2, w = e2 edge / 2, lit = (0.78 k2 + 0.22) w,
-    // keep = (1 - 0.3 e2)(1 - w).
+    // The limb: e4 = edge^4, w = e4^3 haze, lit = (0.78 k2 + 0.22) w,
+    // keep = (1 - limbDark e4)(1 - w).
     fmul.s      ft0, ft1, ft1               // e2
     fmul.s      ft6, ft7, ft7
-    flw         fa0, K_half(a0)
+    flw         fa0, T_haze(a0)
     flw         fa1, K_c078(a0)
     flw         fa2, K_c022(a0)
-    fmul.s      ft1, ft0, ft1
-    fmul.s      ft7, ft6, ft7
+    fmul.s      ft0, ft0, ft0               // e4
+    fmul.s      ft6, ft6, ft6
     fmadd.s     ft4, fa1, ft4, fa2
     fmadd.s     ft10, fa1, ft10, fa2
-    flw         fa3, K_c03(a0)
+    flw         fa3, T_limbDark(a0)
+    fmul.s      ft1, ft0, ft0               // e8
+    fmul.s      ft7, ft6, ft6
+    fnmsub.s    fa4, fa3, ft0, fs0          // 1 - limbDark e4
+    fnmsub.s    fa5, fa3, ft6, fs0
+    fmul.s      ft1, ft1, ft0               // e12
+    fmul.s      ft7, ft7, ft6
     fmul.s      ft1, ft1, fa0               // w
     fmul.s      ft7, ft7, fa0
-    fnmsub.s    ft0, fa3, ft0, fs0          // 1 - 0.3 e2
-    fnmsub.s    ft6, fa3, ft6, fs0
     fmul.s      ft4, ft4, ft1               // lit
     fmul.s      ft10, ft10, ft7
     fsub.s      ft1, fs0, ft1               // 1 - w
     fsub.s      ft7, fs0, ft7
-    fmul.s      ft0, ft0, ft1               // keep
-    fmul.s      ft6, ft6, ft7
+    fmul.s      ft0, fa4, ft1               // keep
+    fmul.s      ft6, fa5, ft7
     // --- Each ray's texels and colour.
     TEXTAIL     a5, a6, s7, s3, ft2, ft3, ft4, ft0, fs7, fs8, fs3, 0
     TEXTAIL     a7, t6, s8, s4, ft8, ft9, ft10, ft6, fs9, fs10, fs4, 2
     bnez        ra, .Ltfix
 
 .Ltnext:
+    lw          t0, TS_RSTEP(sp)
     addi        a2, a2, 4
     addi        a3, a3, 4
     addi        a4, a4, 4
+    add         s11, s11, t0
     addi        a1, a1, -1
     bnez        a1, .Ltpair
 
@@ -1344,8 +1387,13 @@ globe_shade_tex_fpu:
     j           .Ltgdone
 
 .Ltfix:
-    // A mixed pair: the glow ray's output (ray ra - 1) over the Earth's copy.
+    // A mixed pair: the glow ray's output (ray ra - 1) over the Earth's copy, and its TexRay none.
     addi        t0, ra, -1
+    slli        t1, t0, 3
+    add         t1, t1, s11
+    li          t2, 0xFF000000
+    sw          zero, 0(t1)
+    sw          t2, 4(t1)
     slli        t0, t0, 1
     lh          t2, TS_GLOW(sp)
     add         t1, a2, t0
@@ -1370,6 +1418,11 @@ globe_shade_tex_fpu:
     sh          t4, 2(a3)
     sh          a7, 0(a4)
     sh          t5, 2(a4)
+    li          t2, 0xFF000000              // both TexRay none
+    sw          zero, 0(s11)
+    sw          t2, 4(s11)
+    sw          zero, TR_SIZE(s11)
+    sw          t2, TR_SIZE+4(s11)
     j           .Ltnext
 
 .Ltmixed:
