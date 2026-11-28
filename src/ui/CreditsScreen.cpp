@@ -28,7 +28,11 @@ const char *const kPage1[] = {
     "BSD 3-Clause licence (its notice on the next page).",
     "Planets: elements after E.M. Standish (JPL); positions fitted to JPL Horizons "
     "(NASA/JPL-Caltech); magnitudes after Mallama and Hilton (2018).",
-    "Coastlines and land: made with Natural Earth.",
+    "Coastlines and land: made with Natural Earth. The Earth's colour: Blue Marble: Next "
+    "Generation, NASA Earth Observatory (Reto Stoeckli). Night lights: Black Marble 2016, NASA "
+    "Earth Observatory images by Joshua Stevens, using Suomi NPP VIIRS data from Miguel Roman, "
+    "NASA GSFC. Relief and sea depths: ETOPO 2022, NOAA National Centers for Environmental "
+    "Information (doi:10.25921/fd45-gt74), CC0. NASA and NOAA do not endorse Overpass.",
     "Satellite facts: Wikidata (CC0).",
     "Time zones: (c) OpenStreetMap contributors and timezone-boundary-builder, ODbL 1.0; zone "
     "rules from the IANA tz database. Place search: Open-Meteo; places from GeoNames (CC BY 4.0).",
