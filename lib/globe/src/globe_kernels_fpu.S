@@ -19,6 +19,7 @@
 //     cells" early out is the ocean table.
 //   - A pair with one ray on the Earth and one off it shades both as the first (the Earth),
 //     then overwrites the other's output with its glow, worked out beforehand.
+//   - The lines' (globe_line_fpu, its pipelined way): listed where it begins.
 //
 // ilp32f: fs0-fs11 and s0-s11 are saved and restored; ra is saved and used as a flag.
 // No hardware loops; no PIE.
@@ -1863,6 +1864,45 @@ SHADETEX globe_shade_texs_fpu, 1, 1
 // fcvt.w.s rounding down, the same integer as the C's (int)std::floor for any value in int's
 // range; j + 1 and i are kept as exact floats. The blend is blend565 in 32-bit registers, with
 // the frame's byte order undone before and redone after as the C's enc() does.
+//
+// That loop, pixel by pixel as the C, draws a frame kept high byte first, and any line whose y0,
+// xoff or slope is infinite or NaN or whose hw or alpha32 is negative, infinite or NaN (none of
+// them are drawn on the Tab5). Every other line goes the pipelined way (.Lfast0/.Lfast1, at the
+// end): a column's pixels, two or three as a line of a pixel or two across has, all worked out
+// at once, and the next column's set-up done under this column's blends - its long chain of
+// float results filled with them. The other roads it takes to the C's values, each the same:
+//   - The clamps come before the floor: floor(max(top, lo)) is max(floor(top), lo) and
+//     floor(min(bot, last)) is min(floor(bot), last), floor being monotonic and lo, last exact
+//     integers (top and bot are never NaN here: y0, xoff, slope finite, hw finite).
+//   - The first pixel's fmax(top, j0) is max(top, lo) itself (top when top >= lo, as j0 =
+//     floor(top) <= top; lo = j0 otherwise); the last pixel's fmin(bot, j1 + 1) is min(bot,
+//     last + 1) (bot when floor(bot) <= last, else j1 + 1 = last + 1 <= bot). In a column of two
+//     pixels or more, the first's fmin(bot, j0 + 1) is j0 + 1 (<= j1 <= bot) and the last's
+//     fmax(top, j1) is j1 (>= j0 + 1 > top); a column of one has cov = min(bot, last + 1) -
+//     max(top, lo).
+//   - The pixels between those two have cov = (j + 1) - j = 1 exactly, so a = (int)(alpha32 +
+//     0.5) for all of them, worked out once (the same fmadd with cov = 1). As cov <= 1 and alpha32
+//     >= 0, no pixel of the line has a larger a: when it is 0, nothing is drawn (the loop above
+//     finds that), and when it is 31 or less no pixel's a reaches 32.
+//   - a is clamped to 32 before the conversion (fmin, float) in .Lfast1, the copy for lines whose
+//     inside pixels have a = 32; blend565 at 32 gives the colour itself for every pixel and
+//     colour (tested over all 2^32 pairs), so a >= 32 needs no branch. .Lfast0, for the rest,
+//     leaves the fmin out: there it changes nothing.
+//   - The C's cov > 0: here cov is finite (-1 to 1) and alpha32 >= 0, so cov <= 0 means cov
+//     alpha32 + 0.5 <= 0.5 and a = 0, a pixel left alone either way.
+//   - Each column's kind is two unsigned compares: (j1 - j0 - 1) < ok, two pixels (.Lb2), and
+//     < 2 ok, three (.Lb3), with ok 1 only when both end pixels have a >= 1 (their floats >= 1)
+//     and the column is before i1 (i1 - i >= 1); anything else goes to .Lfgen, which tests each
+//     case. j1 - j0 wraps round for some columns with nothing in them, but never to 1 or 2 with
+//     hw >= 0 (top <= bot): that takes j0 near 2^31 and j1 near -2^31.
+//   - The columns with pixels are one run: a column has them just when bot >= lo and top <
+//     last + 1, and yc is monotonic in i (one rounding of a linear function of xi, itself i +
+//     xoff rounded), top and bot with it. So a column with nothing in it after one with pixels
+//     ends the line, and only the run before the first one is skipped column by column.
+//   - An end pixel at a = 0 that .Lfgen hands to .Lb2x is swapped for an inside pixel, or for a
+//     dummy on the stack, which is blended and written instead: no pixel the C leaves alone is
+//     written, and none read outside the band's rows and the frame's columns.
+//   - A pixel's spread (p | p << 16) is p * 0x10001 (p < 2^16: the two copies' bits never meet).
 // ---------------------------------------------------------------------------------------------
 .equ L_px, 0
 .equ L_stride, 4
@@ -1942,7 +1982,33 @@ globe_line_fpu:
     or      t3, t3, t2
     and     t3, t3, t4                  // the colour spread: blend565's s
     mv      t5, t2                      // the colour as stored
-    beqz    a7, .Lcol
+    // The pipelined way (.Lfast) when it can: native byte order, xoff slope y0 finite, hw and
+    // alpha32 -0, +0 or positive and finite, and an inside pixel's a not 0 (or none has one).
+    li      t6, 0x42000000
+    fmv.w.x fa1, t6                     // 32
+    fmadd.s fa0, ft7, ft5, ft6          // an inside pixel's: cov 1
+    fclass.s t0, ft1
+    fclass.s t1, ft2
+    fclass.s a0, ft3
+    or      t0, t0, t1
+    fmin.s  fa0, fa0, fa1
+    or      t0, t0, a0
+    andi    t0, t0, 0x381               // xoff, slope, y0: no infinity, no NaN
+    fcvt.wu.s t6, fa0, rtz              // its a, the line's largest
+    fclass.s t1, ft4
+    fclass.s a0, ft5
+    or      t1, t1, a0
+    andi    t1, t1, 0x387               // hw, alpha32: -0, +0, positive and finite only
+    or      t0, t0, t1
+    seqz    t1, t6
+    or      t0, t0, t1
+    or      t0, t0, a7
+    xori    t1, t6, 32
+    seqz    t1, t1                      // that a 32: the copy with the min(., 32)
+    or      t1, t1, t0
+    beqz    t1, .Lfast0
+    beqz    t0, .Lfast1
+    beqz    a7, .Lcol                   // otherwise pixel by pixel
     andi    t5, t2, 255
     srli    t2, t2, 8
     slli    t5, t5, 8
@@ -2010,6 +2076,7 @@ globe_line_fpu:
     addi    a1, a1, 1
     add     a3, a3, a4
     blt     a1, a2, .Lcol
+.Lline_end:
     lw      s0, 12(sp)
     lw      s1, 8(sp)
     lw      s2, 4(sp)
@@ -2019,6 +2086,342 @@ globe_line_fpu:
 .Lfull:
     sh      t5, 0(t1)
     j       .Lpnext
+
+// The pipelined way (see above). Kept through it:
+//   ft0 the column being set up, + 1 once its xi is made (exact)   ft1 xoff  ft2 slope  ft3 y0
+//   ft4 hw  ft5 alpha32  ft6 0.5  ft7 1  ft8 32  ft9 lo  ft10 last  ft11 last + 1  fs0 i1 + 1
+//   (lo..last: the j drawn)  a3 the column being set up's pixel j = 0  a4 a column on, a5 a
+//   pixel on (bytes)  a6 the inside pixels' a  a7 0x10001  t3 t4 the colour spread, its mask
+// From a column's set-up to its blends: a1 a2 its first and last pixels' a, t2 its first
+// pixel, t0 t1 j0 j1, s2 j1 - j0 - 1, s4 ok, fa3 max(top, lo), fa5 min(bot, last + 1).
+// Scratch: t5 t6 s0 s1 s5 s6 (blends), a0 s3 s7, fa0 fa1 fa2 fa4 fa6 fa7. 0(sp) a dummy pixel.
+// A column's set-up (ft0 = i, a3 its pixel 0), in the order the bodies interleave it:
+//   xi = i + xoff, yc = fma(slope, xi, y0), top = yc - hw, bot = yc + hw (the C's, to the bit);
+//   T = max(top, lo), B = min(bot, last), Bh = min(bot, last + 1); j0 = floor(T), j1 = floor(B);
+//   cf = (j0 + 1) - T and cl = Bh - j1, the end pixels' cov (two pixels or more); their a, each
+//   fcvt.wu(min(fma(cov, alpha32, 0.5), 32)), the min in .Lfast1 only; VAL = i1 - i; ok =
+//   min(af, al, VAL) >= 1; then its kind (LKIND). Two copies of all this (LINEFAST 0 and 1).
+
+// blend565 at a (1..32) of the pixel at p, stored: the general column code's. The spread
+// (p | p << 16) is p * 0x10001 (p < 2^16: no bits meet), as in the bodies.
+.macro LBLEND p, a
+    lhu     t5, 0(\p)
+    mul     t5, t5, a7
+    and     t5, t5, t4                  // d
+    sub     t6, t3, t5
+    mul     t6, t6, \a
+    srli    t6, t6, 5
+    add     t5, t5, t6
+    and     t5, t5, t4
+    srli    t6, t5, 16
+    or      t5, t5, t6
+    sh      t5, 0(\p)
+.endm
+
+// The column kind's branches, after each set-up.
+.macro LKIND c
+    bltu    s2, s4, .Lb2_\c
+    add     s3, s4, s4
+    bltu    s2, s3, .Lb3_\c
+.endm
+
+.macro LINEFAST c
+// From the line's set-up above (fa1 32, t6 the inside pixels' a): the constants, under the first
+// column's set-up.
+.Lfast\c:
+    fadd.s  fa0, ft0, ft1               // xi
+    fmv.s   ft8, fa1                    // 32 (the loop above's 0 isn't wanted here)
+    fcvt.s.w ft9, a6                    // lo
+    fcvt.s.w ft10, s2                   // last
+    addi    sp, sp, -32
+    fmadd.s fa0, ft2, fa0, ft3          // yc
+    fsw     fs0, 8(sp)                  // (saved before it is written)
+    addi    t1, s2, 1
+    fcvt.s.w ft11, t1                   // last + 1
+    fadd.s  ft0, ft0, ft7
+    addi    t1, a2, 1
+    fsub.s  fa1, fa0, ft4               // top
+    fadd.s  fa2, fa0, ft4               // bot
+    fcvt.s.w fs0, t1                    // i1 + 1
+    sw      s3, 28(sp)
+    sw      s4, 24(sp)
+    fmax.s  fa3, fa1, ft9               // T
+    fmin.s  fa4, fa2, ft10              // B
+    fcvt.w.s t0, fa3, rdn               // j0
+    fmin.s  fa5, fa2, ft11              // Bh
+    fcvt.w.s t1, fa4, rdn               // j1
+    sw      s5, 20(sp)
+    sw      s6, 16(sp)
+    addi    s3, t0, 1
+    fcvt.s.w fa7, s3                    // j0 + 1
+    fcvt.s.w fa6, t1                    // j1
+    sub     s2, t1, s3                  // j1 - j0 - 1
+    mul     s3, t0, a5
+    sw      s7, 12(sp)
+    fsub.s  fa7, fa7, fa3               // cf
+    fsub.s  fa6, fa5, fa6               // cl
+    fsub.s  fa0, fs0, ft0               // VAL
+    add     t2, s3, a3                  // the first pixel
+    add     a3, a3, a4
+    fmadd.s fa7, fa7, ft5, ft6
+    fmadd.s fa6, fa6, ft5, ft6
+    mv      a6, t6
+.if \c
+    fmin.s  fa7, fa7, ft8
+    fmin.s  fa6, fa6, ft8
+.endif
+    lui     a7, 0x10
+    fmin.s  fa4, fa7, fa0
+    fcvt.wu.s a1, fa7, rtz              // first's a
+    fmin.s  fa4, fa4, fa6
+    fcvt.wu.s a2, fa6, rtz              // last's
+    addi    a7, a7, 1                   // 0x10001
+    fle.s   s4, ft7, fa4                // ok
+    LKIND   \c
+    blt     t1, t0, .Lfg_skip\c         // nothing in the first column: on to the first that has
+    j       .Lfgen\c
+
+// Two pixels: this column's j0 and j0 + 1 (a1, a2 >= 1), under the next column's set-up.
+.Lb2_\c:
+    add     a0, t2, a5                  // the last
+.Lb2x\c:                                // (from .Lfgen: any two pixels, t2 and a0 at a1 and a2)
+    fadd.s  fa0, ft0, ft1               // next: xi
+    lhu     t5, 0(t2)                   // first
+    lhu     s0, 0(a0)
+    fadd.s  ft0, ft0, ft7
+    fmadd.s fa0, ft2, fa0, ft3          // yc
+    mul     t5, t5, a7
+    mul     s0, s0, a7
+    fsub.s  fa1, fa0, ft4               // top
+    fadd.s  fa2, fa0, ft4               // bot
+    and     t5, t5, t4                  // first's d
+    and     s0, s0, t4                  // last's
+    fmax.s  fa3, fa1, ft9               // T
+    fmin.s  fa4, fa2, ft10              // B
+    fcvt.w.s t0, fa3, rdn               // j0
+    fcvt.w.s t1, fa4, rdn               // j1
+    fmin.s  fa5, fa2, ft11              // Bh
+    sub     t6, t3, t5
+    addi    s3, t0, 1
+    fcvt.s.w fa7, s3                    // j0 + 1
+    fcvt.s.w fa6, t1                    // j1
+    sub     s2, t1, s3                  // j1 - j0 - 1
+    sub     s1, t3, s0
+    fsub.s  fa7, fa7, fa3               // cf
+    fsub.s  fa6, fa5, fa6               // cl
+    fsub.s  fa0, fs0, ft0               // VAL
+    mul     s3, t0, a5
+    mul     t6, t6, a1                  // this column's a: read before the next's comes
+    mul     s1, s1, a2
+    fmadd.s fa7, fa7, ft5, ft6
+    fmadd.s fa6, fa6, ft5, ft6
+    srli    t6, t6, 5
+    srli    s1, s1, 5
+.if \c
+    fmin.s  fa7, fa7, ft8
+    fmin.s  fa6, fa6, ft8
+.endif
+    add     t5, t5, t6
+    fmin.s  fa4, fa7, fa0
+    fcvt.wu.s a1, fa7, rtz              // next: first's a
+    add     s0, s0, s1
+    fmin.s  fa4, fa4, fa6
+    fcvt.wu.s a2, fa6, rtz              // last's
+    and     t5, t5, t4
+    and     s0, s0, t4
+    fle.s   s4, ft7, fa4                // ok
+    srli    t6, t5, 16
+    srli    s1, s0, 16
+    or      t5, t5, t6
+    or      s0, s0, s1
+    sh      t5, 0(t2)
+    add     t2, s3, a3                  // next: its first pixel
+    sh      s0, 0(a0)
+    add     a3, a3, a4
+    LKIND   \c
+// Any other column, case by case: past the end, nothing in it, one pixel, an end pixel at a = 0,
+// more than one pixel between the ends. Whatever it has to draw goes to .Lb2x as two pixels
+// (the inside ones beyond those first, one by one), a dummy where there is no other: their
+// blends under the next column's set-up. Only the first column (above) and the one after a run
+// with nothing in it (.Lfg_skip) come here with no column with pixels before them, and those
+// two have pixels or are past i1; so a column with nothing in it here ends the line: the
+// columns with pixels are one run, as a column has them just when bot >= lo and top < last + 1,
+// and yc is monotonic in i (one rounding of a linear function of xi, itself rounded from i
+// + xoff), top and bot with it.
+.Lfgen\c:
+    feq.s   s3, ft0, fs0                // past i1
+    slt     s5, t1, t0                  // nothing in it
+    or      s3, s3, s5
+    bnez    s3, .Lfdone
+    bltz    s2, .Lfg_one\c              // one pixel
+    mul     a0, s2, a5
+    add     s7, t2, a5                  // the first inside pixel
+    add     a0, a0, s7                  // the last: (j1 - j0) on
+    mv      s3, a0                      // the inside pixels end there
+    bnez    a1, 1f
+    beq     s7, s3, 0f
+    mv      t2, s7                      // the first at a = 0: the first inside pixel instead
+    mv      a1, a6
+    add     s7, s7, a5
+    j       1f
+0:
+    mv      t2, sp                      // or the dummy
+1:
+    bnez    a2, 3f
+    beq     s7, s3, 2f
+    sub     s3, s3, a5                  // the last at 0: the last inside pixel instead
+    mv      a0, s3
+    mv      a2, a6
+    j       3f
+2:
+    mv      a0, sp
+3:
+    beq     s7, s3, .Lb2x\c
+4:
+    LBLEND  s7, a6                      // inside pixels left over, one by one
+    add     s7, s7, a5
+    bne     s7, s3, 4b
+    j       .Lb2x\c
+// A column of one pixel: cov = min(bot, last + 1) - max(top, lo).
+.Lfg_one\c:
+    fsub.s  fa7, fa5, fa3
+    fmadd.s fa7, fa7, ft5, ft6
+    fmin.s  fa7, fa7, ft8
+    fcvt.wu.s a1, fa7, rtz
+    mv      a0, sp
+    bnez    a1, .Lb2x\c
+    mv      t2, sp                      // a = 0: two dummies
+    j       .Lb2x\c
+
+// Three pixels: j0, j0 + 1 (at the inside pixels' a6) and j0 + 2, as .Lb2 with the middle one.
+.Lb3_\c:
+    fadd.s  fa0, ft0, ft1               // next: xi
+    lhu     t5, 0(t2)                   // first
+    add     s7, t2, a5
+    add     a0, s7, a5
+    lhu     s5, 0(s7)                   // middle
+    lhu     s0, 0(a0)                   // last
+    fmadd.s fa0, ft2, fa0, ft3          // yc
+    mul     t5, t5, a7
+    mul     s5, s5, a7
+    mul     s0, s0, a7
+    fsub.s  fa1, fa0, ft4               // top
+    fadd.s  fa2, fa0, ft4               // bot
+    fadd.s  ft0, ft0, ft7
+    and     t5, t5, t4                  // first's d
+    and     s5, s5, t4                  // middle's
+    and     s0, s0, t4                  // last's
+    fmax.s  fa3, fa1, ft9               // T
+    fmin.s  fa4, fa2, ft10              // B
+    fcvt.w.s t0, fa3, rdn               // j0
+    fcvt.w.s t1, fa4, rdn               // j1
+    fmin.s  fa5, fa2, ft11              // Bh
+    sub     t6, t3, t5
+    addi    s3, t0, 1
+    fcvt.s.w fa7, s3                    // j0 + 1
+    fcvt.s.w fa6, t1                    // j1
+    sub     s2, t1, s3                  // j1 - j0 - 1
+    sub     s1, t3, s0
+    fsub.s  fa7, fa7, fa3               // cf
+    fsub.s  fa6, fa5, fa6               // cl
+    fsub.s  fa0, fs0, ft0               // VAL
+    mul     s3, t0, a5
+    mul     t6, t6, a1                  // this column's a: read before the next's comes
+    mul     s1, s1, a2
+    fmadd.s fa7, fa7, ft5, ft6
+    fmadd.s fa6, fa6, ft5, ft6
+    sub     s6, t3, s5
+    srli    t6, t6, 5
+    srli    s1, s1, 5
+.if \c
+    fmin.s  fa7, fa7, ft8
+    fmin.s  fa6, fa6, ft8
+.endif
+    mul     s6, s6, a6
+    add     t5, t5, t6
+    fmin.s  fa4, fa7, fa0
+    fcvt.wu.s a1, fa7, rtz              // next: first's a
+    add     s0, s0, s1
+    fmin.s  fa4, fa4, fa6
+    fcvt.wu.s a2, fa6, rtz              // last's
+    srli    s6, s6, 5
+    and     t5, t5, t4
+    and     s0, s0, t4
+    fle.s   s4, ft7, fa4                // ok
+    add     s5, s5, s6
+    srli    t6, t5, 16
+    srli    s1, s0, 16
+    and     s5, s5, t4
+    or      t5, t5, t6
+    or      s0, s0, s1
+    srli    s6, s5, 16
+    sh      t5, 0(t2)
+    or      s5, s5, s6
+    add     t2, s3, a3                  // next: its first pixel
+    sh      s0, 0(a0)
+    add     a3, a3, a4
+    sh      s5, 0(s7)
+    LKIND   \c
+    j       .Lfgen\c
+
+// After a first column with nothing in it: the next ones' set-up only as far as j0, j1 (a3 a
+// column ahead) while they have nothing either and are before i1, then the rest of it.
+.Lfg_skip\c:
+    fadd.s  fa0, ft0, ft1               // xi
+    fadd.s  ft0, ft0, ft7
+    fmadd.s fa0, ft2, fa0, ft3          // yc
+    fsub.s  fa1, fa0, ft4               // top
+    fadd.s  fa2, fa0, ft4               // bot
+    flt.s   s4, ft0, fs0                // before i1
+    fmax.s  fa3, fa1, ft9               // T
+    fmin.s  fa4, fa2, ft10              // B
+    fcvt.w.s t0, fa3, rdn               // j0
+    fmin.s  fa5, fa2, ft11              // Bh
+    fcvt.w.s t1, fa4, rdn               // j1
+    fsub.s  fa0, fs0, ft0               // VAL
+    add     a3, a3, a4
+    slt     s3, t1, t0                  // nothing in it
+    and     s3, s3, s4
+    bnez    s3, .Lfg_skip\c
+    sub     t2, a3, a4                  // its pixel 0
+    addi    s3, t0, 1
+    fcvt.s.w fa7, s3                    // j0 + 1
+    sub     s2, t1, s3                  // j1 - j0 - 1
+    fcvt.s.w fa6, t1                    // j1
+    mul     s3, t0, a5
+    fsub.s  fa7, fa7, fa3               // cf
+    fsub.s  fa6, fa5, fa6               // cl
+    add     t2, t2, s3                  // its first pixel
+    fmadd.s fa7, fa7, ft5, ft6
+    fmadd.s fa6, fa6, ft5, ft6
+.if \c
+    fmin.s  fa7, fa7, ft8
+    fmin.s  fa6, fa6, ft8
+.endif
+    fmin.s  fa4, fa7, fa0
+    fcvt.wu.s a1, fa7, rtz              // first's a
+    fmin.s  fa4, fa4, fa6
+    fcvt.wu.s a2, fa6, rtz              // last's
+    fle.s   s4, ft7, fa4                // ok
+    LKIND   \c
+    j       .Lfgen\c
+.endm
+
+    LINEFAST 0
+    LINEFAST 1
+
+.Lfdone:
+    lw      s3, 28(sp)
+    lw      s4, 24(sp)
+    lw      s5, 20(sp)
+    lw      s6, 16(sp)
+    lw      s7, 12(sp)
+    flw     fs0, 8(sp)
+    lw      s0, 44(sp)
+    lw      s1, 40(sp)
+    lw      s2, 36(sp)
+    addi    sp, sp, 48
+    ret
     .size   globe_line_fpu, .-globe_line_fpu
 
 #endif
