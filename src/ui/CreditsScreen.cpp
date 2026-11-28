@@ -15,7 +15,7 @@ namespace {
 constexpr int TEXT_X = 40, TEXT_Y = 84, TEXT_W = 1200, LINE_H = 21, PARA_GAP = 9;
 constexpr int CHARS = TEXT_W / 12;  // Font0 at size 2: 12 pixels a character
 constexpr int BTN_X = 40, BTN_Y = 650, BTN_W = 300, BTN_H = 56;
-constexpr int PAGES = 2;
+constexpr int PAGES = 3;
 
 // A paragraph: a heading (shown in the section style) when it starts with '#'.
 const char *const kPage1[] = {
@@ -28,11 +28,6 @@ const char *const kPage1[] = {
     "BSD 3-Clause licence (its notice on the next page).",
     "Planets: elements after E.M. Standish (JPL); positions fitted to JPL Horizons "
     "(NASA/JPL-Caltech); magnitudes after Mallama and Hilton (2018).",
-    "Coastlines and land: made with Natural Earth. The Earth's colour: Blue Marble: Next "
-    "Generation, NASA Earth Observatory (Reto Stoeckli). Night lights: Black Marble 2016, NASA "
-    "Earth Observatory images by Joshua Stevens, using Suomi NPP VIIRS data from Miguel Roman, "
-    "NASA GSFC. Relief and sea depths: ETOPO 2022, NOAA National Centers for Environmental "
-    "Information (doi:10.25921/fd45-gt74), CC0. NASA and NOAA do not endorse Overpass.",
     "Satellite facts: Wikidata (CC0).",
     "Time zones: (c) OpenStreetMap contributors and timezone-boundary-builder, ODbL 1.0; zone "
     "rules from the IANA tz database. Place search: Open-Meteo; places from GeoNames (CC BY 4.0).",
@@ -42,6 +37,20 @@ const char *const kPage1[] = {
     "Arduino-ESP32 and ESP-IDF (Espressif, Apache License 2.0).",
 };
 const char *const kPage2[] = {
+    "#THE EARTH",
+    "Coastlines and land: made with Natural Earth.",
+    "The Earth's colour: Blue Marble: Next Generation, NASA Earth Observatory (Reto Stoeckli). "
+    "Night lights: Black Marble 2016, NASA Earth Observatory images by Joshua Stevens, using "
+    "Suomi NPP VIIRS data from Miguel Roman, NASA GSFC.",
+    "Relief and sea depths: ETOPO 2022, NOAA National Centers for Environmental Information "
+    "(doi:10.25921/fd45-gt74), CC0.",
+    "Clouds: derived from the NOAA/NESDIS Global Mosaic of Geostationary Satellite Imagery "
+    "(GMGSI), via NOAA nowCOAST. Contains modified EUMETSAT Meteosat data 2026 (CC BY 4.0) "
+    "and Himawari data from the Japan Meteorological Agency. When the fallback is used: "
+    "Contains modified EUMETSAT data 2026 (EUMETView, CC BY 4.0).",
+    "NASA, NOAA, EUMETSAT and JMA do not endorse Overpass.",
+};
+const char *const kPage3[] = {
     "#D3-CELESTIAL'S LICENCE",
     "Constellation lines from d3-celestial. Copyright (c) 2015, Olaf Frohn. All rights reserved.",
     "Redistribution and use in source and binary forms, with or without modification, are "
@@ -103,8 +112,10 @@ void draw() {
     int y = TEXT_Y;
     if (g_page == 0)
         for (const char *p : kPage1) y = paragraph(p, y);
-    else
+    else if (g_page == 1)
         for (const char *p : kPage2) y = paragraph(p, y);
+    else
+        for (const char *p : kPage3) y = paragraph(p, y);
     auto &c = screen::canvas();
     c.fillRoundRect(BTN_X, BTN_Y, BTN_W, BTN_H, 10, theme::BTN);
     c.setFont(&fonts::Font0);
