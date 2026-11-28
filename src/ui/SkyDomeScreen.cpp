@@ -987,3 +987,14 @@ void skyDomeLeave() {
     screen::setLiveRect(0, 0, 0, 0);
     screen::pagesEnd();
 }
+
+// --- Pass alerts (M5, src/app/Alerts.cpp) ------------------------------------------------------
+// Kept to itself at the end, for the merge with the dome's own work.
+bool skyDomeGoLive() {
+    if (!g || !live()) return false;
+    g->simJd = astro::jdFromUnix((double)time(nullptr));
+    g->speed = 0;
+    g->playing = true;
+    redraw();
+    return true;
+}
