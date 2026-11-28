@@ -1374,6 +1374,13 @@ bool skyDomeGoLive() {
     g->simJd = astro::jdFromUnix((double)time(nullptr));
     g->speed = 0;
     g->playing = true;
+    // Zoomed in and looking elsewhere: following again, gliding to the satellite (the Follow
+    // button's way), so "go Live at rise" finds it at the centre whatever the zoom.
+    if (!g->view.follow) {
+        float su, sv;
+        if (satUnitAt(g->simJd, su, sv)) sky::startFollow(g->view, su, sv);
+        else g->view.follow = true;
+    }
     redraw();
     return true;
 }
