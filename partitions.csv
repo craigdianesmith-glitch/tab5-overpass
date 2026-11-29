@@ -1,4 +1,7 @@
 # Overpass partition table, 16 MB flash.
+# EXPERIMENT (29 Nov, branch earth640): the Earth texture at 640 a face (10.04 MB) - the app cut
+# from 6 MB to 4.75 MB (the image is 3.0 MB), the unused clouds partition gone, storage moved
+# (clearing the element cache once; the facts are compiled in). The notes below are the 512 layout's.
 # The app has 6 MB (the image is about 2.4 MB; sounds and voice are to come). The coredump
 # follows it, as in overhead. "storage" is LittleFS: the CelesTrak element cache and the facts
 # file. "earth" is the globe's Earth texture (docs/EARTH_TEXTURE.md: tools/gen_earth.py makes
@@ -10,8 +13,7 @@
 # Name,   Type, SubType,  Offset,   Size,     Flags
 nvs,      data, nvs,      0x9000,   0x5000,
 otadata,  data, ota,      0xe000,   0x2000,
-app0,     app,  factory,  0x10000,  0x600000,
-coredump, data, coredump, 0x610000, 0x10000,
-storage,  data, spiffs,   0x620000, 0x100000,
-earth,    data, 0x40,     0x720000, 0x6A0000,
-clouds,   data, 0x41,     0xDC0000, 0x1A0000,
+app0,     app,  factory,  0x10000,  0x4C0000,
+coredump, data, coredump, 0x4D0000, 0x10000,
+storage,  data, spiffs,   0x4E0000, 0x100000,
+earth,    data, 0x40,     0x5E0000, 0xA20000,

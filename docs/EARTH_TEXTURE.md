@@ -15,10 +15,10 @@ clouds go over the texture in the same kernel, on the same faces and indices (do
 
 | | |
 |---|---|
-| File | `earth.bin`, 6,754,496 bytes (6.44 MiB): an 8 KB header, then the levels |
+| File | `earth.bin`, 10,529,984 bytes (10.04 MiB): an 8 KB header, then the levels (640 a face since 29 Nov 2026; 6,754,496 at 512) |
 | Map | a cube map, gen_coastlines.py's faces and axes, each face warped to near-equal area |
-| Level 0 | 512 x 512 texels a face plus a 1-texel border (514 x 514 stored), 6,340,704 bytes; texels 15-21 km |
-| Level 1 | 128 x 128 a face plus border (130 x 130), 405,600 bytes; texels 60-83 km, for distant views |
+| Level 0 | 640 x 640 texels a face plus a 1-texel border (642 x 642 stored), 9,891,936 bytes; texels 12-17 km |
+| Level 1 | 160 x 160 a face plus border (162 x 162), 629,856 bytes; texels 48-66 km, for distant views |
 | Texel | 4 bytes, one aligned `uint32_t`: RGB565 day colour, relief code (8 bits), lights (8 bits) |
 | Relief | the code indexes a 256-entry table of (alpha, beta, land, 0) floats: the shown slope in the face's axes, and land 1 / water 0 |
 | Fetch | one division (the one landCoverage had), 8 flops for the warp, 4 halfword and 4-8 byte loads; on the P4 about 120 instructions a ray more than the flat colours with everything on (section 7) |
@@ -100,7 +100,7 @@ is centred at `s = (2 i - 1) / N - 1`, i = 0 .. N + 1; i = 0 and i = N + 1 are t
 past the face's edge.
 
 Texel (f, j, i) of level L is the `uint32_t` at byte `offset[L] + 4 (f stride^2 + j stride + i)`
-from the file's start (`kOffset0` = 8192, `kOffset1` = 6,348,896).
+from the file's start (`kOffset0` = 8192, `kOffset1` = 9,900,128; at 512, 6,348,896).
 
 ### 4.4 The fetch, step by step
 ```
@@ -119,15 +119,17 @@ x  = a r;  q = fma(K1, x x, K0);  iu = (int) fma(x, q, Koff)     // 4 flops + fc
 i0 = iu >> 8,  tx = iu & 255  (and the same for b: j0, ty)
 addr = base[L][f] + 4 (j0 stride + i0);  words at addr, addr + 4, addr + 4 stride, addr + 4 stride + 4
 ```
-Level 0: K0 = 78643.2, K1 = -13107.2, Koff = 65664, stride 514. Level 1: K0 = 19660.8,
-K1 = -3276.8, Koff = 16512, stride 130. iu stays below 2^24, so the float is exact enough;
+Level 0: K0 = 98304, K1 = -16384, Koff = 82048, stride 642. Level 1: K0 = 24576,
+K1 = -4096, Koff = 20608, stride 162. (At 512: level 0 K0 = 78643.2, K1 = -13107.2, Koff = 65664,
+stride 514; level 1 K0 = 19660.8, K1 = -3276.8, Koff = 16512, stride 130.) The device reads N and the
+strides from the header and works these out; nothing in the code is fixed to a size. iu stays below 2^24, so the float is exact enough;
 no fmin/fmax is needed (m is never 0 and |x| <= 1 up to rounding, which keeps i0 <= N).
 
 ### 4.5 On the device (lib/globe: shadeTexK, globe_shade_tex_fpu)
 Five bits of fraction rather than eight (the colour's blend has room for 5-bit weights, and the
 others share them): `kw0 = 16 N C0, kw1 = 16 N C1, koff = 16 N + 16`,
 `iu = (int) fma(x, fma(kw1, x x, kw0), koff)`, `i0 = iu >> 5, fu = iu & 31` (and j0, fv), the
-texel `face[f] + j0 * 4 stride + 4 i0`, the next row `+ 4 stride` (2,056 bytes on level 0: past a
+texel `face[f] + j0 * 4 stride + 4 i0`, the next row `+ 4 stride` (2,568 bytes on level 0 at 640; 2,056 at 512: past a
 load's 12-bit offset, so a second pointer). The weights, whole numbers summing to 32:
 `w11 = (fu fv) >> 5, w01 = fu - w11, w10 = fv - w11, w00 = 32 - fu - fv + w11`. `r = 1 / m` is
 the one division; the face and its axes as 4.1 (a negative component at -0.0 counts as positive,
@@ -412,8 +414,13 @@ about 0.9) would also be cheap: one compare and a second set of constants.
 
 ## 9. Where it lives
 
-Decided 28 Nov 2026: its own `earth` data partition (subtype 0x40) at 0x720000, 0x6A0000
-bytes, app0 cut to 6 MB (partitions.csv). `tools/flash_earth.sh PORT earth.bin` writes it once;
+Changed 29 Nov 2026, for 640 a face (10.04 MiB): `earth` (subtype 0x40) at 0x5E0000, 0xA20000
+bytes; app0 cut to 4.75 MB (0x4C0000; the image is 3.0 MB), coredump at 0x4D0000, `storage` moved
+to 0x4E0000 (its element cache fetched again once; the facts are compiled in), and the unused
+`clouds` partition gone. On the spare Tab5 at 640 with clouds: the outside view about 80 ms a
+frame (79 at 512), the satellite's view about 50 (46); the live clouds' cube follows the texture
+(OVERPASS_CLOUD_N0=640: CLOUDS.md), its build 2.0 s -> 3.1 s. Before that, decided 28 Nov 2026:
+its own `earth` data partition at 0x720000, 0x6A0000 bytes, app0 cut to 6 MB (partitions.csv). `tools/flash_earth.sh PORT earth.bin` writes it once;
 `src/data/EarthData.cpp` maps it at boot with `esp_partition_mmap` and checks the header (on the
 spare Tab5: mapped at 0x40250000). The globe's first visit copies it into the PSRAM (6.4 MB,
 64-byte aligned, timed in the log: `[earth] copied into the PSRAM in ...`) and reads the copy;
