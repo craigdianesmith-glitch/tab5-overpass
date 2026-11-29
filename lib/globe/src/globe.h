@@ -38,6 +38,13 @@ inline Vec3f normalize(Vec3f a) {
 Vec3f fromLatLon(float latDeg, float lonDeg);
 void toLatLon(Vec3f dir, float& latDeg, float& lonDeg);
 
+// The chase view's model for a NORAD number: the ISS (Zarya, 25544) and Tiangong (Tianhe, 48274)
+// their own, the rest a generic satellite.
+constexpr uint8_t kModelGeneric = 0, kModelIss = 1, kModelTiangong = 2;
+inline uint8_t kModelFor(uint32_t norad) {
+    return norad == 25544 ? kModelIss : norad == 48274 ? kModelTiangong : kModelGeneric;
+}
+
 // --- What is drawn -------------------------------------------------------------------------
 constexpr int kMaxTrack = 512;
 
@@ -56,6 +63,9 @@ struct Scene {
     bool hasHome = false;
     Vec3f home;              // the observer's direction (unit)
     float gmstRad = 0;       // turns the star field with the sky
+    // The chase view's model: 0 a generic satellite, 1 the ISS, 2 Tiangong (buildScene() sets it
+    // from the NORAD number: kModelFor()).
+    uint8_t satModel = 0;
 
     // The ground track, -1 orbit to +1 orbit at even steps. Points [0, trackNow) are in the
     // past, [trackNow, trackCount) in the future; the line joins them through the current
@@ -316,7 +326,7 @@ struct OverlayItem {
     enum : uint8_t { kLine, kCircle, kConvex };
 };
 struct OverlayList {
-    static constexpr int kMaxDots = 1400, kMaxItems = 4096, kMaxPolys = 16;
+    static constexpr int kMaxDots = 1400, kMaxItems = 4096, kMaxPolys = 48;  // polys: the ISS model 22 faces (29 Nov)
     // The list sorted into bins of binRows rows (buildOverlay's bandRows): drawOverlay() of a band
     // that is one bin (from a multiple of binRows, binRows tall or to the frame's foot) walks
     // only what touches it, in the list's order; any other band, the whole list.

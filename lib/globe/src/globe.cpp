@@ -1183,9 +1183,13 @@ void satAxes(const Scene& s, Vec3f& along, Vec3f& across, Vec3f& up) {
     across = cross(along, up);
 }
 
-// A small flat-shaded model: a body box and two solar wings on a truss across the track,
-// the wings turned to face the Sun. Drawn far side first. Its size is a symbol's (a fixed
-// share of the distance from the eye), not the satellite's own.
+// The chase view's model, flat-shaded, lit by the Sun (dim in the Earth's shadow): boxes and
+// flat panels, drawn far side first. Its size is a symbol's (a fixed share of the distance from
+// the eye), not the satellite's own. Three: a generic satellite (a body and two wings on a truss
+// across the track); the ISS (its truss across the track with four pairs of gold arrays at each
+// end, the modules along the track, white radiators); Tiangong (the T of Tianhe along the track
+// and the two labs across it, a large blue pair of arrays at each lab's end, a ship docked aft).
+// Arrays turn about the axis they hang from to face the Sun, as the real ones track it.
 void drawSatelliteModel(const Scene& s, const Camera& cam, Emitter& em) {
     Vec3f al, ac, up;
     satAxes(s, al, ac, up);
@@ -1204,33 +1208,100 @@ void drawSatelliteModel(const Scene& s, const Camera& cam, Emitter& em) {
         bool panel;
         float depth;
     };
-    Face faces[8];
+    // Static, not on the stack: 32 faces are 2.5 KB, and the Tab5's loop task, which builds the
+    // overlay (GlobeScreen: core 1 only), has about 2 KB to spare (on its stack they overflowed
+    // it, 29 Nov). The ISS takes 22, Tiangong 21.
+    constexpr int kMaxFaces = 32;
+    static Face faces[kMaxFaces];
     int nf = 0;
-    const Rgb body = rgb(0xdfe3e8), panel = rgb(0x3d6fb3);
-    // The body: +-1.3 along, +-0.8 across and up.
-    const Vec3f ax[3] = {al * (1.3f * b), ac * (0.8f * b), up * (0.8f * b)};
-    for (int k = 0; k < 3; ++k) {
-        for (int sgn = -1; sgn <= 1; sgn += 2) {
-            const Vec3f n = normalize(ax[k]) * (float)sgn;
-            const Vec3f fc = C + ax[k] * (float)sgn;
-            if (dot(n, cam.eye - fc) <= 0) continue;  // facing away
-            const Vec3f a = ax[(k + 1) % 3], c = ax[(k + 2) % 3];
-            Face& f = faces[nf++];
-            f.v[0] = fc - a - c, f.v[1] = fc + a - c, f.v[2] = fc + a + c, f.v[3] = fc - a + c;
-            f.n = n, f.colour = body, f.panel = false;
-        }
-    }
-    // The wings: across the track 1.6 .. 5.6 either side, 1.1 wide, facing the Sun.
-    Vec3f pn = sun - ac * dot(sun, ac);
-    pn = length(pn) > 1e-3f ? normalize(pn) : up;
-    const Vec3f w = cross(pn, ac) * (1.1f * b);
-    for (int sgn = -1; sgn <= 1; sgn += 2) {
-        const Vec3f i0 = C + ac * (1.6f * b * sgn), i1 = C + ac * (5.6f * b * sgn);
+    // A box: its centre and three half-extent vectors (at right angles); the faces towards the eye.
+    auto box = [&](Vec3f c, Vec3f hx, Vec3f hy, Vec3f hz, Rgb colour) {
+        const Vec3f ax[3] = {hx, hy, hz};
+        for (int k = 0; k < 3; ++k)
+            for (int sgn = -1; sgn <= 1; sgn += 2) {
+                if (nf >= kMaxFaces) return;
+                const Vec3f n = normalize(ax[k]) * (float)sgn;
+                const Vec3f fc = c + ax[k] * (float)sgn;
+                if (dot(n, cam.eye - fc) <= 0) continue;  // facing away
+                const Vec3f a = ax[(k + 1) % 3], d = ax[(k + 2) % 3];
+                Face& f = faces[nf++];
+                f.v[0] = fc - a - d, f.v[1] = fc + a - d, f.v[2] = fc + a + d, f.v[3] = fc - a + d;
+                f.n = n, f.colour = colour, f.panel = false;
+            }
+    };
+    // A flat panel: its centre, half its length and half its width (vectors), its normal; seen
+    // from either side.
+    auto panel = [&](Vec3f c, Vec3f hl, Vec3f hw, Vec3f n, Rgb colour, bool cells) {
+        if (nf >= kMaxFaces) return;
         Face& f = faces[nf++];
-        f.v[0] = i0 - w, f.v[1] = i1 - w, f.v[2] = i1 + w, f.v[3] = i0 + w;
-        f.n = dot(pn, cam.eye - (i0 + i1) * 0.5f) >= 0 ? pn : pn * -1.0f;
-        f.colour = panel, f.panel = true;
+        f.v[0] = c - hl - hw, f.v[1] = c + hl - hw, f.v[2] = c + hl + hw, f.v[3] = c - hl + hw;
+        f.n = dot(n, cam.eye - c) >= 0 ? n : n * -1.0f;
+        f.colour = colour, f.panel = cells;
+    };
+    // An array's normal when it turns about `axis` to face the Sun, and the direction it spreads
+    // in (in its plane, square to the axis).
+    auto sunFacing = [&](Vec3f axis, Vec3f& n, Vec3f& spread) {
+        n = sun - axis * dot(sun, axis);
+        n = length(n) > 1e-3f ? normalize(n) : up;
+        spread = cross(n, axis);
+    };
+
+    if (s.satModel == kModelIss) {
+        // Metres times u: the truss, 110 m, spans 8.8 b, the largest of the three (it is).
+        const float u = 0.08f * b;
+        const Rgb truss = rgb(0xaab0b8), module = rgb(0xe6e9ed), gold = rgb(0xc8953c), radiator = rgb(0xf2f4f6);
+        box(C, ac * (55 * u), al * (1.6f * u), up * (1.6f * u), truss);
+        // The modules along the track: the US segment forward, the Russian aft, Kibo and Columbus
+        // across at the front.
+        box(C + al * (8 * u), al * (16 * u), ac * (2.2f * u), up * (2.2f * u), module);
+        box(C - al * (22 * u), al * (14 * u), ac * (2.0f * u), up * (2.0f * u), module);
+        box(C + al * (20 * u), ac * (11 * u), al * (2.2f * u), up * (2.2f * u), module);
+        // The radiators: hanging below the truss either side of the middle.
+        for (int sgn = -1; sgn <= 1; sgn += 2)
+            panel(C + ac * (22 * u * sgn) - up * (10 * u), up * (8 * u), ac * (4 * u), al, radiator, false);
+        // The arrays: at each end, two places along the truss, a wing either way from it.
+        Vec3f n, spread;
+        sunFacing(ac, n, spread);
+        for (int sgn = -1; sgn <= 1; sgn += 2)
+            for (float at : {38.0f, 50.0f})
+                for (int way = -1; way <= 1; way += 2)
+                    panel(C + ac * (at * u * sgn) + spread * (19 * u * way), spread * (16 * u), ac * (5.5f * u), n, gold,
+                          true);
+    } else if (s.satModel == kModelTiangong) {
+        // Metres times u: the labs' arrays, tip to tip about 58 m, span about 5.8 b.
+        const float u = 0.1f * b;
+        const Rgb module = rgb(0xe2e5e9), blue = rgb(0x3f63a8), ship = rgb(0xc9ccd0);
+        box(C, al * (1.6f * u), ac * (1.6f * u), up * (1.6f * u), module);                      // the node
+        box(C - al * (9 * u), al * (7.5f * u), ac * (2.1f * u), up * (2.1f * u), module);       // Tianhe
+        box(C - al * (21 * u), al * (4.5f * u), ac * (1.4f * u), up * (1.4f * u), ship);        // a ship aft
+        for (int sgn = -1; sgn <= 1; sgn += 2)
+            box(C + ac * (10.5f * u * sgn), ac * (8.9f * u), al * (2.1f * u), up * (2.1f * u), module);  // the labs
+        Vec3f n, spread;
+        sunFacing(ac, n, spread);
+        for (int sgn = -1; sgn <= 1; sgn += 2)
+            for (int way = -1; way <= 1; way += 2)
+                panel(C + ac * (17.5f * u * sgn) + spread * (15 * u * way), spread * (13 * u), ac * (2.4f * u), n, blue, true);
+        // Tianhe's own smaller pair, aft.
+        Vec3f n2, spread2;
+        sunFacing(al, n2, spread2);
+        for (int way = -1; way <= 1; way += 2)
+            panel(C - al * (13 * u) + spread2 * (8 * u * way), spread2 * (5.5f * u), al * (1.5f * u), n2, blue, true);
+    } else {
+        const Rgb body = rgb(0xdfe3e8), wing = rgb(0x3d6fb3);
+        // The body: +-1.3 along, +-0.8 across and up.
+        box(C, al * (1.3f * b), ac * (0.8f * b), up * (0.8f * b), body);
+        // The wings: across the track 1.6 .. 5.6 either side, 1.1 wide, facing the Sun.
+        Vec3f pn = sun - ac * dot(sun, ac);
+        pn = length(pn) > 1e-3f ? normalize(pn) : up;
+        const Vec3f w = cross(pn, ac) * (1.1f * b);
+        for (int sgn = -1; sgn <= 1; sgn += 2)
+            panel(C + ac * (3.6f * b * sgn), ac * (2.0f * b), w, pn, wing, true);
+        // The truss, under everything.
+        float x0, y0, x1, y1;
+        if (project(cam, C - ac * (5.6f * b), x0, y0) && project(cam, C + ac * (5.6f * b), x1, y1))
+            em.line(x0, y0, x1, y1, to565(0x8a96a3), 1.0f, 2.0f);
     }
+
     for (int i = 0; i < nf; ++i) {
         const Vec3f c = (faces[i].v[0] + faces[i].v[2]) * 0.5f;
         faces[i].depth = length(c - cam.eye);
@@ -1238,10 +1309,6 @@ void drawSatelliteModel(const Scene& s, const Camera& cam, Emitter& em) {
     for (int i = 1; i < nf; ++i)  // farthest first
         for (int j = i; j > 0 && faces[j - 1].depth < faces[j].depth; --j) std::swap(faces[j - 1], faces[j]);
 
-    // The truss first, under everything.
-    float x0, y0, x1, y1;
-    if (project(cam, C - ac * (5.6f * b), x0, y0) && project(cam, C + ac * (5.6f * b), x1, y1))
-        em.line(x0, y0, x1, y1, to565(0x8a96a3), 1.0f, 2.0f);
     for (int i = 0; i < nf; ++i) {
         const Face& f = faces[i];
         float xs[4], ys[4];

@@ -38,6 +38,7 @@ bool buildScene(const astro::Satellite& sat, const astro::Observer& home, double
     s.hasHome = !std::isnan(home.latDeg) && !std::isnan(home.lonDeg);
     if (s.hasHome) s.home = unitF(astro::observerEcef(home));
 
+    s.satModel = kModelFor(sat.norad());
     astro::Vec3 r, v;
     s.satValid = sat.at(jd, r, v);
     if (s.satValid) {
