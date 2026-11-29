@@ -592,6 +592,10 @@ void setup() {
         Serial.println("[setup] display canvas unavailable");
     }
     screen::setRotation(g_rotation);
+    // The globe's Earth texture, if written; the splash's Earth drawn from it on core 0 while the
+    // rest of the boot goes on (Splash.h).
+    earthdata::begin();
+    splashPrepare();
 
     Settings s = loadSettings();
     // Credentials set on the device win; secrets.h is a dev build's fallback.
@@ -653,7 +657,6 @@ void setup() {
     AppState::setUiOwnsWifi(!haveCredentials || reopenWifi);
     clouddata::begin();  // live clouds: the cached map, if one was written (before the net task uses it)
     net::start();
-    earthdata::begin();  // the globe's Earth texture, if its partition has been written
     predictor::start();
 
     if (reopenWifi) {

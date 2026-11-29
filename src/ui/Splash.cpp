@@ -5,6 +5,15 @@
 
 #include <math.h>
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
+
+#include <new>
+
+#include "app/Alerts.h"
+#include "data/EarthData.h"
+#include "globe.h"
 #include "overpass_config.h"
 #include "screen.h"
 #include "ui/Theme.h"
@@ -40,7 +49,10 @@ constexpr int TITLE_Y = 170;                   // the title's middle
 constexpr int TITLE_BOX_X = 240, TITLE_BOX_W = 800, TITLE_BOX_Y = 120, TITLE_BOX_H = 100;
 constexpr int STATUS_X = 140, STATUS_W = 1000, STATUS_Y = 250, STATUS_H = 24;  // the status line's box
 constexpr uint32_t TITLE_FADE_MS = 1200;
-constexpr int SAT_W = 46, SAT_H = 16;         // the satellite's box, centred on its position
+// The satellite's box, centred on its position: the ISS model (globe::drawModelAt) about 84 px
+// across at any heading (until 30 Nov a flat 46 x 16 sprite).
+constexpr int SAT_W = 104, SAT_H = 104;
+constexpr float SAT_SPAN = 84.0f, SAT_TILT = 50.0f;
 
 // The background as drawn, kept to wipe the satellite and the title back to:
 // a second canvas over a PSRAM buffer, the orbit's trail drawn into it too.
@@ -48,7 +60,16 @@ uint16_t *g_backBuf = nullptr;
 M5Canvas *g_back = nullptr;
 bool g_shown = false;  // the splash's last frame is on the screen, for splashStatus()
 
+// With the Earth texture: the Earth drawn by the globe (from outside, low over West Africa in the
+// morning, the horizon near the foot of the screen), and each column's top of the Earth and its
+// glow found in the picture (g_limb). Without it, the flat circle below.
+int16_t *g_limb = nullptr;
+
 float limbY(float x) {
+    if (g_limb) {
+        const int xi = x < 0 ? 0 : x > W - 1 ? W - 1 : (int)x;
+        return g_limb[xi];
+    }
     float dx = x - EARTH_CX;
     return EARTH_CY - sqrtf((float)EARTH_R * EARTH_R - dx * dx);
 }
@@ -92,8 +113,107 @@ uint32_t nextRand() {
     return g_seed >> 8;
 }
 
-void drawBackground(M5Canvas &c) {
-    c.fillScreen(SKY);
+// The textured Earth, drawn on a task of its own (the globe's Earth wants a few KB of stack, more
+// than setup()'s loop task has to spare), into the background buffer; its scene and working rows
+// in the PSRAM. Done: the limb table filled. About 0.1-0.2 s, once, at boot.
+struct EarthJob {
+    globe::Scene *scene;
+    globe::EarthScratch *scratch;
+    uint16_t *pixels;
+    SemaphoreHandle_t done;
+};
+
+extern volatile uint32_t g_jobDoneMs;
+void earthTask(void *arg) {
+    auto *job = (EarthJob *)arg;
+    globe::Scene &s = *job->scene;
+    // The satellite 420 km over 28 N 5 W, heading a little south of east; the Sun high over the
+    // Gulf of Guinea: the Sahara's edge, the Atlantic coast and the Canaries under the horizon.
+    const globe::Vec3f up = globe::fromLatLon(28.0f, -5.0f);
+    const globe::Vec3f north0{0, 0, 1};
+    const globe::Vec3f north = globe::normalize(north0 - up * globe::dot(north0, up));
+    const globe::Vec3f east = globe::cross(north, up) * -1.0f;
+    const float head = 95.0f * (float)M_PI / 180.0f;
+    s.satValid = true;
+    s.sat = up * (1.0f + 420.0f / 6371.0f);
+    s.satVel = globe::normalize(north * cosf(head) + east * sinf(head));
+    s.sun = globe::fromLatLon(-20.0f, 0.0f);
+    s.hasHome = false;
+    s.trackCount = 0;
+    globe::View v;
+    v.mode = globe::ViewMode::Chase;
+    v.pitchDeg = -20.0f;  // 10 degrees above the satellite: its horizon low and wide
+    v.shiftY = 255.0f;    // the horizon at about y 585 in the middle, the old splash's place
+    globe::Style st;
+    st.earth = earthdata::bytes();
+    st.space = 0x0E121A;  // the splash's sky (SKY)
+    const globe::Frame f{job->pixels, W, H, W, true};
+    globe::renderEarth(s, v, f, 0, H, &st, job->scratch);
+    g_jobDoneMs = millis();
+    xSemaphoreGive(job->done);
+    vTaskDelete(nullptr);
+}
+
+EarthJob g_job{};
+uint32_t g_jobStart = 0;
+volatile uint32_t g_jobDoneMs = 0;
+bool g_jobStarted = false;
+
+// Started early in setup() (splashPrepare), so the drawing runs on core 0 while the rest of the
+// boot goes on; finished (waited for) when the splash starts.
+void startTexturedEarth(uint16_t *pixels) {
+    if (!earthdata::bytes() || !pixels) return;
+    g_jobStart = millis();
+    g_job.scene = (globe::Scene *)heap_caps_malloc(sizeof(globe::Scene), MALLOC_CAP_SPIRAM);
+    g_job.scratch = (globe::EarthScratch *)heap_caps_malloc(sizeof(globe::EarthScratch), MALLOC_CAP_SPIRAM);
+    g_limb = (int16_t *)heap_caps_malloc(W * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    g_job.pixels = pixels;
+    g_job.done = xSemaphoreCreateBinary();
+    if (g_job.scene && g_job.scratch && g_limb && g_job.done) {
+        new (g_job.scene) globe::Scene;
+        g_jobStarted = xTaskCreatePinnedToCore(earthTask, "splashEarth", 12288, &g_job, 5, nullptr, 0) == pdPASS;
+    }
+    if (!g_jobStarted) {
+        if (g_job.done) vSemaphoreDelete(g_job.done);
+        heap_caps_free(g_job.scene);
+        heap_caps_free(g_job.scratch);
+        heap_caps_free(g_limb);
+        g_job = EarthJob{};
+        g_limb = nullptr;
+    }
+}
+
+bool finishTexturedEarth(uint16_t *pixels) {
+    if (!g_jobStarted) return false;
+    g_jobStarted = false;
+    if (xSemaphoreTake(g_job.done, pdMS_TO_TICKS(3000)) != pdTRUE) {
+        // Not done in 3 s (never seen): the task may still be drawing into these, so they are
+        // left to it rather than freed; the flat Earth instead.
+        Serial.println("[splash] the textured Earth took too long; the flat one instead");
+        g_limb = nullptr;
+        return false;
+    }
+    vSemaphoreDelete(g_job.done);
+    heap_caps_free(g_job.scene);
+    heap_caps_free(g_job.scratch);
+    g_job = EarthJob{};
+    // Each column's first pixel that isn't the sky (the column's top pixel, space as the globe
+    // rounds it): the glow's top, where the Earth begins.
+    for (int x = 0; x < W; ++x) {
+        const uint16_t sky = pixels[x];
+        int y = 0;
+        while (y < H && pixels[(size_t)y * W + x] == sky) ++y;
+        g_limb[x] = (int16_t)y;
+    }
+    Serial.printf("[splash] the Earth from the texture: drawn in %u ms, wanted %u ms after its start; horizon at y "
+                  "%d (middle), %d and %d (edges)\n",
+                  (unsigned)(g_jobDoneMs - g_jobStart), (unsigned)(millis() - g_jobStart), g_limb[W / 2], g_limb[0],
+                  g_limb[W - 1]);
+    return true;
+}
+
+void drawBackground(M5Canvas &c, bool textured) {
+    if (!textured) c.fillScreen(SKY);
     g_seed = 0x0B5E55EDu;
     for (int i = 0; i < 60; i++) {
         int x = nextRand() % W, y = nextRand() % 560;
@@ -108,10 +228,13 @@ void drawBackground(M5Canvas &c) {
             c.drawPixel(x, y, col);
         }
     }
-    // The atmosphere: a soft halo, then a thin bright rim at the limb.
-    c.fillCircle(EARTH_CX, EARTH_CY, EARTH_R + 10, HALO);
-    c.fillCircle(EARTH_CX, EARTH_CY, EARTH_R + 3, RIM);
-    c.fillCircle(EARTH_CX, EARTH_CY, EARTH_R, EARTH);
+    // The atmosphere: a soft halo, then a thin bright rim at the limb (the textured Earth has
+    // its own).
+    if (!textured) {
+        c.fillCircle(EARTH_CX, EARTH_CY, EARTH_R + 10, HALO);
+        c.fillCircle(EARTH_CX, EARTH_CY, EARTH_R + 3, RIM);
+        c.fillCircle(EARTH_CX, EARTH_CY, EARTH_R, EARTH);
+    }
     // The orbit, dim, only where it is above the Earth.
     float px = 0, py = 0;
     bool have = false;
@@ -142,7 +265,16 @@ void restore(int x, int y, int w, int h) {
     screen::markDirty(x, y, w, h);
 }
 
-void drawSatellite(int cx, int cy) {
+// The ISS in 3D: the globe's model, flying along the orbit (heading: radians, 0 to the right,
+// pi/2 up the screen), seen from above and a little behind, lit from the upper left.
+void drawSatellite(int cx, int cy, float heading) {
+    const globe::Frame f{(uint16_t *)screen::canvas().getBuffer(), W, H, W, true};
+    globe::drawModelAt(f, globe::kModelIss, (float)cx, (float)cy, SAT_SPAN, heading, SAT_TILT);
+    screen::markDirty(cx - SAT_W / 2, cy - SAT_H / 2, SAT_W, SAT_H);
+}
+
+// The flat sprite drawn before 30 Nov (kept for a splash with no globe model).
+[[maybe_unused]] void drawSatelliteFlat(int cx, int cy) {
     auto &c = screen::canvas();
     // Two panels on struts either side of a small body.
     c.drawFastHLine(cx - 9, cy, 18, BODY_SHADE);
@@ -183,8 +315,13 @@ float ease(float u) { return 0.5f - 0.5f * cosf((float)M_PI * u); }
 
 }  // namespace
 
+void splashPrepare() {
+    if (!g_backBuf) g_backBuf = (uint16_t *)heap_caps_aligned_alloc(64, (size_t)W * H * 2, MALLOC_CAP_SPIRAM);
+    startTexturedEarth(g_backBuf);
+}
+
 void splashPlay(bool (*stopEarly)(), uint32_t maxMs) {
-    g_backBuf = (uint16_t *)heap_caps_aligned_alloc(64, (size_t)W * H * 2, MALLOC_CAP_SPIRAM);
+    if (!g_backBuf) g_backBuf = (uint16_t *)heap_caps_aligned_alloc(64, (size_t)W * H * 2, MALLOC_CAP_SPIRAM);
     if (g_backBuf == nullptr) {
         return;  // no splash rather than no boot
     }
@@ -192,12 +329,14 @@ void splashPlay(bool (*stopEarly)(), uint32_t maxMs) {
     g_back->setColorDepth(16);
     g_back->setBuffer(g_backBuf, W, H, 16);
 
+    const bool textured = finishTexturedEarth(g_backBuf);
     findVisibleArc();
-    drawBackground(*g_back);
+    drawBackground(*g_back, textured);
     memcpy(screen::canvas().getBuffer(), g_backBuf, (size_t)W * H * 2);
     screen::markAllDirty();
     screen::flush();
     g_shown = true;
+    passalerts::playStartup();  // Sputnik's beeps, unless muted or quiet hours
 
     // The satellite rises just clear of the limb and sets just short of it.
     float t0 = g_tRise + 0.02f, t1 = g_tSet - 0.02f;
@@ -232,8 +371,11 @@ void splashPlay(bool (*stopEarly)(), uint32_t maxMs) {
             drawStatusLine(version, alpha);
             lastAlpha = alpha;
         }
-        // The satellite last: the title's box is wiped to the background.
-        drawSatellite(satX, satY);
+        // The satellite last: the title's box is wiped to the background. Its heading along the
+        // orbit, a little further on.
+        float ax, ay;
+        orbitPoint(t + 0.01f, ax, ay);
+        drawSatellite(satX, satY, atan2f(-(ay - y), ax - x));
         screen::flush();
         workUs += micros() - frameStart;
         frames++;
@@ -266,6 +408,8 @@ void splashStatus(const String &text) {
 
 void splashDone() {
     g_shown = false;
+    heap_caps_free(g_limb);
+    g_limb = nullptr;
     delete g_back;
     g_back = nullptr;
     heap_caps_free(g_backBuf);

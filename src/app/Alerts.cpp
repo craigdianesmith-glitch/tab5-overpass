@@ -27,8 +27,10 @@ constexpr uint32_t BANNER_MS = 20000;
 constexpr uint32_t CHECK_MS = 1000;
 constexpr uint16_t BANNER_BG = theme::rgb(0x1a, 0x26, 0x34);
 
-int16_t *g_sound[2] = {nullptr, nullptr};
-size_t g_soundLen[2] = {0, 0};
+// Chime, Rise, Sputnik (the boot's), in alerts::Sound's order.
+constexpr int kSounds = 3;
+int16_t *g_sound[kSounds] = {nullptr, nullptr, nullptr};
+size_t g_soundLen[kSounds] = {0, 0, 0};
 bool g_speakerOk = false;
 
 alerts::Schedule g_schedule;
@@ -176,7 +178,7 @@ bool quietNow(const AlertPrefs &p, time_t now) {
 }
 
 void play(alerts::Sound s, uint8_t volumePct) {
-    const int i = s == alerts::Sound::Chime ? 0 : 1;
+    const int i = (int)s;
     if (!g_speakerOk || !g_sound[i]) return;
     M5.Speaker.setVolume((uint8_t)(volumePct * 255 / 100));
     // Channel 0, any sound playing there cut: queued, played by the speaker's task.
@@ -203,17 +205,33 @@ void begin() {
     M5.Speaker.config(cfg);
     g_speakerOk = M5.Speaker.begin();
     const uint32_t t0 = millis();
-    for (int i = 0; i < 2; ++i) {
-        const alerts::Sound s = i == 0 ? alerts::Sound::Chime : alerts::Sound::Rise;
+    for (int i = 0; i < kSounds; ++i) {
+        const alerts::Sound s = (alerts::Sound)i;
         const size_t n = alerts::soundSamples(s, alerts::kSoundRate);
         g_sound[i] = (int16_t *)heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!g_sound[i]) continue;
         alerts::synthSound(s, g_sound[i], n, alerts::kSoundRate);
         g_soundLen[i] = n;
     }
-    Serial.printf("[alerts] speaker %s; sounds made in %u ms (chime %u, rise %u samples at %d Hz)\n",
+    Serial.printf("[alerts] speaker %s; sounds made in %u ms (chime %u, rise %u, sputnik %u samples at %d Hz)\n",
                   g_speakerOk ? "started" : "FAILED to start", (unsigned)(millis() - t0), (unsigned)g_soundLen[0],
-                  (unsigned)g_soundLen[1], alerts::kSoundRate);
+                  (unsigned)g_soundLen[1], (unsigned)g_soundLen[2], alerts::kSoundRate);
+}
+
+bool playStartup() {
+    // The alerts' own rules: muted, or in quiet hours, no sound. Before the clock is set (most
+    // boots: NTP comes after the splash) quiet hours can't be told and the sound plays.
+    const AlertPrefs prefs = AppState::alertPrefs();
+    const time_t now = time(nullptr);
+    const char *why = prefs.mute ? "the alerts are muted"
+                      : now > 1700000000 && quietNow(prefs, now) ? "quiet hours"
+                      : !g_speakerOk ? "no speaker"
+                      : !g_sound[(int)alerts::Sound::Sputnik] ? "no room for it"
+                                                               : nullptr;
+    Serial.printf("[alerts] boot sound: %s\n", why ? why : "played");
+    if (why) return false;
+    play(alerts::Sound::Sputnik, prefs.volumePct);
+    return true;
 }
 
 bool speakerOk() { return g_speakerOk; }

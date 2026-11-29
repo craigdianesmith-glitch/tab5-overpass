@@ -7,6 +7,9 @@
 //           in two-operator FM, bright at each strike and mellowing as the index falls, the top
 //           note left to ring; 1.1 s. Brighter and busier than the chime, so the two are told
 //           apart without looking.
+//   Sputnik - the boot's: four short beeps a little apart in pitch, after Sputnik 1's radio
+//           signal (1957: beeps about 0.3 s long from two transmitters in turn), with a faint
+//           receiver's hiss under them - our own synthesis, nothing recorded; 2.4 s.
 //
 // Every note starts with a 3 ms raised-cosine attack (no click), and the whole sound ends on a
 // raised-cosine fade over its last 80 ms to exactly 0; it is scaled so that its loudest sample
@@ -20,7 +23,7 @@
 
 namespace alerts {
 
-enum class Sound : uint8_t { Chime, Rise };
+enum class Sound : uint8_t { Chime, Rise, Sputnik };
 
 // The rate the Tab5's speaker runs at (M5Unified's default output), so nothing is resampled.
 constexpr int kSoundRate = 48000;

@@ -92,6 +92,9 @@ enum class ViewMode : uint8_t { Satellite, Chase };
 struct View {
     ViewMode mode = ViewMode::Satellite;
     float yawDeg = 0, pitchDeg = 0, zoom = 1;
+    // The optical centre moved down the frame this many pixels (the splash's low horizon: its
+    // Earth drawn from outside with the horizon near the foot of the screen). 0: the centre.
+    float shiftY = 0;
 };
 constexpr float kMaxPanDeg = 60.0f;
 constexpr float kMinZoom = 1.0f, kMaxZoom = 12.0f;
@@ -296,6 +299,13 @@ uint32_t renderEarth(const Scene& s, const View& v, const Frame& f, int rowBegin
 // band is drawn at a time; with bands on several cores, call this first (cheap when nothing changed).
 void renderOverlay(const Scene& s, const View& v, const Frame& f, RenderInfo* info = nullptr,
                    const Style* style = nullptr);
+
+// One satellite model (kModelGeneric, kModelIss, kModelTiangong), drawn at once into f with no
+// Scene: centred at screen (x, y), about spanPx across, flying at headingRad (0 to the right,
+// pi/2 up the screen), seen from above tilted tiltDeg, lit from the upper left (dim when !sunlit).
+// For the splash's satellite. Faces are static (one call at a time).
+void drawModelAt(const Frame& f, uint8_t model, float x, float y, float spanPx, float headingRad, float tiltDeg,
+                 bool sunlit = true);
 
 // --- The overlay band by band --------------------------------------------------------------
 // renderOverlay() split in two: buildOverlay() works out everything it draws (stars, lines,
