@@ -17,11 +17,16 @@ namespace clouds {
 constexpr uint32_t kMagic = 0x4350564fu;  // "OVPC"
 constexpr uint16_t kVersion = 1;
 constexpr int kHeaderBytes = 64;
-constexpr int kN0 = 512, kN1 = 128;  // level 0 and 1: texels a face edge
+// Level 0 and 1: texels a face edge. They must match the Earth texture's levels (the globe draws a
+// map only over a texture its size): a build for a 640 texture sets OVERPASS_CLOUD_N0=640.
+#ifndef OVERPASS_CLOUD_N0
+#define OVERPASS_CLOUD_N0 512
+#endif
+constexpr int kN0 = OVERPASS_CLOUD_N0, kN1 = OVERPASS_CLOUD_N0 / 4;
 constexpr int kStride0 = kN0 + 2, kStride1 = kN1 + 2;
 constexpr size_t kFace0 = (size_t)kStride0 * kStride0, kFace1 = (size_t)kStride1 * kStride1;
 constexpr size_t kOffset0 = kHeaderBytes, kOffset1 = kOffset0 + 6 * kFace0;
-constexpr size_t kMapBytes = kOffset1 + 6 * kFace1;  // 1,686,640
+constexpr size_t kMapBytes = kOffset1 + 6 * kFace1;  // 1,686,640 at 512; 2,630,488 at 640
 constexpr float kWarpC0 = 1.2f, kWarpC1 = -0.2f;
 // Header fields (little-endian): magic 0, version 4, header bytes 6, bytes a texel 8, levels 9,
 // source 10, frame time 12 (u32 Unix UTC), level L at 16 + 12 L (u16 N, u16 stride, u32 face

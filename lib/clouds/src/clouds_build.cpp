@@ -624,10 +624,15 @@ void writeHeader(uint8_t *map, uint32_t frameUnix, uint16_t src) {
     put32(map + kHdrTotal, (uint32_t)kMapBytes);
 }
 
-// The shared sample grid: s_m = (2m + 1) / 1024 - 1, m = -8 .. 1031, unwarped (EARTH_TEXTURE.md
+// The shared sample grid: s_m = (2m + 1) / (2 kN0) - 1, m = -8 .. 2 kN0 + 7 (at 512: / 1024, to 1031),
+// unwarped (EARTH_TEXTURE.md
 // 4.2's inverse, Newton as clouds_fetch.py's unwarp). Level 0's 2 x 2 samples of texel i are
 // m = 2i - 2, 2i - 1; level 1's 8 x 8, m = 8i - 8 .. 8i - 1.
-constexpr int kLat = 1024, kLatLo = -8, kLatN = 1040;
+// Two samples a level-0 texel and a border's worth past each edge, in whole 16-sample tiles: so
+// kN0 a multiple of 8 (at 512, 1024 and 1040; at 640, 1280 and 1296). Until 29 Nov fixed at 512's,
+// which left most of a 640 map unwritten.
+static_assert(kN0 % 8 == 0 && kN1 * 4 == kN0, "the cube's grid needs kN0 a multiple of 8 and kN1 a quarter");
+constexpr int kLat = 2 * kN0, kLatLo = -8, kLatN = 2 * kN0 + 16;
 
 // Positions in fixed point, 11 bits of fraction: (index << 11) + fraction.
 constexpr int kQ = 11;
@@ -664,7 +669,7 @@ const char *buildCube(const uint8_t *cloud, int w, int h, uint8_t *map, uint32_t
     // level 0's 8 x 8), so that each tile reads a small patch of the image. The four side faces
     // (+-X, +-Y) share each sample's latitude, atan(Y / (c |(1, X)|)), and differ in longitude,
     // which is the column's alone; the two polar faces share the longitude and mirror the latitude.
-    constexpr int kT = 16, kTiles = kLatN / kT;  // 65
+    constexpr int kT = 16, kTiles = kLatN / kT;  // 65 at 512, 81 at 640
     static_assert(kTiles * kT == kLatN, "the tiles cover the grid");
     struct Tables {
         int32_t sx0[4][kLatN];   // side faces: each column's longitude: x0 and its fraction

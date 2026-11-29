@@ -59,7 +59,7 @@ MONTHS = ("bmng08",)  # more than one are averaged (in linear light)
 MAGIC = b"OVPE"
 VERSION = 1
 HEADER_BYTES = 8192
-LEVELS = ((512, 4), (128, 16))  # (texels per face edge, supersamples per texel edge)
+LEVELS = ((640, 4), (160, 16))  # (texels per face edge, supersamples per texel edge)
 FAR_LIGHTS_GAIN = 0.9 * 3.0  # lib/globe's light gain on level 1 (globe.cpp, Style::farLightsGain)
 FAR_LIGHTS_CAP = int(np.floor(255.0 * np.sqrt(1.0 / FAR_LIGHTS_GAIN)))  # 155
 WARP_C0, WARP_C1 = 1.2, -0.2    # s = x (C0 + C1 x^2): near-equal-area faces (area max/min 1.6)
