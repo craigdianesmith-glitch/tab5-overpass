@@ -283,7 +283,8 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
     FastOrbit orbit;
     if (!orbit.init(sat)) return findPassesReference(sat, o, jdStart, jdEnd, set);
     orbit.startAt((jdStart - sat.epochJd()) * 1440.0);
-    const FastSky sky(o, jdStart);
+    std::optional<FastSky> ownSky;
+    const FastSky& sky = set.sky ? *set.sky : ownSky.emplace(o, jdStart);
     const FastSearch f{orbit, sky};
     // A pass once found: its path (PassPath), and the elevation along it.
     PassPath path(orbit);
@@ -348,7 +349,8 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
     auto lowest = [&](float psi1, float psi2, float dt) { return fmaF(-halfTurn, dt, 0.5f * (psi1 + psi2)); };
 
     // The Sun and the Moon, in float from jdStart (made at the first pass that needs them).
-    std::optional<FastSunMoon> bodies;
+    std::optional<FastSunMoon> ownBodies;
+    const FastSunMoon* bodies = set.sunMoon;
     const bool judge = set.bortle > 0 && !std::isnan(set.stdMag);
     const float dark = static_cast<float>(bortleLimit(set.bortle));
     const float darkness = std::min(1.0f, std::max(0.0f, (dark - 4.0f) / 3.6f));
@@ -435,7 +437,7 @@ std::vector<Pass> findPasses(const Satellite& sat, const Observer& o, double jdS
                     if (path.at(los, r)) { sky.lookAt(r, los, az, e2, rg); p.losAz = az; }
                     // The Sun for the pass, fixed in space for its few minutes; the Earth's
                     // turning under it gives the twilight. The Moon too, for the naked-eye limit.
-                    if (!bodies) bodies.emplace(jdStart);
+                    if (!bodies) bodies = &ownBodies.emplace(jdStart);
                     const Vec3f sunKm = bodies->sun(tMax);
                     const float sn = 1.0f / sqrtf(fmaF(sunKm.x, sunKm.x, fmaF(sunKm.y, sunKm.y, sunKm.z * sunKm.z)));
                     const Vec3f sunDir{sunKm.x * sn, sunKm.y * sn, sunKm.z * sn};

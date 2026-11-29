@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -426,6 +427,38 @@ static void naked_eye_judgement() {
     for (const auto& p : passes) TEST_ASSERT_TRUE(std::isnan(p.bestMargin));
 }
 
+static void shared_setup_is_bit_exact() {
+    // The predictor builds FastSky and FastSunMoon once for all its satellites (PassSettings::sky,
+    // sunMoon); every field of every pass must be the same as findPasses building its own.
+    auto sat = Satellite::fromCsv(kTestStation);
+    const Observer o{55.8642, -4.2518, 40};
+    const double j0 = jdFromUnix(1795780800.0);
+    PassSettings set;
+    set.keepTrack = false;
+    set.bortle = 5;
+    set.stdMag = -1.8;
+    const auto own = findPasses(*sat, o, j0, j0 + 2.0, set);
+    const FastSky sky(o, j0);
+    const FastSunMoon sunMoon(j0);
+    set.sky = &sky;
+    set.sunMoon = &sunMoon;
+    const auto shared = findPasses(*sat, o, j0, j0 + 2.0, set);
+    TEST_ASSERT_TRUE(own.size() >= 4);
+    TEST_ASSERT_EQUAL(own.size(), shared.size());
+    int visible = 0;
+    for (size_t i = 0; i < own.size(); ++i) {
+        const Pass &a = own[i], &b = shared[i];
+        visible += a.visible;
+        TEST_ASSERT_TRUE(a.aosJd == b.aosJd && a.losJd == b.losJd && a.maxJd == b.maxJd);
+        TEST_ASSERT_TRUE(a.visStartJd == b.visStartJd && a.visEndJd == b.visEndJd && a.visible == b.visible);
+        TEST_ASSERT_TRUE(a.maxEl == b.maxEl && a.aosAz == b.aosAz && a.losAz == b.losAz);
+        TEST_ASSERT_TRUE(a.shadowInJd == b.shadowInJd && a.shadowOutJd == b.shadowOutJd);
+        TEST_ASSERT_TRUE(a.nakedEye == b.nakedEye && a.visibleEnds == b.visibleEnds);
+        TEST_ASSERT_TRUE(std::memcmp(&a.peakMag, &b.peakMag, sizeof(float)) == 0);
+        TEST_ASSERT_TRUE(std::memcmp(&a.bestMargin, &b.bestMargin, sizeof(float)) == 0);
+    }
+    TEST_ASSERT_TRUE(visible > 0);  // the Sun and Moon were used
+}
 
 static void watch_it_vanish() {
     // From a Madrid test point (40.4168 N, 3.7038 W, 650 m) the invented orbit's evening pass
@@ -475,6 +508,7 @@ int main(int, char**) {
     RUN_TEST(moon_matches_meeus);
     RUN_TEST(sky_limits);
     RUN_TEST(naked_eye_judgement);
+    RUN_TEST(shared_setup_is_bit_exact);
     RUN_TEST(watch_it_vanish);
     return UNITY_END();
 }
