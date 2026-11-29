@@ -659,6 +659,7 @@ bool globeEnter(uint32_t norad) {
     g_dragStyle = g_style;
     g_dragStyle.blend = false;  // flat 4x4 blocks while a finger moves (globe.h)
     g_frames = g_sumUs = g_sumEarthUs = g_worstUs = 0;
+    g_sumOverlayUs = g_sumFlushUs = g_sumSceneUs = g_sumListUs = g_sumNamesUs = 0;  // all of them: a part left from the last visit made the first "words and push" wrap round
     g_down = false;
     forgetPages();
     g_paged = screen::pagesBegin();
