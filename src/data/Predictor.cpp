@@ -41,31 +41,58 @@ void run(const String &csv, time_t fetchedAt) {
     const time_t now = time(nullptr);
     const double j0 = astro::jdFromUnix((double)now), j1 = j0 + kWindowDays;
 
+    // The catalogue's lines, found once: where each starts and ends in csv. The satellites are
+    // read from them one at a time below and let go, not all held for the run: each is about
+    // 880 bytes (its SGP4 model 720), under the 1 KB below which malloc takes the internal RAM
+    // first (heap_caps_malloc_extmem_enable in setup), so the 156 together held about 137 KB of
+    // it for the whole run. After an hour of the globe and the dome that was all there was, and
+    // the next file open's lock, which only the internal RAM can give, aborted (the 29 Nov soak).
+    struct Line {
+        int start, end;
+    };
     uint32_t t0 = millis();
-    std::vector<std::unique_ptr<astro::Satellite>> sats;
+    std::vector<Line> lines;
+    lines.reserve(256);
     int start = csv.indexOf('\n') + 1, skipped = 0;
     while (start > 0 && start < (int)csv.length()) {
         int end = csv.indexOf('\n', start);
         if (end < 0) end = csv.length();
-        String line = csv.substring(start, end);
-        line.trim();
+        lines.push_back({start, end});
         start = end + 1;
-        if (line.length() == 0) continue;
-        std::string why;
-        auto s = astro::Satellite::fromCsv(line.c_str(), &why);
-        if (s) sats.push_back(std::move(s));
-        else ++skipped;
     }
-    const uint32_t parseMs = millis() - t0;
-
+    // A line's satellite; null for a blank line (*blank set) or one that can't be read.
+    auto readLine = [&](const Line &l, bool *blank) -> std::unique_ptr<astro::Satellite> {
+        String line = csv.substring(l.start, l.end);
+        line.trim();
+        if (blank) *blank = line.length() == 0;
+        if (line.length() == 0) return nullptr;
+        return astro::Satellite::fromCsv(line.c_str());
+    };
+    uint32_t parseMs = 0;
     t0 = millis();
     auto table = std::make_shared<PassTable>();
     table->computedAt = now;
     table->locationVersion = AppState::locationVersion();
     int total = 0, visible = 0, stale = 0, nakedEye = 0;
     uint32_t slowest = 0, slowestNorad = 0;
-    int done = 0;
-    for (const auto &s : sats) {
+    int done = 0, nRead = 0;
+    struct Known {
+        uint32_t norad;
+        int line;  // its index in lines
+    };
+    std::vector<Known> known;  // the satellites read, for the tracks below
+    known.reserve(lines.size());
+    for (int li = 0; li < (int)lines.size(); ++li) {
+        const uint32_t tr = millis();
+        bool blank = false;
+        const auto s = readLine(lines[li], &blank);
+        parseMs += millis() - tr;
+        if (!s) {
+            if (!blank) ++skipped;
+            continue;
+        }
+        ++nRead;
+        known.push_back({s->norad(), li});
         // A tick off every 20 satellites, so core 0's idle task (and its watchdog) still runs
         // under this task's priority 1.
         if (++done % 20 == 0) vTaskDelay(1);
@@ -135,8 +162,10 @@ void run(const String &csv, time_t fetchedAt) {
     for (const auto &r : table->rows) {
         if ((int)table->tracks.size() >= kCachedTracks) break;
         if (!r.nakedEye) continue;
-        for (const auto &sp : sats) {
-            if (sp->norad() != r.norad) continue;
+        for (const auto &k : known) {
+            if (k.norad != r.norad) continue;
+            const auto sp = readLine(lines[k.line], nullptr);
+            if (!sp) break;
             astro::PassSettings ts;
             ts.stdMag = r.norad == kIss ? kIssStdMag : TYPICAL_STD_MAG;
             const auto track = astro::passTrack(*sp, o, r.aosJd, r.losJd, ts);
@@ -146,10 +175,10 @@ void run(const String &csv, time_t fetchedAt) {
     }
     const uint32_t tracksMs = millis() - tTracks;
     AppState::setPasses(table);
-    const uint32_t predictMs = millis() - t0;
+    const uint32_t predictMs = millis() - t0 - parseMs;  // the reading apart, as before
     Serial.printf("[predict] %u satellites (%d unreadable, %d with old elements), elements %ld h old: %d passes, %d visible, "
                   "%d naked-eye (Bortle %d), in %u ms (+%u ms reading, +%u ms for %u tracks), slowest %u ms (%u)\n",
-                  (unsigned)sats.size(), skipped, stale, (long)((now - fetchedAt) / 3600), total, visible, nakedEye, bortle,
+                  (unsigned)nRead, skipped, stale, (long)((now - fetchedAt) / 3600), total, visible, nakedEye, bortle,
                   (unsigned)predictMs,
                   (unsigned)parseMs, (unsigned)tracksMs, (unsigned)table->tracks.size(), (unsigned)slowest, (unsigned)slowestNorad);
     // Memory after each run, for soak tests: what's free now, the largest block, the least
