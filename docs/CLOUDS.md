@@ -22,7 +22,7 @@ terms: LICENSES.md ("Live clouds"); the choices: DECISIONS.md (28 Nov 2026, live
 | Coverage | 72.7 S - 72.7 N (the polar caps have no data: clouds fade out over 3.5 degrees before it) |
 | Request | one HTTPS GET, `image/png`, 8-bit grey, 2048 x 1024 (0.8 MB) or 4096 x 2048 (3.0 MB) |
 | On the device | PNG -> cloudiness (8 bits) -> cube map on the Earth texture's faces and warp |
-| Cloud map | level 0 512 a face (1.6 MB) or 1024 a face (6.3 MB), level 1 128 a face (0.1 MB), in PSRAM |
+| Cloud map | level 0 the Earth texture's size: 640 a face on the Tab5 since 29 Nov 2026 (2.5 MB; 1.6 MB at 512), level 1 a quarter (160: 0.16 MB), in PSRAM, two held; `OVERPASS_CLOUD_N0` (lib/clouds/src/clouds.h) sets it, 512 by default (the host tests) |
 | Shading | opacity and brightness from two 256-entry tables, lit by the Sun (sunset tint, lit past the terminator), faint grey at night, city lights dimmed under it; optional shadow and relief from one more sample towards the Sun |
 | Cost | modelled on the Tab5 (section 11.4): from outside +3 ms at noon, +7 at dusk; the satellite's view +0.5 / +2.5; the shadows about +9 / +5 more |
 | Offline | the map fetched last (since the start), with its age; faded after 6 hours, off after 24; none after a restart with no network |
