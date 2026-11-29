@@ -16,3 +16,7 @@ PassListAction passListHandleTouch(int x, int y);
 uint32_t passListChosen();
 // Its pass's rise (Julian date), for the sky dome.
 double passListChosenAos();
+// The filter driven from the serial port (##G, development builds), a step a time: the panel
+// opened with "Max mag" 3.0; "ISS" typed as the name; the panel closed, the list filtered; the
+// filter cleared. Each step logs "[filter] ..." with how many passes get through.
+void passListDevFilter();

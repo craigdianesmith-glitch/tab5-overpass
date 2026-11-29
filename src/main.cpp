@@ -398,6 +398,7 @@ void asmSearchCheck() {
 //   ##D  the next naked-eye pass's sky dome, ##E the next that vanishes, ##F the next that comes
 //        out of the Earth's shadow, ##I the ISS's details
 //   ##C  the credits (again: the next page), ##T Settings, ##H home
+//   ##G  the home screen's pass filter, a step a time (development builds; ui/PassListScreen.h)
 //   ##Z  on the sky dome: 2x, then 4x, then the whole sky again, following (development builds)
 //   ##K  the globe drawn with the assembly and with the C, compared and timed (the Earth texture
 //        on when it is in use); ##X where the globe reads the Earth texture from, in turn: the
@@ -529,6 +530,14 @@ void serialCommands() {
             if (g_screen == Screen::VIEW) globeLeave();
             if (g_screen == Screen::DOME) skyDomeLeave();
             goHome();
+        }
+        if (c == 'G') {  // the pass filter, a step a time, on home
+            if (g_screen != Screen::HOME) {
+                if (g_screen == Screen::VIEW) globeLeave();
+                if (g_screen == Screen::DOME) skyDomeLeave();
+                goHome();
+            }
+            passListDevFilter();
         }
         if (c == 'P') {
             Serial.println("[predict] run asked for (##P)");
