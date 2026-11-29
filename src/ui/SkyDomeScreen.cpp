@@ -58,7 +58,9 @@ static_assert(sizeof("Gone: into the Earth's shadow") - 1 <= panelChars(2), "the
 constexpr int kTargets = 4;
 
 constexpr uint16_t LINE_COL = theme::rgb(0x2c, 0x4a, 0x70);
-constexpr uint16_t LABEL_COL = theme::rgb(0x4a, 0x6a, 0x90);
+// The constellations' names: a light blue, apart from the stars' grey and the planets' amber, and
+// bright enough to read (the user's sight; until 29 Nov a dim 0x4a6a90 at the smallest size).
+constexpr uint16_t LABEL_COL = theme::rgb(0x9c, 0xc4, 0xf0);
 constexpr uint16_t RING_COL = theme::rgb(0x2a, 0x34, 0x44);
 
 struct State {
@@ -745,7 +747,7 @@ void drawStatic() {
         if (sky::constellationRank(k) > ranks) continue;
         float x, y;
         if (!project(md.m.apply(sky::constellationLabelJ2000(k)), x, y)) continue;
-        placeLabel(sky::constellationName(k), (int)x - 10, (int)y, mix(md.bg, LABEL_COL, 0.9f), 1);
+        placeLabel(sky::constellationName(k), (int)x - 10, (int)y, LABEL_COL, 2);  // the stars' size
     }
     g_staticLabels = g_labels;
     if (g_cull.w == 0) g_staticBoxes = g_boxes;
