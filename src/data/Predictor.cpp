@@ -75,7 +75,19 @@ void run(const String &csv, time_t fetchedAt) {
     table->locationVersion = AppState::locationVersion();
     int total = 0, visible = 0, stale = 0, nakedEye = 0;
     uint32_t slowest = 0, slowestNorad = 0;
-    int done = 0, nRead = 0;
+    // The sky and the Sun and Moon from j0, once for every satellite (passes.h: PassSettings::sky).
+    const astro::FastSky sky(o, j0);
+    const astro::FastSunMoon sunMoon(j0);
+    // The other tasks on core 0 (the idle task and its watchdog, 5 s) get a tick every 100 ms; until
+    // 30 Nov one after every satellite, about 80 ms of sleep in an 800 ms run.
+    uint32_t lastYield = millis();
+    auto yieldNow = [&]() {
+        if (millis() - lastYield >= 100) {
+            vTaskDelay(1);
+            lastYield = millis();
+        }
+    };
+    int nRead = 0;
     struct Known {
         uint32_t norad;
         int line;  // its index in lines
@@ -93,9 +105,7 @@ void run(const String &csv, time_t fetchedAt) {
         }
         ++nRead;
         known.push_back({s->norad(), li});
-        // A tick off every 20 satellites, so core 0's idle task (and its watchdog) still runs
-        // under this task's priority 1.
-        if (++done % 20 == 0) vTaskDelay(1);
+        yieldNow();
         // Elements more than 14 days old are left out (DESIGN.md 6.6).
         if (j0 - s->epochJd() > 14.0) {
             ++stale;
@@ -106,6 +116,8 @@ void run(const String &csv, time_t fetchedAt) {
         set.stdMag = known ? kIssStdMag : TYPICAL_STD_MAG;
         set.bortle = bortle;
         set.keepTrack = false;
+        set.sky = &sky;
+        set.sunMoon = &sunMoon;
         const uint32_t ts = millis();
         const auto passes = astro::findPasses(*s, o, j0, j1, set);
         const uint32_t took = millis() - ts;
@@ -152,7 +164,6 @@ void run(const String &csv, time_t fetchedAt) {
                 }
             }
         }
-        vTaskDelay(1);  // let the idle task and the watchdog run between satellites
     }
     std::sort(table->rows.begin(), table->rows.end(), [](const PassRow &a, const PassRow &b) {
         return (a.visible ? a.visStartJd : a.aosJd) < (b.visible ? b.visStartJd : b.aosJd);
@@ -175,7 +186,9 @@ void run(const String &csv, time_t fetchedAt) {
     }
     const uint32_t tracksMs = millis() - tTracks;
     AppState::setPasses(table);
-    const uint32_t predictMs = millis() - t0 - parseMs;  // the reading apart, as before
+    // The search alone: the reading and the tracks apart (until 30 Nov the tracks were inside it,
+    // though the log printed them as if added).
+    const uint32_t predictMs = tTracks - t0 - parseMs;
     Serial.printf("[predict] %u satellites (%d unreadable, %d with old elements), elements %ld h old: %d passes, %d visible, "
                   "%d naked-eye (Bortle %d), in %u ms (+%u ms reading, +%u ms for %u tracks), slowest %u ms (%u)\n",
                   (unsigned)nRead, skipped, stale, (long)((now - fetchedAt) / 3600), total, visible, nakedEye, bortle,

@@ -45,12 +45,22 @@ struct PassStats {
 };
 extern PassStats g_passStats;
 
+class FastSky;
+class FastSunMoon;
+
 struct PassSettings {
     double minElevationDeg = 10.0;
     double sunMaxElevationDeg = -6.0;  // civil twilight; -9 and -12 for darker skies
     double stdMag = NAN;               // the satellite's standard magnitude, if known
     int bortle = 0;                    // the sky's Bortle class 1-9 for the naked-eye margin; 0: none
     bool keepTrack = true;
+    // Set-up shared by many satellites searched from the same observer over the same window (the
+    // Tab5's predictor: 156 satellites a run): FastSky(o, jdStart) and FastSunMoon(jdStart), built
+    // once by the caller instead of at each satellite (GMST and the Sun's and Moon's angles in soft
+    // double). They must be for the call's own o and jdStart; the results are bit for bit the same.
+    // nullptr: findPasses builds its own, as before.
+    const FastSky* sky = nullptr;
+    const FastSunMoon* sunMoon = nullptr;
 };
 
 // Every pass that rises between jdStart and jdEnd and reaches the minimum elevation (a pass
