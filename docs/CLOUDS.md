@@ -226,8 +226,8 @@ The value is the cloudiness, `round(127.5 c)`, c in [0, 2]. 512 a face: 1,686,64
 partition (subtype 0x41, 0xDC0000, 0x1A0000 bytes), 412 sectors of 4 KB a few a second while the
 globe and the dome were closed, and read back at boot. On the Tab5 the pass table flickered for the
 two minutes a write took: each sector erase stalls the DPI panel's vsync interrupt (not cache-safe in
-the prebuilt Arduino framework), so the panel drops refreshes. The partition stays in the table,
-unused (moving "storage" would clear the element cache); the device fetches a map once at the start
+the prebuilt Arduino framework), so the panel drops refreshes. The partition stayed in the table,
+unused, until the 640 Earth took its room (29 Nov); the device fetches a map once at the start
 instead (section 3), so one is there by the time the globe opens. With no network at the start
 there are no clouds until there is. The elevation grid is const data in the app.
 
