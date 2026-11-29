@@ -1202,7 +1202,7 @@ bool skyDomeEnter(uint32_t norad, double aosJd) {
     g->norad = norad;
     g->row = *row;
     for (const auto &t : table->tracks)
-        if (t.norad == norad && fabs(t.aosJd - row->aosJd) < 2.0 / 86400) g->track = t.points;
+        if (t.norad == norad && fabs(t.aosJd - row->aosJd) < 2.0 / 86400) g->track.assign(t.points.begin(), t.points.end());
     if (g->track.empty()) {
         // Not among the cached ones: worked out now (a few milliseconds).
         auto sat = catalogue::satellite(norad);

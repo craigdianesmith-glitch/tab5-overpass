@@ -7,7 +7,10 @@
 #include <time.h>
 
 #include <memory>
+#include <new>
 #include <vector>
+
+#include <esp_heap_caps.h>
 
 #include "app/Settings.h"
 #include "passes.h"
@@ -40,10 +43,34 @@ struct PassRow {
 // by rise time. Made whole off to the side and swapped in, so the UI never waits on the maths.
 // A pass's track worked out up front (the user: "computed and cached up front of any pass to
 // keep it smooth"): every 5 s from rise to set, for the sky dome and the views.
+// A track is about 120 points (2.9 KB), under the 4 KB below which malloc takes the internal
+// RAM first (CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL): 50 of them were 150 KB of it, twice over
+// while a new table was built beside the old, and the next file open's lock, which can only
+// come from the internal RAM, aborted (the 29 Nov soak). So they are kept in the PSRAM.
+template <class T>
+struct PsramAllocator {
+    using value_type = T;
+    PsramAllocator() = default;
+    template <class U>
+    PsramAllocator(const PsramAllocator<U> &) {}
+    T *allocate(size_t n) {
+        void *p = heap_caps_malloc(n * sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (p == nullptr) p = heap_caps_malloc(n * sizeof(T), MALLOC_CAP_8BIT);  // no PSRAM: anywhere
+        if (p == nullptr) throw std::bad_alloc();
+        return static_cast<T *>(p);
+    }
+    void deallocate(T *p, size_t) { heap_caps_free(p); }
+    template <class U>
+    bool operator==(const PsramAllocator<U> &) const { return true; }
+    template <class U>
+    bool operator!=(const PsramAllocator<U> &) const { return false; }
+};
+using PsramTrack = std::vector<astro::PassPoint, PsramAllocator<astro::PassPoint>>;
+
 struct CachedTrack {
     uint32_t norad;
     double aosJd;
-    std::vector<astro::PassPoint> points;
+    PsramTrack points;
 };
 
 struct PassTable {

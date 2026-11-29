@@ -139,7 +139,8 @@ void run(const String &csv, time_t fetchedAt) {
             if (sp->norad() != r.norad) continue;
             astro::PassSettings ts;
             ts.stdMag = r.norad == kIss ? kIssStdMag : TYPICAL_STD_MAG;
-            table->tracks.push_back({r.norad, r.aosJd, astro::passTrack(*sp, o, r.aosJd, r.losJd, ts)});
+            const auto track = astro::passTrack(*sp, o, r.aosJd, r.losJd, ts);
+            table->tracks.push_back({r.norad, r.aosJd, PsramTrack(track.begin(), track.end())});
             break;
         }
     }
