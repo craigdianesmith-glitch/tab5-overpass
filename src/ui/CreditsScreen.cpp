@@ -34,7 +34,8 @@ const char *const kPage1[] = {
     "#SOFTWARE",
     "M5Unified and M5GFX (M5Stack, MIT licence), with LovyanGFX (FreeBSD licence); fonts from "
     "Adafruit GFX (BSD) and GNU FreeFont. ArduinoJson (Benoit Blanchon, MIT licence). "
-    "Arduino-ESP32 and ESP-IDF (Espressif, Apache License 2.0).",
+    "Arduino-ESP32 (Espressif, LGPL 2.1; its source on request) and ESP-IDF (Espressif, Apache "
+    "License 2.0).",
 };
 const char *const kPage2[] = {
     "#THE EARTH",

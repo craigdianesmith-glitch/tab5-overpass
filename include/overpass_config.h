@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#define FIRMWARE_VERSION "0.1.0-dev"
+#define FIRMWARE_VERSION "1.0.0"
 // Sent with every HTTP request (geocoding now, CelesTrak from M1): CelesTrak
 // asks clients to say who they are.
 #define OVERPASS_USER_AGENT "Overpass-Tab5/" FIRMWARE_VERSION

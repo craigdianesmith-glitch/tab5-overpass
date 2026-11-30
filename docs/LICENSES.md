@@ -1,7 +1,8 @@
 # Licences
 
-Every third-party source in Overpass and its licence (DESIGN.md 12). The firmware may be sold,
-so nothing GPL or non-commercial goes in it.
+Every third-party source in Overpass and its licence (DESIGN.md 12). Overpass's own code is
+under the PolyForm Noncommercial License 1.0.0 (LICENSE); a sold version would need the
+non-commercial services below replaced, so nothing GPL or non-commercial goes in the firmware.
 
 ## In the firmware
 - **lib/sgp4: dnwrnr/sgp4** (github.com/dnwrnr/sgp4 at b915de601a4af0a9c1c61c54efaafb168ba3defb),
@@ -30,8 +31,10 @@ so nothing GPL or non-commercial goes in it.
   (Adafruit GFX, BSD) and FreeSans/FreeSansBold (GNU FreeFont converted by Adafruit, shipped
   under M5GFX's GFXFF BSD notice; FreeFont itself is GPLv3+ with the font exception, which
   permits embedding). Overhead's THIRD-PARTY-NOTICES.txt treats them the same way.
-- **ArduinoJson 7.4.3** (Benoit Blanchon, MIT). **Arduino-ESP32 / ESP-IDF** (Espressif, Apache-2.0
-  and others) via pioarduino platform 55.03.312-1.
+- **ArduinoJson 7.4.3** (Benoit Blanchon, MIT). **Arduino-ESP32** (Espressif, **LGPL-2.1**: the release offers its
+  source, with the means to rebuild the firmware, for three years - the written offer in the
+  M5Burner text and the release notes) and **ESP-IDF** (Espressif, Apache-2.0 and others), via
+  pioarduino platform 55.03.312-1. (Until 30 Nov 2026 this said Apache-2.0 for both.)
 
 ## Services the device calls
 - **Open-Meteo geocoding API** (the location search; overhead's geocode.cpp). Open-Meteo's
