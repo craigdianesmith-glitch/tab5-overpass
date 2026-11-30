@@ -7,9 +7,10 @@
 //           in two-operator FM, bright at each strike and mellowing as the index falls, the top
 //           note left to ring; 1.1 s. Brighter and busier than the chime, so the two are told
 //           apart without looking.
-//   Sputnik - the boot's: four short beeps a little apart in pitch, after Sputnik 1's radio
-//           signal (1957: beeps about 0.3 s long from two transmitters in turn), with a faint
-//           receiver's hiss under them - our own synthesis, nothing recorded; 2.4 s.
+//   Sputnik - the boot's: Sputnik 1's signal as a listener heard it in 1957 - a pure tone (an
+//           unmodulated carrier through a receiver's BFO), here 700 Hz, keyed 0.3 s on and 0.3 s
+//           off, under a weak shortwave signal's hiss and slow fading; our own synthesis, nothing
+//           recorded; 2.4 s (four beeps), at half the alerts' loudness (soundPeak).
 //
 // Every note starts with a 3 ms raised-cosine attack (no click), and the whole sound ends on a
 // raised-cosine fade over its last 80 ms to exactly 0; it is scaled so that its loudest sample
@@ -31,6 +32,8 @@ constexpr int kSoundRate = 48000;
 constexpr float kPeak = 0.7f;
 
 float soundSeconds(Sound s);
+// The loudest sample as a fraction of full scale: kPeak, the boot's Sputnik half of it.
+float soundPeak(Sound s);
 // How many samples the sound is at `rate`.
 size_t soundSamples(Sound s, int rate);
 // The sound into out[0, n) (n from soundSamples()), mono, 16-bit signed.

@@ -103,48 +103,51 @@ void addFm(std::vector<float> &buf, int rate, const Note &n) {
 
 }  // namespace
 
-// Sputnik: four beeps 0.3 s on, 0.3 s off, the pitch alternating as its two transmitters did,
-// each a fundamental with odd overtones (the buzz of a keyed tone through a receiver), 5 ms
-// edges; under them a quiet hiss, white noise from a fixed LCG (the same every time) through a
-// one-pole low-pass. The tones by rotating phasors, not a sinf a sample (the Tab5 makes this at
-// boot: 1.35 s that way).
+// Sputnik 1 as it was heard (researched 30 Nov 2026: Silicon Chip's reconstruction, NJARC's notes
+// on the 1957 recordings): an unmodulated carrier keyed on and off, made audible by a listener's
+// receiver (its BFO) as a pure tone whose pitch was the listener's tuning; one receiver heard about
+// 0.2 s on, 0.2 s off early in the flight, nearer 0.3 s as the batteries ran down. Here: 700 Hz,
+// 0.3 s on, 0.3 s off (the user's pick by ear), 3 ms keying edges, a weak shortwave signal's hiss
+// under it and the multipath's slow phasing in and out. Rotating phasors for the tone and the
+// phasing, not a sinf a sample (made at boot).
 void addSputnik(std::vector<float> &buf, int rate) {
-    const float on = 0.3f, period = 0.6f, edge = 0.005f;
-    const float freqs[2] = {990.0f, 1046.0f};
-    const float harm[3][2] = {{1.0f, 1.0f}, {3.0f, 0.30f}, {5.0f, 0.12f}};
-    // The hiss, eased in over the attack.
+    const float freq = 700.0f, on = 0.3f, period = 0.6f, edge = 0.003f;
+    // The hiss: white noise from a fixed LCG (the same every time) through two one-pole
+    // low-passes, eased in over the attack.
     uint32_t seed = 0x5A77E1u;
-    float lp = 0;
+    float lp1 = 0, lp2 = 0;
+    // Phasors: the tone, and the phasing's two slow sines (0.7 and 0.23 Hz).
+    auto phasor = [&](float f, float ph0, float &c, float &s, float &dc, float &ds) {
+        c = cosf(ph0), s = sinf(ph0), dc = cosf(kTwoPi * f / rate), ds = sinf(kTwoPi * f / rate);
+    };
+    float tc, ts, tdc, tds, ac, as, adc, ads, bc, bs, bdc, bds;
+    phasor(freq, 0.0f, tc, ts, tdc, tds);
+    phasor(0.7f, 0.6f, ac, as, adc, ads);
+    phasor(0.23f, 1.3f, bc, bs, bdc, bds);
+    const size_t onN = (size_t)lroundf(on * rate), periodN = (size_t)lroundf(period * rate), edgeN = (size_t)lroundf(edge * rate);
     for (size_t i = 0; i < buf.size(); ++i) {
         seed = seed * 1664525u + 1013904223u;
         const float white = (float)(int32_t)(seed >> 8) / 8388608.0f - 1.0f;
-        lp += 0.25f * (white - lp);
-        buf[i] += 0.035f * lp * std::min(1.0f, (float)i / (kAttack * rate));
-    }
-    // The beeps.
-    for (int beep = 0; beep < 4; ++beep) {
-        const size_t i0 = (size_t)lroundf(beep * period * rate), n = (size_t)lroundf(on * rate);
-        const float f = freqs[beep & 1];
-        float c[3], sn[3], dc[3], ds[3];
-        for (int h = 0; h < 3; ++h) {
-            const float ph = kTwoPi * f * harm[h][0] * ((float)i0 / rate), step = kTwoPi * f * harm[h][0] / rate;
-            c[h] = cosf(ph), sn[h] = sinf(ph), dc[h] = cosf(step), ds[h] = sinf(step);
+        lp1 += 0.35f * (white - lp1);
+        lp2 += 0.35f * (lp1 - lp2);
+        float v = 0.22f * lp2 * std::min(1.0f, (float)i / (kAttack * rate));
+        const size_t k = i % periodN;
+        if (k < onN) {
+            float key = 1.0f;
+            if (k < edgeN) key = 0.5f - 0.5f * cosf(kPi * (float)k / edgeN);
+            else if (k > onN - edgeN) key = 0.5f - 0.5f * cosf(kPi * (float)(onN - k) / edgeN);
+            const float fade = 0.72f + 0.28f * as * bs;
+            v += key * fade * ts;
         }
-        const size_t e = (size_t)lroundf(edge * rate);
-        for (size_t k = 0; k < n && i0 + k < buf.size(); ++k) {
-            float env = 1.0f;
-            if (k < e) env = 0.5f - 0.5f * cosf(kPi * (float)k / e);
-            else if (k > n - e) env = 0.5f - 0.5f * cosf(kPi * (float)(n - k) / e);
-            float tone = 0;
-            for (int h = 0; h < 3; ++h) {
-                tone += harm[h][1] * sn[h];
-                const float nc = c[h] * dc[h] - sn[h] * ds[h], ns = sn[h] * dc[h] + c[h] * ds[h];
-                c[h] = nc, sn[h] = ns;
-            }
-            buf[i0 + k] += 0.6f * env * tone;
-        }
+        buf[i] += v;
+        float n;
+        n = tc * tdc - ts * tds, ts = ts * tdc + tc * tds, tc = n;
+        n = ac * adc - as * ads, as = as * adc + ac * ads, ac = n;
+        n = bc * bdc - bs * bds, bs = bs * bdc + bc * bds, bc = n;
     }
 }
+
+float soundPeak(Sound s) { return s == Sound::Sputnik ? 0.5f * kPeak : kPeak; }
 
 float soundSeconds(Sound s) { return s == Sound::Chime ? 0.85f : s == Sound::Rise ? 1.10f : 2.40f; }
 
@@ -169,7 +172,7 @@ void synthSound(Sound s, int16_t *out, size_t n, int rate) {
     buf[n - 1] = 0.0f;
     float peak = 0;
     for (float v : buf) peak = std::max(peak, fabsf(v));
-    const float scale = peak > 0 ? kPeak * 32767.0f / peak : 0.0f;
+    const float scale = peak > 0 ? soundPeak(s) * 32767.0f / peak : 0.0f;
     for (size_t i = 0; i < n; ++i) {
         const long v = lroundf(buf[i] * scale);
         out[i] = (int16_t)std::max(-32767L, std::min(32767L, v));

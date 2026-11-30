@@ -292,7 +292,7 @@ static void sounds_have_their_length_and_no_clipping() {
         TEST_ASSERT_EQUAL((int)lround(soundSeconds(s) * kSoundRate), (int)v.size());
         int peak = 0;
         for (int16_t x : v) peak = std::max(peak, std::abs((int)x));
-        TEST_ASSERT_INT_WITHIN(2, (int)lround(kPeak * 32767), peak);  // scaled to kPeak exactly
+        TEST_ASSERT_INT_WITHIN(2, (int)lround(soundPeak(s) * 32767), peak);  // scaled to its peak exactly
         TEST_ASSERT_TRUE(peak < 32767);                              // never at full scale
     }
     TEST_ASSERT_TRUE(soundSeconds(Sound::Chime) >= 0.7f && soundSeconds(Sound::Chime) <= 0.9f);
@@ -320,12 +320,13 @@ static void the_rise_is_brighter_than_the_chime() {
 }
 
 static void sputnik_is_four_beeps() {
-    // 0.3 s on, 0.3 s off: each beep's middle far louder than the gap after it (only the hiss).
+    // 0.3 s on, 0.3 s off: each beep's middle far louder than the gap after it (only the hiss),
+    // and a pure 700 Hz tone (about 140 zero crossings in its 0.1 s middle: the hiss adds few).
     const auto v = make(Sound::Sputnik);
     for (int k = 0; k < 4; ++k) {
         const size_t on = (size_t)((0.6 * k + 0.1) * kSoundRate), off = (size_t)((0.6 * k + 0.4) * kSoundRate);
         const double beep = rms(v, on, kSoundRate / 10), gap = rms(v, off, kSoundRate / 10);
-        TEST_ASSERT_TRUE(beep > 5000);
+        TEST_ASSERT_TRUE(beep > 3000);
         TEST_ASSERT_TRUE(gap < beep / 10);
         TEST_ASSERT_TRUE(gap > 0);  // the hiss
     }
