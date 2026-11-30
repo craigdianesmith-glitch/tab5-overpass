@@ -219,12 +219,10 @@ void begin() {
 }
 
 bool playStartup() {
-    // The alerts' own rules: muted, or in quiet hours, no sound. Before the clock is set (most
-    // boots: NTP comes after the splash) quiet hours can't be told and the sound plays.
+    // Played at every boot, quiet hours or not (the user's choice, 30 Nov 2026: a boot is someone
+    // there to hear it); only muting the alerts silences it.
     const AlertPrefs prefs = AppState::alertPrefs();
-    const time_t now = time(nullptr);
     const char *why = prefs.mute ? "the alerts are muted"
-                      : now > 1700000000 && quietNow(prefs, now) ? "quiet hours"
                       : !g_speakerOk ? "no speaker"
                       : !g_sound[(int)alerts::Sound::Sputnik] ? "no room for it"
                                                                : nullptr;
