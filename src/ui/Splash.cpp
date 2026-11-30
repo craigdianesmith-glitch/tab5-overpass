@@ -115,7 +115,12 @@ uint32_t nextRand() {
 
 // The textured Earth, drawn on a task of its own (the globe's Earth wants a few KB of stack, more
 // than setup()'s loop task has to spare), into the background buffer; its scene and working rows
-// in the PSRAM. Done: the limb table filled. About 0.1-0.2 s, once, at boot.
+// in the PSRAM. Done: the limb table filled. About 70 ms, once, at boot.
+// The task never deletes itself: it gives `done` and suspends, and setup() - on the same core -
+// deletes it with that core's scheduler held. A task that deletes itself is freed by whichever
+// core's idle task gets to it first, while its own core may still be saving its FPU registers
+// lazily into the bottom of its stack: Overhead 1.6.0's "CORRUPT HEAP: Bad head" (overhead
+// 5d03c35, 23 Nov 2026). This task is all float.
 struct EarthJob {
     globe::Scene *scene;
     globe::EarthScratch *scratch;
@@ -151,16 +156,17 @@ void earthTask(void *arg) {
     globe::renderEarth(s, v, f, 0, H, &st, job->scratch);
     g_jobDoneMs = millis();
     xSemaphoreGive(job->done);
-    vTaskDelete(nullptr);
+    for (;;) vTaskSuspend(nullptr);  // until setup() deletes it (above)
 }
 
 EarthJob g_job{};
+TaskHandle_t g_jobTask = nullptr;
 uint32_t g_jobStart = 0;
 volatile uint32_t g_jobDoneMs = 0;
 bool g_jobStarted = false;
 
-// Started early in setup() (splashPrepare), so the drawing runs on core 0 while the rest of the
-// boot goes on; finished (waited for) when the splash starts.
+// Started early in setup() (splashPrepare), on setup()'s own core at its priority, so the drawing
+// shares the core with the rest of the boot; finished (waited for) when the splash starts.
 void startTexturedEarth(uint16_t *pixels) {
     if (!earthdata::bytes() || !pixels) return;
     g_jobStart = millis();
@@ -171,7 +177,10 @@ void startTexturedEarth(uint16_t *pixels) {
     g_job.done = xSemaphoreCreateBinary();
     if (g_job.scene && g_job.scratch && g_limb && g_job.done) {
         new (g_job.scene) globe::Scene;
-        g_jobStarted = xTaskCreatePinnedToCore(earthTask, "splashEarth", 12288, &g_job, 5, nullptr, 0) == pdPASS;
+        const BaseType_t core = xTaskGetCoreID(xTaskGetCurrentTaskHandle());
+        if (core != tskNO_AFFINITY)
+            g_jobStarted = xTaskCreatePinnedToCore(earthTask, "splashEarth", 12288, &g_job, uxTaskPriorityGet(nullptr),
+                                                   &g_jobTask, core) == pdPASS;
     }
     if (!g_jobStarted) {
         if (g_job.done) vSemaphoreDelete(g_job.done);
@@ -179,6 +188,7 @@ void startTexturedEarth(uint16_t *pixels) {
         heap_caps_free(g_job.scratch);
         heap_caps_free(g_limb);
         g_job = EarthJob{};
+        g_jobTask = nullptr;
         g_limb = nullptr;
     }
 }
@@ -193,6 +203,12 @@ bool finishTexturedEarth(uint16_t *pixels) {
         g_limb = nullptr;
         return false;
     }
+    // Suspended, on this core, so not running: deleted and freed here, its FPU registers saved
+    // first if they are to be, no other task of this core's let in meanwhile.
+    vTaskSuspendAll();
+    vTaskDelete(g_jobTask);
+    xTaskResumeAll();
+    g_jobTask = nullptr;
     vSemaphoreDelete(g_job.done);
     heap_caps_free(g_job.scene);
     heap_caps_free(g_job.scratch);
@@ -336,7 +352,7 @@ void splashPlay(bool (*stopEarly)(), uint32_t maxMs) {
     screen::markAllDirty();
     screen::flush();
     g_shown = true;
-    passalerts::playStartup();  // Sputnik's beeps, unless muted or quiet hours
+    passalerts::playStartup();  // Sputnik's beeps, at every boot unless the alerts are muted
 
     // The satellite rises just clear of the limb and sets just short of it.
     float t0 = g_tRise + 0.02f, t1 = g_tSet - 0.02f;

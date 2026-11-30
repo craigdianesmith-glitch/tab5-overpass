@@ -592,7 +592,7 @@ void setup() {
         Serial.println("[setup] display canvas unavailable");
     }
     screen::setRotation(g_rotation);
-    // The globe's Earth texture, if written; the splash's Earth drawn from it on core 0 while the
+    // The globe's Earth texture, if written; the splash's Earth drawn from it on a task beside setup() while the
     // rest of the boot goes on (Splash.h).
     earthdata::begin();
     splashPrepare();
