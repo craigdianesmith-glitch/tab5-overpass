@@ -6,6 +6,10 @@
 
 #include <Arduino.h>
 
+// Starts the splash's Earth drawing from the texture on a task on the caller's core (about 70 ms),
+// so it runs while the rest of the boot goes on; after screen::init() and earthdata::begin(). Optional: splashPlay()
+// draws the flat Earth without it.
+void splashPrepare();
 // Plays the splash, blocking: about 2.5 s, or less if `stopEarly` returns true
 // first (polled every frame; nullptr for never). Needs screen::init() done.
 void splashPlay(bool (*stopEarly)() = nullptr, uint32_t maxMs = 2500);

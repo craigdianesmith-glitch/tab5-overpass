@@ -103,7 +103,50 @@ void addFm(std::vector<float> &buf, int rate, const Note &n) {
 
 }  // namespace
 
-float soundSeconds(Sound s) { return s == Sound::Chime ? 0.85f : 1.10f; }
+// Sputnik: four beeps 0.3 s on, 0.3 s off, the pitch alternating as its two transmitters did,
+// each a fundamental with odd overtones (the buzz of a keyed tone through a receiver), 5 ms
+// edges; under them a quiet hiss, white noise from a fixed LCG (the same every time) through a
+// one-pole low-pass. The tones by rotating phasors, not a sinf a sample (the Tab5 makes this at
+// boot: 1.35 s that way).
+void addSputnik(std::vector<float> &buf, int rate) {
+    const float on = 0.3f, period = 0.6f, edge = 0.005f;
+    const float freqs[2] = {990.0f, 1046.0f};
+    const float harm[3][2] = {{1.0f, 1.0f}, {3.0f, 0.30f}, {5.0f, 0.12f}};
+    // The hiss, eased in over the attack.
+    uint32_t seed = 0x5A77E1u;
+    float lp = 0;
+    for (size_t i = 0; i < buf.size(); ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        const float white = (float)(int32_t)(seed >> 8) / 8388608.0f - 1.0f;
+        lp += 0.25f * (white - lp);
+        buf[i] += 0.035f * lp * std::min(1.0f, (float)i / (kAttack * rate));
+    }
+    // The beeps.
+    for (int beep = 0; beep < 4; ++beep) {
+        const size_t i0 = (size_t)lroundf(beep * period * rate), n = (size_t)lroundf(on * rate);
+        const float f = freqs[beep & 1];
+        float c[3], sn[3], dc[3], ds[3];
+        for (int h = 0; h < 3; ++h) {
+            const float ph = kTwoPi * f * harm[h][0] * ((float)i0 / rate), step = kTwoPi * f * harm[h][0] / rate;
+            c[h] = cosf(ph), sn[h] = sinf(ph), dc[h] = cosf(step), ds[h] = sinf(step);
+        }
+        const size_t e = (size_t)lroundf(edge * rate);
+        for (size_t k = 0; k < n && i0 + k < buf.size(); ++k) {
+            float env = 1.0f;
+            if (k < e) env = 0.5f - 0.5f * cosf(kPi * (float)k / e);
+            else if (k > n - e) env = 0.5f - 0.5f * cosf(kPi * (float)(n - k) / e);
+            float tone = 0;
+            for (int h = 0; h < 3; ++h) {
+                tone += harm[h][1] * sn[h];
+                const float nc = c[h] * dc[h] - sn[h] * ds[h], ns = sn[h] * dc[h] + c[h] * ds[h];
+                c[h] = nc, sn[h] = ns;
+            }
+            buf[i0 + k] += 0.6f * env * tone;
+        }
+    }
+}
+
+float soundSeconds(Sound s) { return s == Sound::Chime ? 0.85f : s == Sound::Rise ? 1.10f : 2.40f; }
 
 size_t soundSamples(Sound s, int rate) { return (size_t)lroundf(soundSeconds(s) * rate); }
 
@@ -112,6 +155,8 @@ void synthSound(Sound s, int16_t *out, size_t n, int rate) {
     std::vector<float> buf(n, 0.0f);
     if (s == Sound::Chime) {
         for (const Note &note : kChime) addBell(buf, rate, note);
+    } else if (s == Sound::Sputnik) {
+        addSputnik(buf, rate);
     } else {
         for (const Note &note : kRise) addFm(buf, rate, note);
     }

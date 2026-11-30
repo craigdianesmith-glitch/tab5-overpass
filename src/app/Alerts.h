@@ -47,6 +47,9 @@ void withBannerInCanvas(void (*fn)());
 
 // The Alerts page's test buttons: the sound at the set volume, muted or not.
 void playTest(alerts::Sound s);
+// The boot's Sputnik beeps (the splash), at every boot, quiet hours or not; only muting the
+// alerts silences them. False when nothing played.
+bool playStartup();
 // For the Alerts page: how many alerts wait, and the next ("Next: ISS (ZARYA) 18:21, 5 min before").
 String status();
 // The speaker started (M5.Speaker.begin() worked).

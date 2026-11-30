@@ -1174,14 +1174,15 @@ bool behindEarth(const Camera& cam, Vec3f p) {
 }
 
 // The satellite's local axes: along its track, across it, and up from the Earth.
-void satAxes(const Scene& s, Vec3f& along, Vec3f& across, Vec3f& up) {
-    up = normalize(s.sat);
-    along = s.satVel - up * dot(s.satVel, up);
+void satAxesOf(Vec3f sat, Vec3f vel, Vec3f& along, Vec3f& across, Vec3f& up) {
+    up = normalize(sat);
+    along = vel - up * dot(vel, up);
     if (length(along) < 1e-4f) along = cross(Vec3f{0, 0, 1}, up);
     if (length(along) < 1e-4f) along = Vec3f{1, 0, 0};
     along = normalize(along);
     across = cross(along, up);
 }
+void satAxes(const Scene& s, Vec3f& along, Vec3f& across, Vec3f& up) { satAxesOf(s.sat, s.satVel, along, across, up); }
 
 // The chase view's model, flat-shaded, lit by the Sun (dim in the Earth's shadow): boxes and
 // flat panels, drawn far side first. Its size is a symbol's (a fixed share of the distance from
@@ -1190,15 +1191,22 @@ void satAxes(const Scene& s, Vec3f& along, Vec3f& across, Vec3f& up) {
 // end, the modules along the track, white radiators); Tiangong (the T of Tianhe along the track
 // and the two labs across it, a large blue pair of arrays at each lab's end, a ship docked aft).
 // Arrays turn about the axis they hang from to face the Sun, as the real ones track it.
-void drawSatelliteModel(const Scene& s, const Camera& cam, Emitter& em) {
+// What the model needs of a Scene (sat, satVel, sun, satSunlit, satModel): the splash draws one
+// with no Scene (drawModelAt), and a Scene is 8 KB.
+struct ModelPose {
+    Vec3f sat, vel, sun;
+    bool sunlit;
+    uint8_t model;
+};
+void drawSatelliteModel(const ModelPose& s, const Camera& cam, Emitter& em) {
     Vec3f al, ac, up;
-    satAxes(s, al, ac, up);
+    satAxesOf(s.sat, s.vel, al, ac, up);
     const Vec3f C = s.sat;
     const float b = 0.025f * length(C - cam.eye);
     const Vec3f sun = s.sun;
     const float ambient = 0.22f;
     auto shade = [&](Vec3f n) {  // n faces the eye
-        return s.satSunlit ? ambient + (1 - ambient) * std::max(0.0f, dot(n, sun)) : ambient * 0.8f;
+        return s.sunlit ? ambient + (1 - ambient) * std::max(0.0f, dot(n, sun)) : ambient * 0.8f;
     };
 
     struct Face {
@@ -1246,7 +1254,7 @@ void drawSatelliteModel(const Scene& s, const Camera& cam, Emitter& em) {
         spread = cross(n, axis);
     };
 
-    if (s.satModel == kModelIss) {
+    if (s.model == kModelIss) {
         // Metres times u: the truss, 110 m, spans 8.8 b, the largest of the three (it is).
         const float u = 0.08f * b;
         const Rgb truss = rgb(0xaab0b8), module = rgb(0xe6e9ed), gold = rgb(0xc8953c), radiator = rgb(0xf2f4f6);
@@ -1267,7 +1275,7 @@ void drawSatelliteModel(const Scene& s, const Camera& cam, Emitter& em) {
                 for (int way = -1; way <= 1; way += 2)
                     panel(C + ac * (at * u * sgn) + spread * (19 * u * way), spread * (16 * u), ac * (5.5f * u), n, gold,
                           true);
-    } else if (s.satModel == kModelTiangong) {
+    } else if (s.model == kModelTiangong) {
         // Metres times u: the labs' arrays, tip to tip about 58 m, span about 5.8 b.
         const float u = 0.1f * b;
         const Rgb module = rgb(0xe2e5e9), blue = rgb(0x3f63a8), ship = rgb(0xc9ccd0);
@@ -1409,7 +1417,7 @@ Camera makeCamera(const Scene& s, const View& view, int width, int height) {
     c.width = width;
     c.height = height;
     c.cx = width * 0.5f;
-    c.cy = height * 0.5f;
+    c.cy = height * 0.5f + v.shiftY;
     if (v.mode == ViewMode::Chase && s.satValid) return chaseCamera(s, v, c);
 
     Vec3f base = s.satValid ? s.sat : (s.hasHome ? s.home * 3.0f : Vec3f{3, 0, 0});
@@ -1673,7 +1681,7 @@ void overlayInto(const Scene& s, const View& view, const Frame& f, Emitter& em, 
         if (satShown && (chase || v.zoom > 1.02f)) {
             out.satellite = {x, y, true};
             if (chase)
-                drawSatelliteModel(s, cam, em);
+                drawSatelliteModel(ModelPose{s.sat, s.satVel, s.sun, s.satSunlit, s.satModel}, cam, em);
             else
                 drawSatelliteIcon(s, cam, em, st.satellite, x, y);
         }
@@ -1695,6 +1703,32 @@ void renderOverlay(const Scene& s, const View& view, const Frame& f, RenderInfo*
     const Canvas cv = canvasOf(f);
     Emitter em{cv, nullptr, memoryReady(f.memory, cv) ? f.memory : nullptr, to565(0xdfe8f2)};
     overlayInto(s, view, f, em, out, styleOr(style));
+}
+
+void drawModelAt(const Frame& f, uint8_t model, float x, float y, float spanPx, float headingRad, float tiltDeg,
+                 bool sunlit) {
+    if (!f.pixels || f.width <= 0 || f.height <= 0) return;
+    // A small world of its own: the model at (0, 0, 2) (its "up" +z), flying along heading in the
+    // x-y plane; the eye above it, tilted tiltDeg towards -y; the screen's right +x, its up +y
+    // (headingRad 0 flies to the screen's right, pi/2 up it); lit from above and the upper left.
+    const Vec3f sat{0, 0, 2};
+    const Vec3f vel{std::cos(headingRad), std::sin(headingRad), 0};
+    const Vec3f sun = normalize(Vec3f{-0.35f, 0.45f, 0.82f});
+    const float t = tiltDeg * kDeg, dist = 1.0f;
+    Camera c;
+    c.eye = sat + Vec3f{0, -std::sin(t), std::cos(t)} * dist;
+    c.fwd = Vec3f{0, std::sin(t), -std::cos(t)};
+    c.right = Vec3f{1, 0, 0};
+    c.up = Vec3f{0, std::cos(t), std::sin(t)};
+    // The model is drawn b = 0.025 dist a unit; the ISS's truss 110 x 0.08 b (8.8 b) across, the
+    // generic's wings 11.2 b, Tiangong's arrays about 5.8 b: the focal length fits spanPx.
+    const float units = model == kModelIss ? 8.8f : model == kModelTiangong ? 5.8f : 11.2f;
+    c.focal = spanPx / (units * 0.025f * dist);
+    c.cx = x, c.cy = y;
+    c.width = f.width, c.height = f.height;
+    const Canvas cv = canvasOf(f);
+    Emitter em{cv, nullptr, nullptr, to565(0xdfe8f2)};
+    drawSatelliteModel(ModelPose{sat, vel, sun, sunlit, model}, c, em);
 }
 
 namespace {

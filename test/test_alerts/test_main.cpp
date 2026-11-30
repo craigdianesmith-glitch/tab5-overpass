@@ -287,7 +287,7 @@ double crossings(const std::vector<int16_t> &v) {
 }  // namespace
 
 static void sounds_have_their_length_and_no_clipping() {
-    for (Sound s : {Sound::Chime, Sound::Rise}) {
+    for (Sound s : {Sound::Chime, Sound::Rise, Sound::Sputnik}) {
         const auto v = make(s);
         TEST_ASSERT_EQUAL((int)lround(soundSeconds(s) * kSoundRate), (int)v.size());
         int peak = 0;
@@ -299,7 +299,7 @@ static void sounds_have_their_length_and_no_clipping() {
 }
 
 static void sounds_start_softly_and_end_at_zero() {
-    for (Sound s : {Sound::Chime, Sound::Rise}) {
+    for (Sound s : {Sound::Chime, Sound::Rise, Sound::Sputnik}) {
         const auto v = make(s);
         TEST_ASSERT_EQUAL_INT16(0, v.front());
         TEST_ASSERT_EQUAL_INT16(0, v.back());
@@ -319,6 +319,18 @@ static void the_rise_is_brighter_than_the_chime() {
     TEST_ASSERT_TRUE(rise.size() > chime.size());
 }
 
+static void sputnik_is_four_beeps() {
+    // 0.3 s on, 0.3 s off: each beep's middle far louder than the gap after it (only the hiss).
+    const auto v = make(Sound::Sputnik);
+    for (int k = 0; k < 4; ++k) {
+        const size_t on = (size_t)((0.6 * k + 0.1) * kSoundRate), off = (size_t)((0.6 * k + 0.4) * kSoundRate);
+        const double beep = rms(v, on, kSoundRate / 10), gap = rms(v, off, kSoundRate / 10);
+        TEST_ASSERT_TRUE(beep > 5000);
+        TEST_ASSERT_TRUE(gap < beep / 10);
+        TEST_ASSERT_TRUE(gap > 0);  // the hiss
+    }
+}
+
 int main(int, char **) {
     UNITY_BEGIN();
     RUN_TEST(filters_brightness_favourites_and_visibility);
@@ -335,5 +347,6 @@ int main(int, char **) {
     RUN_TEST(sounds_have_their_length_and_no_clipping);
     RUN_TEST(sounds_start_softly_and_end_at_zero);
     RUN_TEST(the_rise_is_brighter_than_the_chime);
+    RUN_TEST(sputnik_is_four_beeps);
     return UNITY_END();
 }
