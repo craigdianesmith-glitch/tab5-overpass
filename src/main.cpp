@@ -20,6 +20,8 @@
 #include "data/CloudData.h"
 #include "data/EarthData.h"
 #include "app/Settings.h"
+#include "bortle_map.h"
+#include "clock_zone.h"
 #include "geocode.h"
 #include "location_screen.h"
 #include "data/Predictor.h"
@@ -92,6 +94,18 @@ void goHome() {
 void goSettings() {
     g_screen = Screen::SETTINGS;
     settingsEnter();
+}
+
+// A new location (the Location screen, or the soak's ##W walk): its sky's class from the light
+// map, replacing any set by hand; both saved; the predictor sees the new location's version and
+// works the passes out again.
+void applyLocation(double lat, double lon, double altM, const String &label) {
+    const uint8_t bortle = (uint8_t)lightmap::bortleAt(lat, lon);
+    saveBortle(bortle, true);
+    AppState::setBortle(bortle, true);
+    saveLocation(lat, lon, altM, label);
+    AppState::setLocation({lat, lon, altM, label});
+    Serial.printf("[settings] location set, near %.1f, %.1f, Bortle %u\n", lat, lon, bortle);
 }
 
 // When the screen was last touched, for the WiFi watchdog's restart: see
@@ -317,6 +331,62 @@ void checkRotation() {
 }
 
 #ifndef RELEASE_BUILD
+// The soak's walk round the world (tools/soak.py): each ##W makes the next of these places the
+// location, as the Location screen does (applyLocation: the map's class, saved, the passes again),
+// and goes home; the step after the last goes back to where the walk began - its location and its
+// class, by map or by hand - remembered at the first step, in RAM only. ##w goes back at once.
+// Each step logs its place, class and clock for the soak's summary to check (tools/soak.py WALK).
+void devWalk(bool backNow) {
+    struct Place {
+        const char *label;
+        double lat, lon, altM;
+    };
+    static const Place kPlaces[] = {
+        {"Galloway Forest", 55.10, -4.40, 200}, {"New York", 40.7128, -74.0060, 10},
+        {"Mumbai", 19.0760, 72.8777, 10},       {"Auckland", -36.8485, 174.7633, 20},
+        {"NamibRand", -24.95, 16.0, 1000},
+    };
+    constexpr int N = (int)(sizeof kPlaces / sizeof kPlaces[0]);
+    static int next = 0;  // the step to take: 0, not walking
+    static Location home;
+    static uint8_t homeBortle = DEFAULT_BORTLE;
+    static bool homeFromMap = true;
+    if (next == 0) {
+        if (backNow) {
+            Serial.println("[walk] not walking");
+            return;
+        }
+        home = AppState::location();
+        homeBortle = AppState::settings().bortle;
+        homeFromMap = AppState::settings().bortleFromMap;
+        next = 1;
+    }
+    const bool goingHome = backNow || next > N;
+    const Location to = goingHome ? home
+                                  : Location{kPlaces[next - 1].lat, kPlaces[next - 1].lon, kPlaces[next - 1].altM,
+                                             String(kPlaces[next - 1].label)};
+    const int step = goingHome ? N + 1 : next;
+    next = goingHome ? 0 : next + 1;
+    if (g_screen == Screen::VIEW) globeLeave();
+    if (g_screen == Screen::DOME) skyDomeLeave();
+    applyLocation(to.lat, to.lon, to.altM, to.label);
+    if (goingHome && !homeFromMap) {  // a class set by hand there: kept
+        saveBortle(homeBortle, false);
+        AppState::setBortle(homeBortle, false);
+    }
+    const Settings s = AppState::settings();
+    const time_t now = time(nullptr);
+    const int zone = timeZoneAt(to.lat, to.lon);
+    char clock[16];
+    timeZoneFormat(now, zone, clock, sizeof clock);
+    struct tm utc;
+    gmtime_r(&now, &utc);
+    Serial.printf("[walk] %d/%d %s%s near %.1f, %.1f: Bortle %u (%s), utc %02d:%02d, clock %s, zone %d\n", step, N + 1,
+                  goingHome ? "home: " : "", to.label.c_str(), to.lat, to.lon, s.bortle, s.bortleFromMap ? "map" : "hand",
+                  utc.tm_hour, utc.tm_min, clock, zone);
+    goHome();
+}
+
 void asmSearchCheck() {
     std::vector<catalogue::Entry> list;
     if (!catalogue::entries(list) || time(nullptr) < 1700000000) {
@@ -394,7 +464,7 @@ void asmSearchCheck() {
 // echoing log lines back as the port opens.
 //   ##S  screenshot for tools/screenshot.py (refused with a password shown)
 //   ##P  run the pass prediction again (development builds only: soak tests)
-//   ##V  the ISS's view from the satellite, ##O from outside at 60x (development builds only)
+//   ##V  the ISS's view from the satellite, ##O from outside at 60x, ##M from the satellite at 60x (development builds only)
 //   ##D  the next naked-eye pass's sky dome, ##E the next that vanishes, ##F the next that comes
 //        out of the Earth's shadow, ##I the ISS's details
 //   ##C  the credits (again: the next page), ##T Settings, ##H home
@@ -411,6 +481,13 @@ void asmSearchCheck() {
 //        10 s, its rise (the "now" sound) in 70 s, whatever the lead times and filters; the auto sky
 //        view as for a real one (leave the Tab5 untouched a minute, on home or a globe, to see it)
 //   ##U  the alert schedule to the log (development builds)
+//   ##W  the next place of the soak's walk round the world as the location (the light map's
+//        Bortle, the passes again), then home; after the last, back where the walk began; ##w
+//        back at once (development builds; devWalk)
+//   ##R  Find a satellite with COSMOS typed, ##N the Alerts page (development builds; the manual's
+//        screenshots)
+//   ##Q  the clouds fetched and built with the PSRAM squeezed as the 30 Nov soak found it
+//        (development builds; clouddata::devSqueezeFetch)
 //   ##!  and one more character: the WiFi watchdog's bench (wifi_watch.h; development builds only),
 //        overhead's "##!" commands, carried out on the net task within its pass (about a second;
 //        longer while a fetch runs), except z/Z, at once from here:
@@ -461,16 +538,16 @@ void serialCommands() {
             bench = true;
             continue;
         }
-        // ##V the ISS from the satellite's view, ##O from outside at 60x: testing the globe
-        // with no finger on the screen.
-        if (c == 'V' || c == 'O') {
+        // ##V the ISS from the satellite's view, ##O from outside at 60x, ##M from the satellite at
+        // 60x: testing the globe with no finger on the screen.
+        if (c == 'V' || c == 'O' || c == 'M') {
             g_detailFrom = Screen::HOME;
             if (g_screen == Screen::VIEW) globeLeave();
             if (g_screen == Screen::DOME) skyDomeLeave();
             openDetail(25544);
             if (g_screen == Screen::DETAIL) {
                 openView();
-                if (g_screen == Screen::VIEW) globeSet(c == 'O' ? 1 : 0, c == 'O' ? 2 : 0);
+                if (g_screen == Screen::VIEW) globeSet(c == 'O' ? 1 : 0, c == 'V' ? 0 : 2);
             }
         }
         if (c == 'K' && g_screen == Screen::VIEW) globePieCheck();
@@ -544,6 +621,19 @@ void serialCommands() {
             predictor::requestRun();
         }
         if (c == 'J') passalerts::devSynthetic();
+        if (c == 'W' || c == 'w') devWalk(c == 'w');
+        if (c == 'Q') clouddata::devSqueezeFetch();
+        if (c == 'R' || c == 'N') {  // Find a satellite with "COSMOS" typed, or the Alerts page: for the manual's screenshots
+            if (g_screen == Screen::VIEW) globeLeave();
+            if (g_screen == Screen::DOME) skyDomeLeave();
+            if (c == 'R') {
+                searchDevQuery("COSMOS");
+                openSearch();
+            } else {
+                g_screen = Screen::ALERTS;
+                alertsScreenEnter();
+            }
+        }
         if (c == 'U') passalerts::devList();
 #endif
         if (c == 'S') {
@@ -853,9 +943,7 @@ void loop() {
             if (a == LocationAction::BACK) {
                 goSettings();
             } else if (a == LocationAction::LOCATION_SET) {
-                saveLocation(lat, lon, altM, label);
-                AppState::setLocation({lat, lon, altM, label});
-                Serial.printf("[settings] location set, near %.1f, %.1f\n", lat, lon);
+                applyLocation(lat, lon, altM, label);
                 goHome();
             }
         }

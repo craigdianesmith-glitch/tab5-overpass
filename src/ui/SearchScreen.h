@@ -8,6 +8,9 @@
 
 enum class SearchAction { NONE, BACK, OPEN };
 
+#ifndef RELEASE_BUILD
+void searchDevQuery(const char *q);  // ##R (development builds)
+#endif
 void searchEnter();  // full redraw, the query kept from last time
 SearchAction searchHandleTouch(int x, int y);
 // The satellite chosen when searchHandleTouch returned OPEN.

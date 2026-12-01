@@ -4,6 +4,7 @@
 
 #include <algorithm>
 
+#include "bortle_map.h"
 #include "overpass_config.h"
 
 namespace {
@@ -28,6 +29,9 @@ Settings loadSettings() {
     s.minElevationDeg = prefs.getFloat("minel", DEFAULT_MIN_ELEVATION_DEG);
     s.twilightDeg = prefs.getFloat("twilight", DEFAULT_TWILIGHT_DEG);
     s.maxMagnitude = prefs.getFloat("maxmag", DEFAULT_MAX_MAGNITUDE);
+    // Never set (a first boot, or a Bortle left at its old default before the map): the map's.
+    // Set by hand before the map came in: kept, until the next location.
+    s.bortleFromMap = prefs.isKey("bortle") ? prefs.getBool("bortlemap", false) : true;
     s.bortle = prefs.getUChar("bortle", DEFAULT_BORTLE);
     if (s.bortle < 1 || s.bortle > 9) s.bortle = DEFAULT_BORTLE;
     s.clouds = prefs.getBool("clouds", true);
@@ -49,6 +53,7 @@ Settings loadSettings() {
         s.altM = DEFAULT_ALT_M;
         s.label = DEFAULT_LABEL;
     }
+    if (s.bortleFromMap) s.bortle = (uint8_t)lightmap::bortleAt(s.lat, s.lon);
     return s;
 }
 
@@ -77,10 +82,11 @@ void saveBrightness(uint8_t pct) {
     prefs.end();
 }
 
-void saveBortle(uint8_t bortle) {
+void saveBortle(uint8_t bortle, bool fromMap) {
     Preferences prefs;
     prefs.begin(NAMESPACE, false);
     prefs.putUChar("bortle", bortle);
+    prefs.putBool("bortlemap", fromMap);
     prefs.end();
 }
 

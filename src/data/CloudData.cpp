@@ -29,7 +29,6 @@ constexpr const char *kNoaaUrl =
 constexpr const char *kEumetsatUrl =
     "https://view.eumetsat.int/geoserver/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
     "&LAYERS=mumi:worldcloudmap_ir108&STYLES=&CRS=CRS:84&BBOX=-180,-90,180,90&FORMAT=image/png";
-constexpr size_t kMaxBody = 4u << 20;  // NOAA's 2048 x 1024 is ~0.8 MB, EUMETView's RGB ~1.5 MB
 
 std::atomic<const uint8_t *> g_map{nullptr};
 std::atomic<uint32_t> g_version{0};
@@ -43,9 +42,40 @@ clouds::Schedule g_sched;
 bool g_began = false;
 int64_t g_lastYieldUs = 0;
 char g_why[64];
+#ifndef RELEASE_BUILD
+std::atomic<bool> g_devSqueeze{false};  // ##Q (devSqueezeFetch)
+bool g_devForce = false;               // the check fetches even the frame held
+#endif
 
 void *psramAlloc(size_t n) { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); }
 void psramFree(void *p) { heap_caps_free(p); }
+
+// lib/clouds' scratch during a build: from the back map buffer while it is idle (after the PNG
+// in it during the decode, all of it during the cloudiness pass), the PSRAM when that is full or
+// off. Bump only: what is freed there comes back when the phase ends. With the globe's satellite
+// view open the PSRAM can't spare the cloudiness pass's 0.6 MB beside the decode's image (##Q in
+// the 1 Dec soak: 5 of 6 failed there).
+struct Arena {
+    uint8_t *lo = nullptr, *hi = nullptr;  // the back buffer, while a build runs
+    uint8_t *top = nullptr, *end = nullptr;  // where the next comes from; top == end: off
+} g_arena;
+
+void *cloudAlloc(size_t n) {
+    const size_t a = (n + 63) & ~(size_t)63;
+    if (g_arena.top && (size_t)(g_arena.end - g_arena.top) >= a) {
+        void *p = g_arena.top;
+        g_arena.top += a;
+        return p;
+    }
+    return psramAlloc(n);
+}
+void cloudFree(void *p) {
+    if (p && !(p >= (void *)g_arena.lo && p < (void *)g_arena.hi)) psramFree(p);  // (the arena's: nothing)
+}
+void arenaPhase(uint8_t *from, uint8_t *to) {
+    g_arena.top = from;
+    g_arena.end = to;
+}
 
 // lib/clouds' long loops call this every few rows: a tick off every 50 ms, so that core 0's idle
 // task (and its watchdog) runs under the net task's priority 1.
@@ -104,8 +134,9 @@ struct Answer {
 
 // One GET, holding the radio's turn (wifi_watch.h) for the whole of it, as Catalogue.cpp. The
 // TLS as there: no certificate store on the device; the data is public and checked for shape
-// before it is used. nullptr, or why not (g_why).
-const char *get(const String &url, size_t maxBody, Answer &a) {
+// before it is used. nullptr, or why not (g_why). The body into a buffer of its own, or into
+// `into` (maxBody bytes, the caller's: never freed here).
+const char *get(const String &url, size_t maxBody, Answer &a, uint8_t *into = nullptr) {
     if (WiFi.status() != WL_CONNECTED) return "no WiFi";
     WiFiClientSecure tls;
     tls.setInsecure();
@@ -139,8 +170,10 @@ const char *get(const String &url, size_t maxBody, Answer &a) {
             if (len > (int)maxBody) {
                 why = "the answer is too big";
             } else {
-                const size_t cap = len > 0 ? (size_t)len : maxBody;
-                a.body = (uint8_t *)psramAlloc(cap);
+                // No length (HTTP/1.0 to the close, as NOAA answers): room for maxBody, and an
+                // answer that fills it is refused below.
+                const size_t cap = into ? maxBody : len > 0 ? (size_t)len : maxBody;
+                a.body = into ? into : (uint8_t *)psramAlloc(cap);
                 if (!a.body) {
                     why = "no room for the download";
                 } else {
@@ -152,6 +185,8 @@ const char *get(const String &url, size_t maxBody, Answer &a) {
                         snprintf(g_why, sizeof g_why, "the download broke off (%u of %d bytes; %d)",
                                  (unsigned)a.n, len, wrote);
                         why = g_why;
+                    } else if (len <= 0 && a.n == cap) {
+                        why = "the answer is too big";  // filled the room: cut short, maybe
                     }
                 }
             }
@@ -159,7 +194,7 @@ const char *get(const String &url, size_t maxBody, Answer &a) {
         http.end();
     }
     if (why && a.body) {
-        psramFree(a.body);
+        if (a.body != into) psramFree(a.body);
         a.body = nullptr;
     }
     return why;
@@ -181,11 +216,13 @@ String urlFor(uint16_t src, int w, int h, uint32_t frame) {
 }
 
 // PNG -> cloudiness -> cube into the buffer the renderer isn't using, then the swap.
-const char *build(uint8_t *png, size_t n, uint16_t src, uint32_t frame) {
+// png is in the back buffer itself (see check), read whole before the cube is written over it;
+// img (pngGreyBytes, taken before the download) is freed here.
+const char *build(const uint8_t *png, size_t n, uint8_t *img, int back, uint16_t src, uint32_t frame) {
     const int w = clouds::kSrcW, h = clouds::kSrcH;
     int pw, ph;
     if (!clouds::pngSize(png, n, pw, ph) || pw != w || ph != h) {
-        psramFree(png);
+        psramFree(img);
         return "not a 2048 x 1024 PNG";
     }
     const uint32_t t0 = millis();
@@ -195,30 +232,23 @@ const char *build(uint8_t *png, size_t n, uint16_t src, uint32_t frame) {
         if (!g_land || !clouds::makeLand(g_land, w, h)) {
             psramFree(g_land);
             g_land = nullptr;
-            psramFree(png);
+            psramFree(img);
             return "no room for the land bits";
         }
         landMs = millis() - t0;
     }
-    uint8_t *img = (uint8_t *)psramAlloc(clouds::pngGreyBytes(w, h));
-    if (!img) {
-        psramFree(png);
-        return "no room for the image";
-    }
+    uint8_t *const buf = g_buf[back];
+    g_arena.lo = buf;
+    g_arena.hi = buf + clouds::kMapBytes;
     const uint32_t t1 = millis();
+    arenaPhase(buf + ((n + 63) & ~(size_t)63), g_arena.hi);  // after the PNG
     const char *why = clouds::decodePng(png, n, img, w, h);
-    psramFree(png);
+    arenaPhase(buf, g_arena.hi);  // the PNG read: all of it
     const uint32_t t2 = millis();
     if (!why) why = clouds::cloudiness(img, w, h, g_land, src);
     const uint32_t t3 = millis();
-    const int back = g_front == 0 ? 1 : 0;
-    if (!why && !g_buf[back]) {
-        g_buf[back] = (uint8_t *)heap_caps_aligned_alloc(64, clouds::kMapBytes, MALLOC_CAP_SPIRAM);
-        if (!g_buf[back]) why = "no room for the map";
-    }
-    // The buffer about to be written was the renderer's until the last swap: a frame that took
-    // it then has long finished, but wait if that swap was only just now.
-    while (!why && g_front >= 0 && millis() - g_swapMs < kRetireMs) vTaskDelay(pdMS_TO_TICKS(100));
+    arenaPhase(nullptr, nullptr);  // the cube is written there: off, the scratch from the PSRAM
+    g_arena.lo = g_arena.hi = nullptr;
     const uint32_t t4 = millis();
     if (!why) why = clouds::buildCube(img, w, h, g_buf[back], frame, src);
     psramFree(img);
@@ -254,36 +284,92 @@ void check(clouds::Ask ask) {
     const uint8_t *m = g_map.load();
     const uint32_t held = m ? clouds::mapFrame(m) : 0;
     char ft[24];
+#ifndef RELEASE_BUILD
+    if (g_devForce) {
+        // ##Q: fetch the frame held again (the schedule records it as a new one: harmless)
+    } else
+#endif
     if (tiny.frame <= held) {
         Serial.printf("[clouds] %s's newest frame is %s, the one held%s\n", name, frameText(tiny.frame, ft, sizeof ft),
                       stale ? " (over 3 hours old)" : "");
         g_sched.done(now, ask, stale ? clouds::Outcome::Stale : clouds::Outcome::Same, tiny.frame);
         return;
     }
-    Answer img;
-    why = get(urlFor(src, clouds::kSrcW, clouds::kSrcH, tiny.frame), kMaxBody, img);
+    // The memory (the 30 Nov soak, then ##Q on 1 Dec 2026): with the globe's satellite view open
+    // the PSRAM is 5.1 MB free, its largest block 2.4 MB, and a 4 MB download buffer, then the
+    // decode's 2 MB beside a 0.8 MB one, then the second map's buffer, each found no room in
+    // turn. So both maps' buffers are made at the first fetch and kept, the download goes into
+    // the one the renderer isn't using (the PNG is decoded before the cube is written there),
+    // and the decode's buffer is the only one asked for each time.
+    for (int i = 0; i < 2 && !why; i++) {
+        if (!g_buf[i]) g_buf[i] = (uint8_t *)heap_caps_aligned_alloc(64, clouds::kMapBytes, MALLOC_CAP_SPIRAM);
+        if (!g_buf[i]) why = "no room for the map";
+    }
+    uint8_t *grey = why ? nullptr : (uint8_t *)psramAlloc(clouds::pngGreyBytes(clouds::kSrcW, clouds::kSrcH));
+    if (!why && !grey) why = "no room for the image";
+    if (why) {
+        Serial.printf("[clouds] %s: %s\n", name, why);
+        g_sched.done(time(nullptr), ask, clouds::Outcome::Failed, 0);
+        return;
+    }
+    // The back buffer was the renderer's until the last swap: a frame that took it then has long
+    // finished, but wait if that swap was only just now.
+    const int back = g_front == 0 ? 1 : 0;
+    while (g_front >= 0 && millis() - g_swapMs < kRetireMs) vTaskDelay(pdMS_TO_TICKS(100));
+    Answer img;  // NOAA's PNG ~0.8 MB, EUMETView's ~1.5 MB, in the map's 1.69 MB
+    why = get(urlFor(src, clouds::kSrcW, clouds::kSrcH, tiny.frame), clouds::kMapBytes, img, g_buf[back]);
     const uint32_t fetchMs = millis() - t0;
     if (!why) {
         // The frame the server answered with (it takes the nearest it has).
         const uint32_t frame = img.frame ? img.frame : tiny.frame;
         Serial.printf("[clouds] %s frame %s: %u bytes in %u ms\n", name, frameText(frame, ft, sizeof ft), (unsigned)img.n,
                       (unsigned)fetchMs);
-        why = build(img.body, img.n, src, frame);  // frees the body
+        why = build(img.body, img.n, grey, back, src, frame);  // frees grey
+        grey = nullptr;
         if (!why) {
             g_sched.done(time(nullptr), ask, stale ? clouds::Outcome::Stale : clouds::Outcome::New, frame);
             return;
         }
     }
+    psramFree(grey);  // (null after build)
     Serial.printf("[clouds] %s: %s\n", name, why);
     g_sched.done(time(nullptr), ask, clouds::Outcome::Failed, 0);
 }
+
+#ifndef RELEASE_BUILD
+// ##Q: the PSRAM as the 30 Nov soak found it with the satellite view open (largest block 2.4 MB,
+// 5.1 MB free in all), made by holding blocks, and a whole NOAA fetch and build in it, the frame
+// held or not; then the blocks let go. Before the fix this logged "no room for the download", then "for the image".
+void squeezeAndFetch() {
+    // Only what the largest blocks have over 2.4 MB held (the satellite view's resting state is
+    // 5.1 MB free, the largest near 4 MB): the largest then 2.4 MB, as the soak's health lines had it.
+    constexpr size_t kBlock = 2431u << 10;
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    void *held[16];
+    int n = 0;
+    for (size_t l; n < 16 && (l = heap_caps_get_largest_free_block(caps)) > kBlock;) {
+        void *p = heap_caps_malloc(l - kBlock, caps);
+        if (!p) break;
+        held[n++] = p;
+    }
+    Serial.printf("[clouds] squeeze: %d blocks held; PSRAM %u KB free, largest %u KB\n", n, psramFreeKb(),
+                  (unsigned)(heap_caps_get_largest_free_block(caps) / 1024));
+    g_devForce = true;
+    check(clouds::Ask::Noaa);
+    g_devForce = false;
+    for (int i = 0; i < n; i++)
+        if (held[i]) psramFree(held[i]);
+    Serial.printf("[clouds] squeeze over; PSRAM %u KB free, largest %u KB\n", psramFreeKb(),
+                  (unsigned)(heap_caps_get_largest_free_block(caps) / 1024));
+}
+#endif
 
 }  // namespace
 
 void begin() {
     if (g_began) return;
     g_began = true;
-    clouds::mem() = {psramAlloc, psramFree};
+    clouds::mem() = {cloudAlloc, cloudFree};
     clouds::yieldHook = yieldTick;
     // This device's minutes after HH:50 (CLOUDS.md 3: not every device at once).
     uint8_t mac[6] = {0};
@@ -315,6 +401,10 @@ void setGlobeOnScreen(bool on) { g_onScreen.store(on); }
 
 void setEnabled(bool on) { g_enabled.store(on); }
 
+#ifndef RELEASE_BUILD
+void devSqueezeFetch() { g_devSqueeze.store(true); }
+#endif
+
 void service() {
     if (!g_began || !g_enabled.load()) return;
     const time_t now = time(nullptr);
@@ -322,6 +412,12 @@ void service() {
     // Not before the first pass table: the start's fetch broke off three times in four alongside the
     // first prediction (and the sounds being made), both on core 0 (28 Nov 2026).
     if (AppState::passesVersion() == 0) return;
+#ifndef RELEASE_BUILD
+    if (g_devSqueeze.exchange(false)) {
+        squeezeAndFetch();
+        return;
+    }
+#endif
     const clouds::Ask ask = g_sched.next(now, g_onScreen.load());
     if (ask != clouds::Ask::Nothing) {
         check(ask);

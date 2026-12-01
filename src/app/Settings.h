@@ -37,8 +37,10 @@ struct Settings {
     float maxMagnitude;  // the alerts' brightness filter (DESIGN.md 6.5), set on the Alerts page
 
     // The sky's Bortle class, 1 (darkest) to 9 (inner city): the naked-eye limit passes are
-    // judged against (docs/DECISIONS.md). Set by hand until the light-pollution map is in.
+    // judged against (docs/DECISIONS.md). From the light-pollution map (lib/lightmap) for the
+    // location, set again by each new location; - and + in Settings override it until then.
     uint8_t bortle;
+    bool bortleFromMap;  // the map's (and worked out again at boot), or set by hand
 
     // Live clouds over the globe (docs/CLOUDS.md): fetched and drawn, or neither. On by default.
     bool clouds;
@@ -53,7 +55,7 @@ Settings loadSettings();
 void saveLocation(double lat, double lon, double altM, const String &label);
 void saveWifi(const String &ssid, const String &pass);
 void saveBrightness(uint8_t pct);
-void saveBortle(uint8_t bortle);
+void saveBortle(uint8_t bortle, bool fromMap);
 void saveClouds(bool on);
 void saveNames(bool on);
 void saveAlertPrefs(const AlertPrefs &a);

@@ -105,6 +105,10 @@ void drawList() {
 
 }  // namespace
 
+#ifndef RELEASE_BUILD
+void searchDevQuery(const char *q) { g_query = q; }  // ##R (development builds): a query typed in
+#endif
+
 void searchEnter() {
     catalogue::entries(g_all);
     match();

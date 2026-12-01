@@ -42,6 +42,12 @@ void setGlobeOnScreen(bool on);
 // the map held stays (it is shown again as soon as the switch is on).
 void setEnabled(bool on);
 
+#ifndef RELEASE_BUILD
+// ##Q (development builds): on the net task's next pass, the PSRAM squeezed as the 30 Nov soak
+// found it and a whole fetch and build in it (CloudData.cpp squeezeAndFetch).
+void devSqueezeFetch();
+#endif
+
 // The net task, every pass, with the WiFi up and the clock set: fetches, builds and swaps when
 // the schedule says.
 void service();

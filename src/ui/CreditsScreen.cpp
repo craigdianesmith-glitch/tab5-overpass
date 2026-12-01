@@ -41,8 +41,8 @@ const char *const kPage2[] = {
     "#THE EARTH",
     "Coastlines, land and country names: made with Natural Earth.",
     "The Earth's colour: Blue Marble: Next Generation, NASA Earth Observatory (Reto Stoeckli). "
-    "Night lights: Black Marble 2016, NASA Earth Observatory images by Joshua Stevens, using "
-    "Suomi NPP VIIRS data from Miguel Roman, NASA GSFC.",
+    "Night lights, and the sky's Bortle class estimated from them: Black Marble 2016, NASA Earth "
+    "Observatory images by Joshua Stevens, using Suomi NPP VIIRS data from Miguel Roman, NASA GSFC.",
     "Relief and sea depths: ETOPO 2022, NOAA National Centers for Environmental Information "
     "(doi:10.25921/fd45-gt74), CC0.",
     "Clouds: derived from the NOAA/NESDIS Global Mosaic of Geostationary Satellite Imagery "

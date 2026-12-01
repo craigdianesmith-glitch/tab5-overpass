@@ -140,7 +140,8 @@ const char *bortleName(int b) {
 
 void drawSky() {
     auto &c = screen::canvas();
-    const int b = AppState::settings().bortle;
+    const Settings s = AppState::settings();
+    const int b = s.bortle;
     c.fillRect(COL2_X, SKY_Y, COL_W, SKY_H, theme::BG);
     c.fillRoundRect(COL2_X, SKY_Y, STEP_W, SKY_H, 8, b > 1 ? theme::BTN : theme::OFF);
     c.fillRoundRect(COL2_X + COL_W - STEP_W, SKY_Y, STEP_W, SKY_H, 8, b < 9 ? theme::BTN : theme::OFF);
@@ -159,7 +160,7 @@ void drawSky() {
     c.setTextColor(theme::GREY);
     c.drawString(bortleName(b), COL2_X + COL_W / 2, SKY_Y + 52);
     char t[64];
-    snprintf(t, sizeof t, "naked eye to mag %.1f", astro::bortleLimit(b));
+    snprintf(t, sizeof t, "naked eye to mag %.1f, %s", astro::bortleLimit(b), s.bortleFromMap ? "by map" : "by hand");
     c.drawString(t, COL2_X + COL_W / 2, SKY_Y + 72);
     screen::markDirty(COL2_X, SKY_Y, COL_W, SKY_H);
 }
@@ -308,8 +309,8 @@ SettingsAction settingsHandleTouch(int x, int y, bool pressed, bool clicked) {
     const int step = inside(x, y, COL2_X, SKY_Y, STEP_W, SKY_H) ? -1
                    : inside(x, y, COL2_X + COL_W - STEP_W, SKY_Y, STEP_W, SKY_H) ? 1 : 0;
     if (step != 0 && b + step >= 1 && b + step <= 9) {
-        AppState::setBortle((uint8_t)(b + step));
-        saveBortle((uint8_t)(b + step));
+        AppState::setBortle((uint8_t)(b + step), false);
+        saveBortle((uint8_t)(b + step), false);
         drawSky();
         screen::flush();
         return SettingsAction::NONE;

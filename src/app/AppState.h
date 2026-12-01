@@ -93,8 +93,9 @@ Location location();
 uint32_t locationVersion();
 void setLocation(const Location &loc);
 void setBrightness(uint8_t pct);
-// The sky's class; bumps filtersVersion(), so the predictor works the passes out again.
-void setBortle(uint8_t bortle);
+// The sky's class, and whether it is the light map's; bumps filtersVersion(), so the predictor
+// works the passes out again.
+void setBortle(uint8_t bortle, bool fromMap);
 uint32_t filtersVersion();
 // Settings' live clouds switch, cheap enough for every frame of the globe.
 bool cloudsOn();

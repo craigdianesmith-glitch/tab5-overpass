@@ -4,3 +4,9 @@ build/
 include/secrets.h
 *.core
 __pycache__/
+
+# Never in the repository: the full-flash backups hold the WiFi password; soak logs and release
+# files are local (the release files go on the GitHub release itself).
+backups/
+soak/
+release/

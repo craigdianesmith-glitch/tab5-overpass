@@ -1277,3 +1277,109 @@ and dropped is in REUSE.md's row.
   sample they held the boot up 4.5 s. The samples differ from before by at most 13 in 32,767.
 - **The start's cloud fetch waits for the first pass table:** alongside the first prediction it broke
   off three times in four (a read timeout at about 30 KB).
+
+## 2026-11-30: The Bortle class from the light-pollution map, set by each new location
+- As decided on 27 Nov (VIIRS night lights, public domain; not Falchi's atlas, CC BY-NC): the class
+  comes from NASA Black Marble 2016, the image the globe's night side already uses (licence:
+  LICENSES.md), through tools/gen_bortle.py into lib/lightmap (0.1 degree cells as the time zones,
+  246 KB of runs). The image is a display image, saturated in cities, so the class is modelled:
+  linear light (gamma 2.2), each light's glow spread 250 km by Walker's law with 100 km
+  extinction, the zenith's brightness from it, the class from the usual SQM bands. Fitted to 31
+  sites of known class: 21 exact, 9 one off, Hong Kong two off (7; Central's glow spread over the
+  harbour). Gamma 1-3, extinction 50-200 km and a 0.05 degree grid did no better. An estimate, a
+  class either way, and 2016's (LED changes since are not in it).
+- The user's choice: each new location sets the class from the map; Settings' - and + override it
+  until the next location, and the screen says which ("by map", "by hand"). Saved as NVS
+  "bortlemap"; a map class is worked out again at each boot. A class saved by hand before the map
+  came in is kept (as "by hand") until the next location; one never saved is the map's.
+- Tested natively (test/test_lightmap: the table whole, the sites within a class, a move from
+  city to dark site, the edges); test/test_zones likewise pins a location's time zone and clock.
+
+## 2026-11-30: Platform 55.03.313 (Arduino-ESP32 3.3.13, ESP-IDF 5.5.6), for ESP-Hosted 2.13.1
+- M5Stack's reply on M5Tab5-UserDemo #20 (2 Nov): the stall's upstream fix needs both ends - ESP-Hosted
+  2.13.1 on the P4 (its receive buffers allocated up front) and a C6 that reports its transmit queue
+  (M5Burner's "Tab5 ESP32-C6 Wi-Fi SDIO", C6 2.12.6; the factory 1.4.1 does not). Untested by them
+  under memory pressure. 3.3.13's P4 libraries carry ESP-Hosted 2.13.1 (their versions.txt); 4.0.0
+  does too, but is a major version, left for after the release.
+- On the Tab5, C6 still 1.4.1: builds (3.13 MB), native tests as before, boots, joins, predicts
+  (656 ms), fetches the clouds. hosted_rx_rescue.c stays: with a 1.4.1 C6 it is still the only fix,
+  and with 2.12.6 the net under the upstream one. To do: the C6 to 2.12.6, then `##!m` (the rescue's
+  "[mem] ... given PSRAM instead" should no longer come) and the soak. LICENSES.md's platform
+  licence note was checked against 55.03.312-1.
+- 30 Nov, later: the C6 upgraded to 2.12.6 by M5Burner's "Tab5 ESP-Hosted Firmware Upgrade" (v1.0.0, an
+  updater put on the P4 that updates the C6 over SDIO), then the whole 16 MB flash written back from a
+  backup read just before (app, NVS, Earth texture). `##!s`: ESP-Hosted 2.13.1 on the Tab5, 2.12.6 on
+  the C6; joined, -53 dBm, fetches answered; prediction 665 ms, Bortle 8.
+- The soak walks the world (30 Nov): `##W` (development builds; main.cpp devWalk) makes the next of five
+  places the location through the Location screen's own path (applyLocation: the map's class, saved,
+  the passes again) - Galloway Forest, New York, Mumbai, Auckland, NamibRand - then back to where it
+  began (its class kept if set by hand); `##w` goes back at once. tools/soak.py sends `##W` each round
+  and `##w` at the end, and its summary checks each place's class against the map's, its zone's name
+  and clock against UTC, and the prediction after it. On the Tab5, one walk: 6 steps, 0 wrong.
+- The release build's -fmacro-prefix-map flags quoted: unquoted, a project path with a space ("Voice
+  Chat") split them and `pio run -e release` failed.
+
+## 30 Nov 2026: the 6-hour soak, and two fixes from it
+
+The soak on 55.03.313 (ESP-Hosted 2.13.1, C6 2.12.6), 13:44 to 19:44: no restarts, no WiFi watchdog
+steps, 19 predictions (432-682 ms), the walk's 17 steps all right. The least-ever PSRAM of 0 KB and
+internal 41,768 bytes date from the stall test's UDP flood before it, in the same boot (the rescue
+gave ESP-Hosted's receive buffers PSRAM until it ran out); through the soak itself PSRAM never went
+below 5.1 MB free.
+- Clouds: 8 "no room for the download". NOAA answers HTTP/1.0 with no length, so the fetch asked for
+  4 MB at once, and with the globe's satellite view open the PSRAM is 5.1 MB free with its largest
+  block 2.4 MB. A first fix (the largest block, not 4 MB) was flashed untested that night; on 1 Dec
+  ##Q (development builds: the PSRAM squeezed to that state, then a whole fetch) showed each need
+  failing in turn - the download, then the decode's 2 MB beside it, then the second map's buffer,
+  made only at the second build. The fix: both maps' buffers made at the first fetch and kept (the
+  steady state the same, as the second build made it anyway), the PNG downloaded into the one the
+  renderer isn't using (decoded before the cube is written there; 1.69 MB, room for NOAA's 0.8 MB
+  and EUMETView's 1.5 MB, a fuller answer refused), so the decode's 2 MB is the only ask a fetch
+  makes. ##Q then: 3.3 MB free, largest 2.4 MB (harsher than the soak), fetched and built.
+- tools/soak.py's walk check read the first prediction after a step; a run the round's ##P had
+  started a second before finishes after the move with the old class, and the move's own run
+  replaces it 2-3 s later. It reads the last one before the next step now.
+
+## 1 Dec 2026: the 2-hour soak with ##Q, and the clouds' scratch in the idle map
+
+The 2-hour soak (01:12-03:12, ##Q each round with the satellite view up): no restarts, no WiFi
+watchdog steps, the walk right, both hourly fetches built - but ##Q 1 of 6: past the download and
+the decode, then "no room for the cloudiness pass" (or "for the erosion"), its 0.6 MB of scratch.
+So lib/clouds' mem() now takes its scratch from the back map buffer while that is idle - after
+the PNG during the decode, all of it during the cloudiness pass, off before the cube is written
+there - and from the PSRAM past that (bump only; freed with the phase). ##Q then 4 of 4 (3.3 MB
+free, largest 2.4 MB), the PSRAM back to 5,185 KB after each.
+The soak summary's "least-ever internal heap still falling" in that run: 157,008 to 150,112, one
+step each at 30 and 80 min, while the current free stayed 177-180 KB throughout - a deeper
+momentary low (a TLS handshake beside a fetch), not a leak.
+
+## 1 Dec 2026: release build 1.0.0
+
+`pio run -e release` after the confirming soak (03:19-05:19: no restarts, ##Q 6 of 6, walk right):
+Overpass-Tab5/1.0.0, platform 55.03.313. Flash 3,108,784 bytes (18.5%), RAM 83,400 (16.3%).
+No development commands in it (no ##P, ##W, ##Q, walk or squeeze strings; the two "##!" byte runs
+are table data) and no local paths. SHA-256:
+- firmware.bin          0296afa04cf3afd3d269ae39f9f1897c8a7018081c9b82087f952810bd2543f4
+- firmware.factory.bin  0153ae70b1d436092025902ac55658cb145ce1f2b10f9ae3abd9f001026f23ef (whole image, at 0x0)
+- bootloader.bin        c641f095b544c699fa369c202504d2a15d041757a53c8c6672b7b0e4ce990986
+- partitions.bin        8f2ba2a0a5d6f75b7ac2c68f6629dc5889a95ce8c6857253c8c6a527e9bfbc23
+
+## 1 Dec 2026: the release image whole, the manual
+
+- The release image is the app and the globe's Earth texture in one file, written at 0x0
+  (tools/make_release_image.py: firmware.factory.bin, 0xFF to 0x5E0000, then the texture). The
+  texture lives in its own partition and is not in the app image (EARTH_TEXTURE.md 9), so the
+  3.3 MB factory image alone would have given every other Tab5 a flat-coloured globe. The texture
+  was taken from the 30 Nov backup's earth partition (the one the Tab5 had run since). Image
+  16,690,368 bytes, SHA-256 22796cb81f121d286b2ec2c73134770d72c4379e32b08d24a71f7ae0491c8dfe;
+  written whole at 0x0 on the Tab5, it started as a new install should (the splash's Earth from the
+  texture, the WiFi screen) and ran once WiFi and location were set. The Tab5 was left on that
+  image's own app (0296afa0...).
+- The user manual (docs/manual/manual.html, in Overhead's manual's layout) printed to
+  docs/manual/Overpass-v1.0.0-User-Manual.pdf by tools/html2pdf.swift (macOS WebKit: no Chrome
+  here), its screenshots taken by tools/screenshot.py (##S, in every build) - the network names and
+  the IP address blurred. For the screenshots, development commands ##R (Find a satellite with
+  COSMOS typed), ##N (the Alerts page) and ##M (the satellite's view at 60x); not in the release
+  build, whose app is unchanged by them.
+- The LGPL source offer: the repository made public (github.com/craigdianesmith-glitch/tab5-overpass,
+  as LICENSE names), tagged v1.0.0, and the source zip attached to the release.

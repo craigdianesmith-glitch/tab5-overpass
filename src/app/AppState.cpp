@@ -69,9 +69,10 @@ void setPasses(std::shared_ptr<const PassTable> table) {
     g_passesVersion++;
 }
 
-void setBortle(uint8_t bortle) {
+void setBortle(uint8_t bortle, bool fromMap) {
     Lock l;
     g_settings.bortle = bortle;
+    g_settings.bortleFromMap = fromMap;
     g_filtersVersion++;
 }
 

@@ -34,7 +34,8 @@ non-commercial services below replaced, so nothing GPL or non-commercial goes in
 - **ArduinoJson 7.4.3** (Benoit Blanchon, MIT). **Arduino-ESP32** (Espressif, **LGPL-2.1**: the release offers its
   source, with the means to rebuild the firmware, for three years - the written offer in the
   M5Burner text and the release notes) and **ESP-IDF** (Espressif, Apache-2.0 and others), via
-  pioarduino platform 55.03.312-1. (Until 30 Nov 2026 this said Apache-2.0 for both.)
+  pioarduino platform 55.03.313 (Arduino-ESP32 3.3.13, its package.json LGPL-2.1-or-later as before;
+  checked 1 Dec 2026). (Until 30 Nov 2026 this said Apache-2.0 for both.)
 
 ## Services the device calls
 - **Open-Meteo geocoding API** (the location search; overhead's geocode.cpp). Open-Meteo's

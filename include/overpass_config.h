@@ -39,7 +39,7 @@ inline bool isFavouriteSatellite(uint32_t norad) {
     return false;
 }
 
-// The sky until the user says (or the light-pollution map is in): Bortle 5, suburban.
+// The sky where the light map can't say (a NaN location) or a saved class is out of range: Bortle 5.
 constexpr uint8_t DEFAULT_BORTLE = 5;
 // A satellite's standard magnitude when none is known: typical of CelesTrak's visual group
 // (its brightest objects), shown as approximate. Provisional: docs/DECISIONS.md.
