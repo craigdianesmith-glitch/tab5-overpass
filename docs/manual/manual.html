@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<title>Overpass v1.0.0 — User Manual</title>
+<!-- The user manual, in Overhead's manual's layout. One .page block per A4 page, 794 x 1123 CSS px;
+     tools/html2pdf.swift makes docs/manual/Overpass-v1.0.0-User-Manual.pdf from it and names any
+     page whose content runs over. Screenshots in img/ are taken from the Tab5 by tools/screenshot.py. -->
+<style>
+  :root { --navy: #1c2b5a; --orange: #e0814f; --ink: #1e2430; --grey: #5b6270; --rule: #d8dbe2;
+          --tint: #f2f3f6; --warm: #fdeee6; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #fff; }
+  body { font-family: -apple-system, "SF Pro Text", "Helvetica Neue", Arial, sans-serif; color: var(--ink);
+         font-size: 13.4px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+  .page { width: 794px; height: 1123px; overflow: hidden; position: relative; padding: 70px 76px 80px; }
+  .page > .foot { position: absolute; left: 76px; right: 76px; bottom: 38px; display: flex;
+                  justify-content: space-between; font-size: 11px; color: var(--grey); }
+  .page > .foot b { color: var(--ink); }
+  h1 { font-size: 33px; line-height: 1.15; color: var(--navy); margin: 0 0 18px; padding-bottom: 12px;
+       border-bottom: 4px solid var(--orange); font-weight: 800; letter-spacing: -0.3px; }
+  h1 .n { color: var(--orange); margin-right: 6px; }
+  h2 { font-size: 17px; color: var(--navy); margin: 20px 0 6px; font-weight: 750; }
+  h3 { font-size: 14px; color: var(--navy); margin: 14px 0 4px; }
+  p { margin: 0 0 9px; }
+  ul, ol { margin: 0 0 10px; padding-left: 22px; }
+  li { margin-bottom: 3px; }
+  code, .mono { font-family: "SF Mono", Menlo, monospace; font-size: 11.6px; background: var(--tint);
+                padding: 1px 5px; border-radius: 3px; }
+  .btn { display: inline-block; font-family: "SF Mono", Menlo, monospace; font-size: 11.2px; color: #fff;
+         background: #2b3a55; border-radius: 4px; padding: 0 7px; line-height: 18px; white-space: nowrap; }
+  .btn.blue { background: #2c7fc0; } .btn.green { background: #1f9a55; }
+  .path { font-weight: 650; color: var(--navy); }
+  pre { font-family: "SF Mono", Menlo, monospace; font-size: 11.5px; background: var(--tint);
+        border-left: 4px solid var(--navy); padding: 11px 14px; margin: 6px 0 12px; white-space: pre-wrap;
+        word-break: break-all; }
+  .note { background: var(--warm); border-left: 4px solid var(--orange); padding: 10px 14px;
+          margin: 10px 0 12px; border-radius: 0 6px 6px 0; }
+  .note.cool { background: #eef2fa; border-left-color: var(--navy); }
+  .note b:first-child { display: block; margin-bottom: 2px; }
+  table { border-collapse: collapse; width: 100%; margin: 6px 0 12px; font-size: 12.6px; }
+  th { text-align: left; background: var(--navy); color: #fff; font-weight: 650; padding: 6px 9px; }
+  td { padding: 6px 9px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  tr:nth-child(even) td { background: #f8f9fb; }
+  figure { margin: 8px 0 14px; }
+  figure img { width: 100%; display: block; border-radius: 6px; box-shadow: 0 1px 4px rgba(0,0,0,.25); }
+  figure.half { width: 78%; margin-left: auto; margin-right: auto; }
+  figcaption { font-size: 11.6px; color: var(--grey); margin-top: 6px; font-style: italic; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 0 26px; }
+  .small { font-size: 12px; color: var(--grey); }
+  /* the cover */
+  .cover { padding: 0; }
+  .cover .hero { height: 560px; overflow: hidden; background: #0b1020; }
+  .cover .hero img { width: 100%; height: 100%; object-fit: cover; object-position: 0% 50%; }
+  .cover .body { padding: 56px 86px 0; }
+  .cover .kicker { color: var(--orange); letter-spacing: 6px; font-weight: 750; font-size: 14px; }
+  .cover .title { font-size: 62px; font-weight: 900; color: var(--navy); margin: 8px 0 2px; letter-spacing: -1px; }
+  .cover .sub { font-size: 20px; color: var(--grey); }
+  .cover .bar { width: 170px; height: 4px; background: var(--orange); margin: 30px 0 28px; }
+  .cover .meta { font-size: 15px; line-height: 1.75; }
+  .cover .cap { font-size: 11.5px; color: var(--grey); margin-top: 12px; line-height: 1.45; }
+  .cover .foot { left: 86px; right: 86px; border-top: 1px solid var(--rule); padding-top: 12px; }
+  .blank { display: flex; align-items: center; justify-content: center; color: #aaa; font-size: 12px; }
+  .toc { width: 100%; }
+  .toc td { border: none; padding: 5px 0; background: none !important; }
+  .toc td.n { color: var(--orange); font-weight: 800; width: 34px; }
+  .toc td.t { font-weight: 650; color: var(--navy); width: 270px; }
+  .toc td.d { color: var(--grey); }
+  .qr td:first-child { font-weight: 650; white-space: nowrap; width: 170px; }
+</style>
+</head>
+<body>
+
+<!-- 1. Cover -->
+<div class="page cover">
+  <div class="hero"><img src="img/dome.png" alt=""></div>
+  <div class="body">
+    <div class="kicker">USER MANUAL</div>
+    <div class="title">OVERPASS</div>
+    <div class="sub">Visible satellite passes on the M5Stack Tab5</div>
+    <div class="bar"></div>
+    <div class="meta">Firmware version <b>1.0.0</b><br>Edition 1 · 1 December 2026<br>Craig Smith</div>
+    <div class="cap">Cover: SAOCOM 1A crossing the dawn sky over Glasgow, past Venus, Jupiter, Mars and a half
+      Moon — the sky dome as the Tab5 draws it, playing the pass at ten times its speed.</div>
+  </div>
+  <div class="foot"><span>github.com/craigdianesmith-glitch/tab5-overpass</span><span>Free · PolyForm Noncommercial licence</span></div>
+</div>
+
+<div class="page blank">This page is intentionally left blank.</div>
+
+<!-- 3. Contents -->
+<div class="page">
+  <h1>Contents</h1>
+  <table class="toc">
+    <tr><td class="n">1</td><td class="t">Welcome to Overpass</td><td class="d">What it does, what you need</td></tr>
+    <tr><td class="n">2</td><td class="t">Installing the firmware</td><td class="d">M5Burner, esptool, the WiFi chip</td></tr>
+    <tr><td class="n">3</td><td class="t">First start</td><td class="d">WiFi, your location, the clock</td></tr>
+    <tr><td class="n">4</td><td class="t">The pass list</td><td class="d">The home screen</td></tr>
+    <tr><td class="n">5</td><td class="t">The filter</td><td class="d">By name and by brightness</td></tr>
+    <tr><td class="n">6</td><td class="t">Your sky</td><td class="d">Visible, naked-eye, and the Bortle class</td></tr>
+    <tr><td class="n">7</td><td class="t">The sky dome</td><td class="d">A pass across the stars</td></tr>
+    <tr><td class="n">8</td><td class="t">Playing and zooming the dome</td><td class="d">Speeds, Live, the timeline, pinch</td></tr>
+    <tr><td class="n">9</td><td class="t">Satellite details</td><td class="d">Where it is, its orbit, what it is</td></tr>
+    <tr><td class="n">10</td><td class="t">Finding a satellite</td><td class="d">Search by name or number</td></tr>
+    <tr><td class="n">11</td><td class="t">The satellite's view</td><td class="d">The Earth in 3D, from the satellite</td></tr>
+    <tr><td class="n">12</td><td class="t">Live clouds</td><td class="d">Where they come from, how old they are</td></tr>
+    <tr><td class="n">13</td><td class="t">Alerts</td><td class="d">What raises one, what it does</td></tr>
+    <tr><td class="n">14</td><td class="t">The Alerts page</td><td class="d">Every alert option</td></tr>
+    <tr><td class="n">15</td><td class="t">Settings</td><td class="d">Every option explained</td></tr>
+    <tr><td class="n">16</td><td class="t">Where the data comes from</td><td class="d">CelesTrak, NOAA, the WiFi</td></tr>
+    <tr><td class="n">17</td><td class="t">Troubleshooting</td><td class="d">Common problems and fixes</td></tr>
+    <tr><td class="n">18</td><td class="t">Quick reference</td><td class="d">Every button on one page</td></tr>
+    <tr><td class="n">19</td><td class="t">Glossary</td><td class="d">The sky words, in plain terms</td></tr>
+    <tr><td class="n">—</td><td class="t">Disclaimer and acknowledgements</td><td class="d">Back of manual</td></tr>
+  </table>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>3</b></div>
+</div>
+
+<!-- 1 Welcome -->
+<div class="page">
+  <h1><span class="n">1</span>Welcome to Overpass</h1>
+  <p>Overpass turns an M5Stack Tab5 into a guide to the satellites you can see from where you live. It works out
+    every pass of the brightest 156 satellites over the next 48 hours, picks the ones you could see with your own
+    eyes in your own sky, and tells you when to look and where. Each pass can be played across a dome of the
+    stars, planets and Moon as you would see them, and followed from the satellite itself over a 3D Earth under
+    the latest clouds.</p>
+  <p>Satellites shine by reflected sunlight. You see one when it is still in sunshine high above you while your
+    own sky is dark — the hour or two after dusk and before dawn — and it fades as it slips into the Earth's
+    shadow. Overpass works all of that out on the Tab5 itself, from orbits published by CelesTrak and fetched
+    once a day over WiFi.</p>
+  <h2>What you need</h2>
+  <table>
+    <tr><th>What</th><th>Needed for</th><th>Notes</th></tr>
+    <tr><td>M5Stack Tab5</td><td>Everything</td><td>The 5-inch, 1280 × 720 touchscreen tablet built on the ESP32-P4. Battery or USB-C power.</td></tr>
+    <tr><td>2.4 GHz WiFi with internet</td><td>The satellites' orbits, the clock, place search, clouds</td><td>Once the orbits are fetched, passes are still worked out from them for some days without WiFi; the clock needs it at each start.</td></tr>
+    <tr><td>A computer and USB-C cable</td><td>Installing</td><td>M5Burner runs on Windows, macOS and Linux.</td></tr>
+  </table>
+  <p>There is no SD card to prepare and nothing else to download: the Earth, the stars, the light-pollution map
+    and the time zones are all inside the firmware.</p>
+  <h2>Using the touchscreen</h2>
+  <p>Almost everything is done by tapping; a tap counts when your finger lifts. The sky dome and the satellite's
+    view also understand a drag and a two-finger pinch. Every screen but the pass list has a
+    <span class="btn">Back</span> button at the top right. Turn the Tab5 end for end and the picture turns
+    with it.</p>
+  <h2>Conventions in this manual</h2>
+  <p>On-screen buttons are shown like <span class="btn blue">Satellite's view</span>. Settings are written as a path,
+    e.g. <span class="path">Settings › Pass alerts</span>. Heights and distances are in kilometres, angles in
+    degrees above the horizon, and brightness in <b>magnitudes</b>, where a lower number is brighter: Venus is about −4,
+    the brightest stars 0 to 1, and the faintest you can see from a city about 4 (chapter 6).</p>
+  <h2>New in version 1.0.0</h2>
+  <p>The first release. Passes judged against your own sky, its darkness estimated from a map of the night
+    lights (chapter 6); the sky dome with the pass played across the stars (chapters 7–8); the satellite's
+    view over a 3D Earth with live clouds (chapters 11–12); alerts with sounds of their own (chapters 13–14);
+    and the clock set by your location, summer time included.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>4</b></div>
+</div>
+
+<!-- 2 Installing -->
+<div class="page">
+  <h1><span class="n">2</span>Installing the firmware</h1>
+  <p>Overpass is released as a single file, <code>overpass-tab5-1.0.0.bin</code>, in M5Burner and on the project's
+    GitHub <b>Releases</b> page, <code>github.com/craigdianesmith-glitch/tab5-overpass/releases</code>, with this
+    manual. It is a complete image — bootloader, partition table, the app and the globe's picture of the Earth —
+    and is always written to <b>offset 0x0</b>.</p>
+  <h2>Option A — M5Burner</h2>
+  <ol>
+    <li>Download M5Burner from M5Stack's website and open it. On Linux, run <code>./bin/m5burner</code> from its folder.</li>
+    <li>Choose <b>Tab5</b> in the list of devices, find <b>Overpass</b> and click <b>Download</b> — or use the image file from GitHub.</li>
+    <li>Connect the Tab5 with a USB-C cable, click <b>Burn</b>, choose the Tab5's port and start. Leave the address at its default of <b>0x0</b>. The Tab5 restarts into Overpass when it is done.</li>
+  </ol>
+  <p>If M5Burner can't find the Tab5, use a USB-C cable that carries data, not just charge, and put the Tab5 in
+    download mode: hold its reset button for about 2 seconds, until the green light flashes quickly.</p>
+  <h2>Option B — esptool</h2>
+  <pre>esptool --chip esp32p4 --port /dev/ttyACM0 write-flash 0x0 overpass-tab5-1.0.0.bin</pre>
+  <p>On Windows the port is a <code>COM</code> port instead of <code>/dev/ttyACM0</code>; on a Mac it is
+    <code>/dev/cu.usbmodem…</code>.</p>
+  <div class="note"><b>Always flash to 0x0, never 0x2000</b>Writing the image at 0x2000 appears to succeed, but the
+    Tab5 then restarts endlessly with <code>invalid header: 0xffffffff</code>. If that happens, simply flash
+    again at 0x0.</div>
+  <h2>Checking the download</h2>
+  <p>To be sure the file arrived intact, its SHA-256 checksum should be:</p>
+  <pre>22796cb81f121d286b2ec2c73134770d72c4379e32b08d24a71f7ae0491c8dfe</pre>
+  <h2>The size, and your settings</h2>
+  <p>The image is about 16.7 MB — 10.5 MB of it the Earth the globe draws — so writing it takes a minute or two.
+    It contains a blank settings area, so writing it <b>resets all settings</b>: WiFi, location, alerts and the
+    sky's class. Set them again on the Tab5 afterwards (chapter 3).</p>
+  <h2>The Tab5's WiFi chip</h2>
+  <p>The Tab5 reaches WiFi through a second chip, an ESP32-C6, with firmware of its own. Overpass 1.0.0 was
+    tested with that chip running ESP-Hosted <b>2.12.6</b>, installed with M5Burner's
+    <b>Tab5 ESP-Hosted Firmware Upgrade</b>. Tab5s leave the factory with an older version, 1.4.1. If your WiFi
+    drops out or stalls, install the upgrade first (chapter 17); it doesn't touch Overpass or its settings.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>5</b></div>
+</div>
+
+<!-- 3 First start -->
+<div class="page">
+  <h1><span class="n">3</span>First start</h1>
+  <p>Every time it starts, Overpass shows the curve of the Earth with a satellite crossing it and plays a short
+    run of beeps — four, like the first satellite's, Sputnik's. The version is shown under the title. The
+    splash lasts about two and a half seconds, less once the WiFi has connected; if the WiFi is slow it
+    says <i>Connecting to …</i> and waits up to 15 seconds before going on without it.</p>
+  <h2>Joining WiFi</h2>
+  <figure class="half"><img src="img/first-wifi.png" alt="The WiFi screen"><figcaption>A new install opens the WiFi screen by itself.</figcaption></figure>
+  <p>A new install knows no network, so the WiFi screen opens by itself, saying <i>Choose a WiFi network to get
+    started</i>. It lists up to seven networks, strongest first; tap <span class="btn blue">Scan</span> to look again.
+    Tap yours, type the password on the on-screen keyboard — it is shown as you type, so check it there — and
+    tap <span class="btn green">Connect</span>. A network is saved only once it has connected, so a mistyped
+    password never replaces a working one. When it connects, the Tab5 goes on to the pass list.</p>
+  <h2>Setting your location</h2>
+  <p>Until you set one, Overpass shows the sky over Glasgow. Tap the cog at the top right, then <b>Location</b>.
+    Type a town or place, tap <span class="btn blue">Search</span>, tap the right one of up to five results and tap
+    <span class="btn green">Set location</span> (or tap the chosen result again). Overpass then:</p>
+  <ul>
+    <li>sets the clock to that place's time zone, with its summer time;</li>
+    <li>looks up how dark its sky is on its built-in light-pollution map (chapter 6);</li>
+    <li>works out the passes again, and returns to the pass list.</li>
+  </ul>
+  <h2>The clock</h2>
+  <p>The clock is set over the internet each time the Tab5 starts, and every six hours after. Until then the
+    pass list says <i>Waiting for the clock to be set</i>. Times are shown in the 24-hour clock, in the
+    location's time zone, with its abbreviation — <b>GMT</b>, <b>BST</b>, <b>EST</b> — or its offset from UTC where
+    the zone has no common name.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>6</b></div>
+</div>
+
+<!-- 4 Pass list -->
+<div class="page">
+  <h1><span class="n">4</span>The pass list</h1>
+  <figure><img src="img/home.png" alt="The pass list"><figcaption>The pass list: the next pass is already up, the rest of the morning's below.</figcaption></figure>
+  <p>The home screen lists the passes you can see with your own eyes over the next 48 hours, soonest first.</p>
+  <h2>Across the top</h2>
+  <p>Your location's name, the time and date, the magnifier (<b>Find a satellite</b>, chapter 10) and the cog
+    (<b>Settings</b>, chapter 15).</p>
+  <h2>The next visible pass</h2>
+  <p>The large card shows the first pass in the list: the satellite's name, when it is first visible, where it
+    appears and where it goes (<i>N to SSE</i>), the highest it gets above the horizon, and how bright it is
+    at its best. On the right, how long until it starts — <i>in 14 min</i>, <i>in 2 h 05 min</i> — then a green
+    <b>up now</b> while it can be seen, and <i>just ended</i>. A pass that ends by fading into the Earth's
+    shadow adds when it vanishes. <b>Tap the card</b> to see the pass on the sky dome (chapter 7).</p>
+  <h2>The list</h2>
+  <p>Eight passes a page: the day and time it becomes visible, the satellite, where it goes, its highest point,
+    its brightness, and how soon. The ISS, the Chinese space station Tiangong and the Hubble Space Telescope are
+    in white. <b>Tap a row</b> for its sky dome. <span class="btn">Earlier</span> and
+    <span class="btn">Later</span> turn the pages.</p>
+  <div class="note cool"><b>The ~ before a brightness</b>A satellite's brightness is worked out from its size, its
+    distance and the angle of the sunlight on it. For most satellites the size is a typical one, so the
+    brightness is an estimate, marked <b>~</b>; a tumbling rocket body can flash brighter or fade. The ISS's is
+    its own.</div>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>7</b></div>
+</div>
+
+<div class="page">
+  <h2 style="margin-top:0">Naked eye or every pass</h2>
+  <p>The list starts with the passes bright enough to see in your sky. <span class="btn">Show all</span> shows
+    every sunlit pass in a dark sky instead — fainter ones too, for binoculars or a darker site — and
+    <span class="btn">Naked eye only</span> goes back. <span class="btn">Filter</span> narrows either list
+    (chapter 5).</p>
+  <h2>The line at the bottom</h2>
+  <p>Whether the clock is set (<i>Time synced</i>) or the WiFi down, how old the satellites' orbits are, and how
+    many passes of every kind were worked out.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>8</b></div>
+</div>
+
+<!-- 5 Filter -->
+<div class="page">
+  <h1><span class="n">5</span>The filter</h1>
+  <figure><img src="img/filter.png" alt="The filter panel"><figcaption>The filter: the naked-eye passes brighter than magnitude 3 — 62 of them.</figcaption></figure>
+  <p><span class="btn">Filter</span> opens a panel over the list, which narrows whichever list is showing —
+    naked-eye or every pass.</p>
+  <ul>
+    <li><b>Name</b> — type part of a name (<i>COSMOS</i>, <i>ISS</i>, <i>R/B</i> for rocket bodies) on the keyboard. Capitals don't matter.</li>
+    <li><b>Min mag</b> and <b>Max mag</b> — the brightest and faintest to show, from −6 to 8 in half steps.
+      Lower is brighter, so <i>Max mag 3.0</i> keeps the brighter passes. Tap a value to set it back to <i>any</i>.
+      Passes whose brightness isn't known are left out while either is set.</li>
+  </ul>
+  <p>The panel counts the passes that match as you change it. <span class="btn green">Done</span> closes it;
+    <span class="btn">Clear</span> removes the filter. While a filter is on the button reads
+    <span class="btn green">Filter on</span> and the line under the list says what it keeps. The filter lasts until
+    you clear it or the Tab5 restarts.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>9</b></div>
+</div>
+
+<!-- 6 Your sky -->
+<div class="page">
+  <h1><span class="n">6</span>Your sky</h1>
+  <h2>Visible</h2>
+  <p>A pass is <b>visible</b> when the satellite is in sunlight, at least 10° above the horizon, while the Sun is
+    at least 6° below yours — after the end of civil twilight in the evening, before its start in the morning.
+    In midsummer far north there may be no visible passes at all for weeks: the sky never gets dark enough.</p>
+  <h2>Naked-eye</h2>
+  <p>A visible pass is <b>naked-eye</b> when, at its best, the satellite is brighter than the faintest star your
+    sky shows. That limit depends on where you are — city lights wash out the faint stars — on the twilight,
+    and on the Moon. Overpass allows for all three, and for the thicker air a satellite low down is seen through.</p>
+  <h2>The Bortle class</h2>
+  <p>How dark a sky is, is measured on the <b>Bortle scale</b>, from 1, the darkest sites on Earth, to 9, an inner
+    city. Overpass looks your location up on a map of the world's sky brightness worked out from NASA's
+    <i>Black Marble</i> image of the Earth's lights at night, and uses its class:</p>
+  <table>
+    <tr><th>Bortle</th><th>Sky</th><th>Faintest star overhead</th></tr>
+    <tr><td>1</td><td>excellent dark site</td><td>7.6</td></tr>
+    <tr><td>2</td><td>truly dark site</td><td>7.1</td></tr>
+    <tr><td>3</td><td>rural sky</td><td>6.6</td></tr>
+    <tr><td>4</td><td>rural to suburban</td><td>6.1</td></tr>
+    <tr><td>5</td><td>suburban sky</td><td>5.6</td></tr>
+    <tr><td>6</td><td>bright suburban sky</td><td>5.1</td></tr>
+    <tr><td>7</td><td>suburban to urban</td><td>4.6</td></tr>
+    <tr><td>8</td><td>city sky</td><td>4.1</td></tr>
+    <tr><td>9</td><td>inner city</td><td>4.0</td></tr>
+  </table>
+  <p>The map is an estimate, good to about a class either way, and from 2016's lights. If your own sky is darker
+    or brighter — a dark back garden in a town, a street light outside — set it with <span class="btn">−</span> and
+    <span class="btn">+</span> in <span class="path">Settings › Your sky</span>. The class then reads <i>by hand</i>
+    instead of <i>by map</i>, and the passes are worked out again. Setting a new location goes back to the map.</p>
+  <div class="note cool"><b>Taking the Tab5 somewhere dark</b>On holiday, or to a dark-sky park? Set the location
+    there and the list fills with fainter passes — a city's 140 naked-eye passes can be more than 300 under a
+    rural sky.</div>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>10</b></div>
+</div>
+
+<!-- 7 Sky dome -->
+<div class="page">
+  <h1><span class="n">7</span>The sky dome</h1>
+  <figure><img src="img/dome.png" alt="The sky dome"><figcaption>SAOCOM 1A on its way past the Moon, Mars and Jupiter: it vanishes into the Earth's shadow high in the north.</figcaption></figure>
+  <p>The dome is the whole sky as you would see it lying on your back with your head to the north: the
+    horizon is the circle's edge, straight up its centre, with rings at 30° and 60° up. <b>East is on the left
+    and west on the right</b>, as on any map of the sky.</p>
+  <h2>What it shows</h2>
+  <ul>
+    <li>The sky's colour, from day through twilight to night, as the Sun sets or rises.</li>
+    <li>The stars you can see from your location, the constellations' lines and the best known of their names.</li>
+    <li>The planets, in orange, with their brightness; the Moon, with its phase.</li>
+    <li>The pass's path: <b>white</b> where you can see it, grey where it is lit but your sky is too bright or it is
+      too low, and dashed where it is in the Earth's shadow. A green ring marks where it <b>appears</b> (or comes
+      <b>out of the shadow</b>), an orange one where it <b>vanishes</b>.</li>
+    <li>The satellite itself, with its name: a white dot while it can be seen, an empty circle in the shadow.
+      <b>Tap it</b> for its details (chapter 9).</li>
+  </ul>
+  <h2>The panel on the right</h2>
+  <p>The time of the moment shown; where the satellite is (<i>S, 35 deg up</i>, in green while visible) and how
+    bright; <b>Its way across the sky</b> — the constellations it crosses and the bright stars, planets or Moon
+    it passes close to, with the times, so you know where to look — and, for a pass that ends in shadow, a
+    countdown to the moment it vanishes.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>11</b></div>
+</div>
+
+<!-- 8 Playing and zooming -->
+<div class="page">
+  <h1><span class="n">8</span>Playing and zooming the dome</h1>
+  <h2>Playing the pass</h2>
+  <p>A pass that hasn't started yet is played at ten times its speed from just before it appears, so you can
+    see it at once; a pass that is up now opens <b>live</b>, where it is in the sky this second.</p>
+  <ul>
+    <li><span class="btn blue">Pause</span> / <span class="btn">Play</span> stops and starts it. Play at the end starts again from the rise.</li>
+    <li><span class="btn">1x</span>, <span class="btn">10x</span> and <span class="btn">60x</span> set the speed, and play.</li>
+    <li>The <b>timeline</b> runs from the satellite's rise to its set: green while visible, an orange tick where it
+      enters the shadow. Drag it to go to any moment.</li>
+    <li><span class="btn blue">Live</span> goes to the real time while the pass is up. Before it, the button reads
+      <i>Live at 05:32</i>; after it, <i>Pass over</i>.</li>
+    <li><span class="btn">Satellite details</span> opens chapter 9's screen.</li>
+  </ul>
+  <h2>Zooming</h2>
+  <figure><img src="img/dome-zoom.png" alt="The dome zoomed in"><figcaption>Zoomed in, the dome follows the satellite and shows fainter stars.</figcaption></figure>
+  <p><b>Pinch</b> the dome to zoom in, up to four times. Zoomed in, the dome follows the satellite across the
+    sky, fainter stars and more constellation names appear, and the top left says the zoom and where you are
+    looking. <b>Drag</b> with one finger to look around; <span class="btn">Follow</span> goes back to following.
+    <b>Double-tap</b> for the whole sky again.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>12</b></div>
+</div>
+
+<!-- 9 Details -->
+<div class="page">
+  <h1><span class="n">9</span>Satellite details</h1>
+  <figure><img src="img/details.png" alt="Satellite details"><figcaption>The ISS: where it is now, its orbit, its next passes and what it is.</figcaption></figure>
+  <p>Opened from the dome, from a search, or by tapping the satellite, this screen shows, each second:</p>
+  <ul>
+    <li><b>Now</b> — its height, its speed, its distance from you, where it is in your sky (or how far below the
+      horizon), whether it is <i>in sunlight</i> or <i>in Earth's shadow</i>, and the point on the Earth it is over.</li>
+    <li><b>Orbit</b> — its inclination, period, lowest and highest height, eccentricity, its international
+      designator, and how old its orbit's figures are: orange past 3 days, red past 7, when its predictions drift.</li>
+    <li><b>Next pass</b> and <b>next visible pass</b> over your location in the next 48 hours.</li>
+    <li><b>About it</b> — what it is, who runs it, when and how it was launched, its size and mass, and a line of
+      its story, for the satellites the firmware knows about.</li>
+  </ul>
+  <p><span class="btn blue">Satellite's view</span> opens the 3D globe (chapter 11).
+    <span class="btn">Back</span> returns to where you came from.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>13</b></div>
+</div>
+
+<!-- 10 Finding -->
+<div class="page">
+  <h1><span class="n">10</span>Finding a satellite</h1>
+  <figure><img src="img/search.png" alt="Find a satellite"><figcaption>Find a satellite: six of the COSMOS satellites, with their catalogue numbers.</figcaption></figure>
+  <p>The magnifier on the pass list opens <b>Find a satellite</b>. With nothing typed it offers the ISS, Tiangong
+    and Hubble. Type part of a name, or a NORAD catalogue number (the ISS is 25544), and up to six matches appear:
+    names that begin with what you typed first. Tap one, or tap <span class="btn">OK</span> for the first, for its
+    details (chapter 9) — even if it has no visible pass soon.</p>
+  <p>Overpass knows CelesTrak's list of the brightest satellites, about 156 of them: the space stations, Hubble,
+    large Earth-watching satellites and the big rocket bodies left in orbit. Starlink and other constellations
+    of small satellites are not in it.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>14</b></div>
+</div>
+
+<!-- 11 Satellite's view -->
+<div class="page">
+  <h1><span class="n">11</span>The satellite's view</h1>
+  <figure><img src="img/globe-sat.png" alt="From the satellite"><figcaption>From the satellite: the ISS over Eritrea, the Red Sea and Arabia beside it, under the hour's clouds — played at 60 times its speed.</figcaption></figure>
+  <p>The globe shows the Earth from the satellite, in real time, drawn by the Tab5: its colours by day from
+    NASA's <i>Blue Marble</i>, the city lights by night, the Sun's glint on the sea, the line between day and
+    night, and the latest clouds (chapter 12). Over it:</p>
+  <ul>
+    <li>the satellite's <b>track</b> over the ground, an orbit back (faint) and an orbit ahead (bright);</li>
+    <li>its <b>footprint</b>, in cyan — the ground from which it is above the horizon;</li>
+    <li><b>Home</b>, your location, and the point straight below the satellite;</li>
+    <li>country names, if switched on in <span class="path">Settings › Globe</span>.</li>
+  </ul>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>15</b></div>
+</div>
+
+<div class="page">
+  <figure><img src="img/globe-out.png" alt="From outside"><figcaption>From outside: the ISS over East Africa, its solar panels catching the Sun.</figcaption></figure>
+  <h2>The buttons</h2>
+  <ul>
+    <li><span class="btn">From the satellite</span> looks down from it; <span class="btn">From outside</span> follows
+      it from behind, with a model of the satellite lit by the Sun — the ISS and Tiangong have their own.</li>
+    <li><span class="btn">Live</span>, <span class="btn">10x</span> and <span class="btn">60x</span> set the speed. Sped
+      up, the time shown is marked <i>simulated</i>; <span class="btn">Live</span> goes back to now.</li>
+  </ul>
+  <h2>Touch</h2>
+  <p><b>Drag</b> to look around — from the satellite, up to 60° each way; from outside, round the satellite.
+    <b>Pinch</b> to zoom, up to twelve times. Choosing a view again puts it straight.</p>
+  <p>The text at the top says the satellite's height and the place it is over, and how old the clouds are.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>16</b></div>
+</div>
+
+<!-- 12 Clouds -->
+<div class="page">
+  <h1><span class="n">12</span>Live clouds</h1>
+  <p>The clouds on the globe are real: the latest picture of the whole Earth's clouds from the weather
+    satellites, made each hour by NOAA from the geostationary weather satellites' infrared images and published by its
+    nowCOAST service.</p>
+  <ul>
+    <li>Overpass fetches it when it starts, then each hour while the globe is in use, at a few minutes before
+      the hour. It is about 0.8 MB, and takes the Tab5 about five seconds to turn into its clouds.</li>
+    <li>The top of the globe says the picture's time — <i>Clouds 04:00 UTC, NOAA</i> — or its age once it is over
+      three hours old, in orange past six. Older clouds fade out, and after a day they are gone.</li>
+    <li>If NOAA's picture can't be fetched for three hours, Overpass tries EUMETSAT's instead; the label then
+      says <i>EUMETSAT</i>.</li>
+    <li>Switch them off in <span class="path">Settings › Globe › Live clouds</span>: the globe is drawn clear,
+      and nothing more is fetched.</li>
+  </ul>
+  <p>The clouds are fetched again after each restart — they are not kept.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>17</b></div>
+</div>
+
+<!-- 13 Alerts -->
+<div class="page">
+  <h1><span class="n">13</span>Alerts</h1>
+  <p>Overpass can tell you before a good pass, with a sound and a banner, whatever screen is showing.</p>
+  <h2>Which passes</h2>
+  <p>Visible passes brighter than the magnitude you choose — 1.0 to start with, the bright ones — and every
+    visible pass of the ISS, Tiangong and Hubble, however faint.</p>
+  <h2>When</h2>
+  <p>Any of 15, 5 and 1 minutes before the satellite can first be seen, and <b>Rise</b>, the moment it can.
+    To start with, 5 minutes and Rise. An alert comes at most once for each time and pass.</p>
+  <h2>What it does</h2>
+  <ul>
+    <li>A chime — two bell strikes — before the pass, and a rising run of notes as it appears.</li>
+    <li>A banner across the top for 20 seconds: <i>ISS in 5 min</i>, and where to look —
+      <i>rising in the WSW, max 62°, mag −2.9</i>. <b>Tap the banner</b> to open the pass's sky dome.</li>
+    <li>If the Tab5 is showing the pass list or the globe and nobody has touched it for a minute, the pass's sky
+      dome opens by itself; on that dome, at the rise, it goes live. Turn this off with <b>Sky view on alerts</b>.</li>
+  </ul>
+  <h2>Quiet</h2>
+  <p>In quiet hours — 23:00 to 07:00 to start with — and when muted, alerts make no sound, but the banner still
+    shows. The beeps at start-up are silenced only by <b>Mute</b>.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>18</b></div>
+</div>
+
+<!-- 14 Alerts page -->
+<div class="page">
+  <h1><span class="n">14</span>The Alerts page</h1>
+  <figure><img src="img/alerts.png" alt="The Alerts page"><figcaption><span class="path">Settings › Pass alerts</span>.</figcaption></figure>
+  <table class="qr">
+    <tr><th>Option</th><th>What it does</th></tr>
+    <tr><td>Alert me</td><td><b>15 min</b>, <b>5 min</b>, <b>1 min</b>, <b>Rise</b>: tap each on or off. Minutes before it can be seen, and as it can.</td></tr>
+    <tr><td>Volume</td><td>Off to 100 %, 50 % to start with. Letting go of the slider plays the chime.</td></tr>
+    <tr><td>Play the chime / rise</td><td>Plays each sound, even when muted.</td></tr>
+    <tr><td>Mute</td><td>No sound at all, the start-up beeps too; the banner still shows.</td></tr>
+    <tr><td>Sky view on alerts</td><td>Opens the pass's sky dome when the Tab5 is left idle (chapter 13). On to start with.</td></tr>
+    <tr><td>Quiet hours</td><td>No alert sounds between <b>From</b> and <b>Until</b>, in the location's time; on, 23:00 to 07:00, to start with.</td></tr>
+    <tr><td>Brighter than mag</td><td>The faintest pass to alert, −3.0 to 6.0. The ISS, Tiangong and Hubble always.</td></tr>
+  </table>
+  <p>The line at the bottom says how many alerts are waiting and which is next. Changes are saved at once.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>19</b></div>
+</div>
+
+<!-- 15 Settings -->
+<div class="page">
+  <h1><span class="n">15</span>Settings</h1>
+  <figure><img src="img/settings.png" alt="Settings"><figcaption>Settings, from the cog on the pass list.</figcaption></figure>
+  <div class="two">
+    <div>
+      <h3>Brightness</h3><p>The screen, 10 to 100 %; 80 % to start with.</p>
+      <h3>Time zone</h3><p>The zone the clock is in and the time now, set by the location, with its summer time. Nothing to set.</p>
+      <h3>Globe</h3><p><b>Live clouds</b> (on) and <b>Country names</b> (off) for the satellite's view.</p>
+      <h3>About</h3><p><b>Credits and licences</b>: the data and code Overpass is built on, over three pages.</p>
+    </div>
+    <div>
+      <h3>Location</h3><p>Where you watch from (chapter 3).</p>
+      <h3>Network</h3><p><b>WiFi settings</b>: the network, and joining another.</p>
+      <h3>Your sky</h3><p>The Bortle class, <span class="btn">−</span> and <span class="btn">+</span> (chapter 6).</p>
+      <h3>Satellite data</h3><p>How long ago the orbits were fetched; once a day.</p>
+      <h3>Alerts</h3><p><b>Pass alerts</b>: the Alerts page (chapter 14).</p>
+    </div>
+  </div>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>20</b></div>
+</div>
+
+<!-- 16 Data -->
+<div class="page">
+  <h1><span class="n">16</span>Where the data comes from</h1>
+  <table>
+    <tr><th>What</th><th>From</th><th>How often</th></tr>
+    <tr><td>The satellites' orbits</td><td>CelesTrak's list of the brightest satellites (celestrak.org)</td><td>Once a day; kept on the Tab5</td></tr>
+    <tr><td>The time</td><td>pool.ntp.org and time.google.com</td><td>At each start, then every 6 hours</td></tr>
+    <tr><td>Place search</td><td>Open-Meteo's geocoding, from GeoNames</td><td>When you search</td></tr>
+    <tr><td>Clouds</td><td>NOAA nowCOAST; EUMETSAT's EUMETView if that fails</td><td>Hourly while the globe is in use</td></tr>
+  </table>
+  <p>Everything else — the stars, constellations, planets and Moon, the Earth, the light-pollution map, the time
+    zones and the facts about the satellites — is inside the firmware and works without WiFi.</p>
+  <h2>Using the services fairly</h2>
+  <p>CelesTrak asks that its data be fetched no more often than it changes, and Overpass fetches it once a day.
+    If CelesTrak ever refuses a request, Overpass stops asking, says so in Settings and on the pass list, and
+    asks again only when you tap <span class="btn">Try again</span>. Open-Meteo's place search is free for
+    non-commercial use.</p>
+  <h2>Passes without WiFi</h2>
+  <p>The orbits are kept on the Tab5, so once fetched the passes can be worked out offline; their accuracy falls
+    off over the days, and orbits more than 14 days old are not used. The clock needs the internet at each start.</p>
+  <h2>The WiFi watchdog</h2>
+  <p>If the Tab5's link to its WiFi chip stalls — a known fault of the chip's software — Overpass mends it, and as
+    a last resort restarts, saying <i>Restarting to bring the WiFi back</i>. It never restarts while you are
+    using it: it waits until the Tab5 has been left alone.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>21</b></div>
+</div>
+
+<!-- 17 Troubleshooting -->
+<div class="page">
+  <h1><span class="n">17</span>Troubleshooting</h1>
+  <table class="qr">
+    <tr><th>Problem</th><th>What to do</th></tr>
+    <tr><td>The Tab5 restarts endlessly after flashing</td><td>It was written at 0x2000: write it again at <b>0x0</b> (chapter 2).</td></tr>
+    <tr><td>M5Burner can't find the Tab5</td><td>Use a data cable and put it in download mode: hold reset for 2 s until the green light flashes quickly.</td></tr>
+    <tr><td>"Could not connect"</td><td>Check the password as shown; the Tab5 needs a 2.4 GHz network. A connection that comes up later is still kept.</td></tr>
+    <tr><td>WiFi drops out, or stalls until a restart</td><td>Upgrade the Tab5's WiFi chip with M5Burner's <b>Tab5 ESP-Hosted Firmware Upgrade</b> (chapter 2). Overpass mends most stalls itself.</td></tr>
+    <tr><td>"Waiting for the clock to be set"</td><td>The clock comes from the internet: check the WiFi (<span class="path">Settings › WiFi settings</span>).</td></tr>
+    <tr><td>"No visible passes in the next 48 hours"</td><td>Near midsummer far from the equator the sky may never get dark enough. Try <span class="btn">Show all</span>.</td></tr>
+    <tr><td>"No passes match the filter"</td><td>Tap <span class="btn">Filter</span>, then <span class="btn">Clear</span>.</td></tr>
+    <tr><td>Few naked-eye passes</td><td>Check <span class="path">Settings › Your sky</span>: a city's class shows only the brighter passes. Set it by hand if your sky is darker.</td></tr>
+    <tr><td>A pass is a little early or late</td><td>Orbits change, especially low ones: look at the orbit's age in the details. Overpass fetches new ones daily.</td></tr>
+    <tr><td>"CelesTrak answered …: updates stopped"</td><td>CelesTrak refused a request. Wait, then tap <span class="btn">Try again</span> in <span class="path">Settings › Satellite data</span>.</td></tr>
+    <tr><td>No clouds on the globe</td><td>Check <span class="path">Settings › Globe › Live clouds</span>, and the WiFi. They come back within the hour.</td></tr>
+    <tr><td>No sound from alerts</td><td>Check Mute, the volume and the quiet hours on the Alerts page; <span class="btn">Play the chime</span> tests the speaker.</td></tr>
+    <tr><td>The time zone is wrong</td><td>It comes from the location: set the location again.</td></tr>
+  </table>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>22</b></div>
+</div>
+
+<!-- 18 Quick reference -->
+<div class="page">
+  <h1><span class="n">18</span>Quick reference</h1>
+  <table class="qr">
+    <tr><th>Screen</th><th>Buttons and touches</th></tr>
+    <tr><td>Pass list</td><td>Card or row: its sky dome · <b>Filter</b> · <b>Show all</b> / <b>Naked eye only</b> · <b>Earlier</b>, <b>Later</b> · magnifier: Find a satellite · cog: Settings</td></tr>
+    <tr><td>Filter</td><td><b>Name</b> · <b>Min mag</b>, <b>Max mag</b> − + (tap the value: any) · <b>Clear</b> · <b>Done</b></td></tr>
+    <tr><td>Sky dome</td><td><b>Pause</b>/<b>Play</b> · <b>1x 10x 60x</b> · drag the timeline · <b>Live</b> · <b>Satellite details</b> · tap the satellite: details · pinch: zoom · drag: look round · <b>Follow</b> · double-tap: whole sky · <b>Back</b>: pass list</td></tr>
+    <tr><td>Satellite details</td><td><b>Satellite's view</b> · <b>Back</b></td></tr>
+    <tr><td>Satellite's view</td><td><b>From the satellite</b> · <b>From outside</b> · <b>Live 10x 60x</b> · drag: look round · pinch: zoom · <b>Back</b>: details</td></tr>
+    <tr><td>Find a satellite</td><td>Type a name or number · tap a result, or <b>OK</b>: its details</td></tr>
+    <tr><td>Alert banner</td><td>Tap: the pass's sky dome</td></tr>
+    <tr><td>Settings</td><td>Brightness · Live clouds · Country names · Credits · Location · WiFi settings · Your sky − + · Try again · Pass alerts</td></tr>
+    <tr><td>Alerts page</td><td>15 min · 5 min · 1 min · Rise · Volume · Play the chime / rise · Mute · Sky view on alerts · Quiet hours From/Until · Brighter than mag − +</td></tr>
+    <tr><td>WiFi</td><td>Scan · tap a network · password · <b>Connect</b></td></tr>
+    <tr><td>Location</td><td>Type · <b>Search</b> · tap a result · <b>Set location</b></td></tr>
+  </table>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>23</b></div>
+</div>
+
+<!-- 19 Glossary -->
+<div class="page">
+  <h1><span class="n">19</span>Glossary</h1>
+  <table class="qr">
+    <tr><td>Bortle class</td><td>How dark a sky is, from 1 (the darkest sites) to 9 (an inner city).</td></tr>
+    <tr><td>Civil twilight</td><td>Until the Sun is 6° below the horizon: too bright for most satellites.</td></tr>
+    <tr><td>Earth's shadow</td><td>Where sunlight can't reach a satellite. It fades and vanishes as it enters, often high in the sky.</td></tr>
+    <tr><td>Elements</td><td>The figures that describe a satellite's orbit at a moment; they drift as the air drags at it, so they are renewed daily.</td></tr>
+    <tr><td>Footprint</td><td>The ground from which a satellite is above the horizon.</td></tr>
+    <tr><td>Geostationary</td><td>An orbit 35,786 km up that keeps a satellite over one place: the weather satellites behind the clouds.</td></tr>
+    <tr><td>Inclination</td><td>The angle of the orbit to the equator; it sets how far north and south the satellite goes.</td></tr>
+    <tr><td>Magnitude</td><td>Brightness: lower is brighter. Venus −4, Sirius −1.5, the Pole Star 2, the faintest from a city about 4.</td></tr>
+    <tr><td>Naked-eye</td><td>Bright enough to see without binoculars in your sky.</td></tr>
+    <tr><td>NORAD number</td><td>A satellite's catalogue number. The ISS is 25544.</td></tr>
+    <tr><td>Pass</td><td>A satellite's crossing of your sky, from rise to set: usually a few minutes.</td></tr>
+    <tr><td>Period</td><td>The time for one orbit: about 92 minutes for the ISS.</td></tr>
+    <tr><td>Rocket body (R/B)</td><td>The upper stage of a launcher, left in orbit; large, and often bright.</td></tr>
+    <tr><td>SGP4</td><td>The standard method of working out where a satellite is from its elements.</td></tr>
+    <tr><td>Terminator</td><td>The line between day and night on the Earth.</td></tr>
+    <tr><td>Visible pass</td><td>One where the satellite is sunlit, at least 10° up, with your sky dark.</td></tr>
+  </table>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>24</b></div>
+</div>
+
+<!-- Disclaimer -->
+<div class="page">
+  <h1>Disclaimer and acknowledgements</h1>
+  <h2>Disclaimer</h2>
+  <p>Overpass is free software for enjoying the night sky. Its predictions and brightnesses are estimates from
+    published orbits and models; satellites manoeuvre, tumble and re-enter, and the sky's darkness is estimated
+    from a map. Don't rely on it for anything that matters. It is provided as is, without warranty of any kind.</p>
+  <p>Overpass is not made or endorsed by M5Stack, NASA, NOAA, EUMETSAT, CelesTrak or any other organisation it
+    takes data from. Satellite names belong to their operators.</p>
+  <h2>Acknowledgements</h2>
+  <p>Overpass is built on the work of many people, credited in full on the Tab5 in
+    <span class="path">Settings › Credits and licences</span>, among them:</p>
+  <ul class="small">
+    <li>Orbits: CelesTrak (Dr T.S. Kelso). SGP4: Daniel Warner's library, Apache 2.0.</li>
+    <li>Stars: the SAO catalogue; the IAU's star names. Constellations: d3-celestial (Olaf Frohn), BSD 3-clause.</li>
+    <li>Planets: E.M. Standish (JPL), JPL Horizons; Mallama &amp; Hilton's magnitudes. Facts: Wikidata (CC0).</li>
+    <li>The Earth: NASA Earth Observatory's Blue Marble Next Generation and Black Marble 2016 (which also gives the
+      sky's Bortle class); NOAA's ETOPO 2022; Natural Earth.</li>
+    <li>Clouds: NOAA/NESDIS GMGSI via nowCOAST; EUMETSAT's EUMETView, with JMA and others.</li>
+    <li>Time zones: © OpenStreetMap contributors and timezone-boundary-builder, ODbL; the IANA tz database.</li>
+    <li>Place search: Open-Meteo, from GeoNames (CC BY 4.0).</li>
+    <li>Software: M5Unified and M5GFX (M5Stack, MIT), LovyanGFX, Adafruit GFX and GNU FreeFont, ArduinoJson,
+      Arduino-ESP32 (LGPL 2.1) and ESP-IDF (Espressif).</li>
+  </ul>
+  <h2>Licence and source</h2>
+  <p>Overpass's own code is under the PolyForm Noncommercial License 1.0.0: free to use, study and change for any
+    non-commercial purpose; the libraries keep their own licences. Its source, with what is needed to rebuild the
+    firmware, is at <code>github.com/craigdianesmith-glitch/tab5-overpass</code>.</p>
+  <p class="small">Overpass v1.0.0 — User Manual, edition 1, 1 December 2026. © 2026 Craig Smith.</p>
+  <div class="foot"><span>Overpass v1.0.0 — User Manual</span><b>25</b></div>
+</div>
+
+</body>
+</html>
